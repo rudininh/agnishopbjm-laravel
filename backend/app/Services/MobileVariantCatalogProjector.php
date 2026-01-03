@@ -47,15 +47,17 @@ class MobileVariantCatalogProjector
                 if ($channel === 'tiktok') {
                     $this->tiktok($productId, $variantId, $sku, $name, (int) $price, (int) $stock->stock_qty);
                 } else {
+                    $verifiedId = (string) ($state[$channel.'_verified_variant_id'] ?? $plan['variant_id'] ?? '');
+                    $imageId = $verifiedId === $variantId ? ($plan['image_id'] ?? null) : null;
                     $this->shopee($productId, $variantId, (string) ($plan['shop_id'] ?? ''),
-                        $sku, $name, (int) $price, (int) $stock->stock_qty);
+                        $sku, $name, (int) $price, (int) $stock->stock_qty, is_string($imageId) ? $imageId : null);
                 }
             }
         }, 3);
     }
 
     private function shopee(string $productId, string $variantId, string $shopId,
-        string $sku, string $name, int $price, int $stock): void
+        string $sku, string $name, int $price, int $stock, ?string $imageId): void
     {
         if (! Schema::hasTable('shopee_product') || ! Schema::hasTable('shopee_product_model')) return;
         $product = DB::table('shopee_product')->where('item_id', $productId)->where('shop_id', $shopId)->first();
@@ -71,6 +73,16 @@ class MobileVariantCatalogProjector
             ['item_id' => $productId, 'model_id' => $variantId],
             $values + ['created_at' => now()],
         );
+        if ($imageId !== null && preg_match('/\A[A-Za-z0-9_-]{1,180}\z/', $imageId)
+            && Schema::hasTable('shopee_product_image')) {
+            $images = DB::table('shopee_product_image')->where('item_id', $productId)->where('model_id', $variantId);
+            if (!(clone $images)->whereNotNull('image_url')->where('image_url', '<>', '')->exists()) {
+                $images->updateOrInsert(['item_id' => $productId, 'model_id' => $variantId], [
+                    'image_url' => 'https://down-id.img.susercontent.com/file/'.$imageId,
+                    'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
+        }
         DB::table('shopee_product')->where('item_id', $productId)->where('shop_id', $shopId)->update(['updated_at' => now()]);
     }
 

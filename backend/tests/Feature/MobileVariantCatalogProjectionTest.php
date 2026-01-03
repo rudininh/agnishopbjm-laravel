@@ -105,6 +105,27 @@ class MobileVariantCatalogProjectionTest extends TestCase
         }
     }
 
+    public function test_projects_each_verified_shopee_thumbnail_once_and_preserves_cached_images(): void
+    {
+        $query = DB::table('mobile_variant_runs')->where('id', $this->runId);
+        $state = json_decode($query->value('state'), true);
+        $state['agni_plan']['image_id'] = 'sg-123-agni';
+        $state['gita_plan']['image_id'] = 'sg-456-gita';
+        $state['agni_verified_variant_id'] = '101';
+        $state['gita_verified_variant_id'] = '201';
+        $query->update(['state' => json_encode($state)]);
+        $projector = app(MobileVariantCatalogProjector::class);
+        $projector->project($this->runId);
+        $this->assertDatabaseHas('shopee_product_image', ['item_id' => '100', 'model_id' => '101',
+            'image_url' => 'https://down-id.img.susercontent.com/file/sg-123-agni']);
+        $this->assertDatabaseHas('shopee_product_image', ['item_id' => '200', 'model_id' => '201',
+            'image_url' => 'https://down-id.img.susercontent.com/file/sg-456-gita']);
+        DB::table('shopee_product_image')->where('model_id', '101')->update(['image_url' => '/cached-images/abc.jpg']);
+        $projector->project($this->runId);
+        $this->assertDatabaseCount('shopee_product_image', 2);
+        $this->assertDatabaseHas('shopee_product_image', ['model_id' => '101', 'image_url' => '/cached-images/abc.jpg']);
+    }
+
     public function test_completed_run_projects_exact_verified_variant_to_three_saved_catalogs_without_changing_stock_master(): void
     {
         app(MobileVariantCatalogProjector::class)->project($this->runId);
