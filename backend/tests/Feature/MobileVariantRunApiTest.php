@@ -23,6 +23,27 @@ class MobileVariantRunApiTest extends TestCase
     private const AGNI = 'shopee-agnishopbjm';
     private const QUEUE = '/api/mobile/variant-queue';
 
+    public function test_cancel_manual_draft_releases_only_its_own_product(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertJsonPath('data.can_cancel_draft', true)->json('data.run_id');
+        $url = self::URL.'/'.$id.'/cancel';
+        $confirm = ['confirm_cancel' => true];
+        $this->postJson($url)->assertStatus(422);
+        $lock = Cache::lock('mobile-variant-step:'.$id, 900);
+        $lock->get();
+        $this->postJson($url, $confirm)->assertConflict();
+        $lock->release();
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['status' => 'running']);
+        $this->postJson($url, $confirm)->assertOk()->assertJsonPath('data.status', 'cancelled')
+            ->assertJsonPath('data.can_cancel_draft', false);
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data', null);
+        $next = $this->postJson(self::QUEUE, $this->input())->assertStatus(202)->json('data.run_id');
+        $this->postJson($url, $confirm)->assertOk();
+        $this->postJson(self::URL.'/'.$next.'/cancel', $confirm)->assertConflict();
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $next);
+        Http::assertNothingSent();
+    }
+
     public function test_queue_accepts_repeated_product_and_recovers_lost_response_without_marketplace_calls(): void
     {
         $input = $this->input();
