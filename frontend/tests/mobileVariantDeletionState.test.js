@@ -26,6 +26,25 @@ const run = (status, extra = {}) => {
 }
 const running = (extra = {}) => run('running', extra)
 
+test('a refused preview checks for an active deletion before unlocking the next variant', async () => {
+  let reads = 0
+  let attempts = 0
+  const runner = createVariantDeletionRunner({
+    source: async () => { reads++; return response(null) },
+    start: async () => {
+      if (++attempts === 1) throw { response: { status: 409, data: { message: 'Relasi belum lengkap.' } } }
+      return response(run('ready'))
+    },
+  }, null)
+  await runner.selectProduct('100')
+  await runner.start(variant)
+  assert.equal(reads, 2)
+  assert.equal(runner.state.needsStatusCheck, false)
+  assert.equal(runner.state.error, 'Relasi belum lengkap.')
+  await runner.start(variant)
+  assert.equal(runner.state.run.status, 'ready')
+})
+
 test('local preview confirms once and leaves all marketplace steps to the queue', async () => {
   const calls = []
   const runner = createVariantDeletionRunner({
