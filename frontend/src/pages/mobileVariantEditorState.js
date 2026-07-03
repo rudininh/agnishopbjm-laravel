@@ -153,6 +153,14 @@ export function createVariantRunner(api, storage, { snapshot, onQueued } = {}) {
     }
   }
 
+  function clearDraft() {
+    savedRunId = null
+    state.run = null
+    state.requestKey = null
+    state.canDiscardDraft = false
+    persist()
+  }
+
   function requestKey() {
     if (!state.requestKey) {
       state.requestKey = generateRequestKey()
@@ -266,17 +274,17 @@ export function createVariantRunner(api, storage, { snapshot, onQueued } = {}) {
         if (savedRunId) {
           try {
             const run = (await api.show(savedRunId)).data.data
-            if (!snapshot && run?.queued_by_server) {
+            if (!snapshot && run?.status === 'cancelled' && run.run_id === savedRunId) {
               validateRun(run)
-              savedRunId = null
-              state.run = null
-              state.requestKey = null
-              persist()
+              clearDraft()
             } else {
-              acceptRun(run)
+              if (!snapshot && run?.queued_by_server) {
+                validateRun(run)
+                clearDraft()
+              } else acceptRun(run)
+              state.needsStatusCheck = false
+              return run
             }
-            state.needsStatusCheck = false
-            return run
           } catch (error) {
             if (snapshot || error.response?.status !== 404) throw error
             savedRunId = null
@@ -303,6 +311,16 @@ export function createVariantRunner(api, storage, { snapshot, onQueued } = {}) {
         }
         state.needsStatusCheck = false
         return run
+      })
+    },
+    cancelDraft() {
+      return serialise('cancel', async () => {
+        const id = requireRun()
+        if (!state.run.can_cancel_draft || state.run.queued_by_server) throw new Error('Draf tidak dapat dibatalkan.')
+        const run = (await api.cancelDraft(id)).data.data
+        validateRun(run)
+        if (run.run_id !== id || run.status !== 'cancelled') throw new Error('Pembatalan belum terkonfirmasi.')
+        clearDraft()
       })
     },
     step() {
@@ -353,11 +371,7 @@ export function createVariantRunner(api, storage, { snapshot, onQueued } = {}) {
     reset() {
       if (state.busy || state.needsStatusCheck || state.run?.required_fields?.length) return false
       if (state.run ? !['completed', 'partial', 'blocked'].includes(state.run.status) : !state.canDiscardDraft) return false
-      savedRunId = null
-      state.run = null
-      state.requestKey = null
-      state.canDiscardDraft = false
-      persist()
+      clearDraft()
       return true
     },
   }

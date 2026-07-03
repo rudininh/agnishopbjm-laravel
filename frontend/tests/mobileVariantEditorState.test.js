@@ -19,6 +19,24 @@ function inMemoryStorage() {
   }
 }
 
+test('uncertain cancellation keeps identity until recovery sees cancellation and looks up the current product', async () => {
+  const storage = inMemoryStorage()
+  const runner = createVariantRunner({
+    source: async () => response({ ...run, can_cancel_draft: true }),
+    cancelDraft: async () => { throw new Error('Offline') },
+  }, storage)
+  await runner.resume(product.product_id)
+  await assert.rejects(runner.cancelDraft(), /Offline/)
+  assert.equal(storage.saved()[0].runId, run.run_id)
+  const recovered = createVariantRunner({
+    show: async () => response({ ...run, status: 'cancelled', phase: 'cancelled' }),
+    source: async () => response({ ...run, run_id: 'new' }),
+  }, storage)
+  await recovered.resume(product.product_id)
+  assert.equal(recovered.state.run.run_id, 'new')
+  assert.deepEqual(storage.saved(), [{ runId: 'new' }])
+})
+
 test('new add waits for a proven sibling price and weight while photos follow Agni', () => {
   const draft = createVariantDraft(product)
   assert.equal(draft.operation, 'add')
