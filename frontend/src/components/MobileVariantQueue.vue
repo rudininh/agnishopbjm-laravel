@@ -1,7 +1,10 @@
 <template>
   <section class="process-queue" aria-label="Antrean Proses">
     <header>
-      <h2>Antrean Proses</h2>
+      <div>
+        <h2>Antrean Proses</h2>
+        <small v-if="checkedAt" class="sync" :class="{ stale: error }">Terakhir diperiksa {{ checkedAt }}</small>
+      </div>
       <button type="button" :disabled="loading || saving" @click="$emit('refresh'); readWorker()">Perbarui</button>
     </header>
     <div v-if="worker !== null" class="worker">
@@ -12,7 +15,7 @@
     <p v-if="workerError" role="alert">{{ workerError }}</p>
     <p role="status">{{ active }} proses aktif · {{ attention }} perlu tindakan</p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <p v-else-if="!runs.length">{{ loading ? 'Memuat antrean…' : 'Belum ada proses varian.' }}</p>
+    <p v-else-if="!runs.length">{{ loading && !checkedAt ? 'Memuat antrean…' : 'Belum ada proses varian.' }}</p>
     <div v-if="runs.length" class="jobs">
       <article v-for="run in runs" :key="run.run_id" :class="{ attention: needsAction(run) }">
         <strong>{{ run.operation === 'delete' ? 'Hapus' : run.operation === 'edit' ? 'Edit' : 'Tambah' }} · {{ run.variant_name || 'Produk ' + run.source_product_id }}</strong>
@@ -42,7 +45,7 @@ import { computed, ref, onMounted } from 'vue'
 import { mobileVariantService, mobileVariantDeletionService } from '@/services'
 import { activeVariantRun, variantChannels, variantOutcome } from '../pages/mobileVariantEditorState'
 
-const props = defineProps({ runs: { type: Array, required: true }, loading: Boolean, error: String })
+const props = defineProps({ runs: { type: Array, required: true }, loading: Boolean, error: String, checkedAt: String })
 const emit = defineEmits(['open', 'refresh'])
 const expanded = ref(null)
 const cancelling = ref(false)
@@ -113,6 +116,9 @@ const formatTime = value => new Date(value).toLocaleString('id-ID', { dateStyle:
 .process-queue { background: white; margin: 15px; padding: 14px; border-radius: 12px; color: #253247; font-size: 14px; }
 header, .shop { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
 h2 { font-size: 18px; margin: 0; }
+.sync { display: flex; align-items: center; gap: .35rem; margin-top: .2rem; font-variant-numeric: tabular-nums; }
+.sync::before { content: ''; width: .45rem; height: .45rem; border-radius: 50%; background: #15803d; }
+.sync.stale::before { background: #b45309; }
 p { margin: .3rem 0; }
 .jobs { max-height: 44vh; overflow-y: auto; }
 .worker { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; background: #f1f6fc; padding: .75rem; border-radius: .6rem; margin: .65rem 0; }
