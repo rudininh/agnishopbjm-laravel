@@ -11,6 +11,7 @@ use App\Services\StockConsistencyService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Mockery;
 use Tests\TestCase;
@@ -110,6 +111,27 @@ class MarketplaceOperationLeaseTest extends TestCase
 
         $this->assertArrayNotHasKey('token', $response->json('marketplace_operation'));
         $this->assertStringNotContainsString('remote-lease-token', $response->getContent());
+    }
+
+    public function test_stb_status_marks_an_overdue_completed_order_sync_as_warning(): void
+    {
+        Carbon::setTestNow('2026-11-15 06:00:00');
+        Config::set('stb.intervals.order_sync_minutes', 1);
+        Config::set('stb.worker.order_sync_command_timeout_seconds', 600);
+
+        DB::table('marketplace_sync_logs')->insert([
+            'source_marketplace' => 'stb_order_sync',
+            'target_marketplace' => 'marketplace_orders',
+            'status' => 'success',
+            'message' => 'completed',
+            'created_at' => '2026-11-15 05:45:00',
+            'updated_at' => '2026-11-15 05:45:00',
+        ]);
+
+        $status = app(StbRuntimeService::class)->status();
+
+        $this->assertSame('warning', $status['sync_watchdog']['status']);
+        $this->assertSame('2026-11-15 05:45:00', $status['sync_watchdog']['last_completed_at']);
     }
 
     public function test_stb_sync_releases_its_lease_when_finishing_throws(): void

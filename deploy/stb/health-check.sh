@@ -4,7 +4,7 @@ set -u
 APP_DIR="${APP_DIR:-/opt/agnishopbjm}"
 BACKEND_DIR="${BACKEND_DIR:-$APP_DIR/backend}"
 SUPERVISOR_PROGRAM="${STB_SUPERVISOR_PROGRAM:-agnishop-worker}"
-SUPERVISOR_PROGRAMS="${STB_SUPERVISOR_PROGRAMS:-$SUPERVISOR_PROGRAM agnishop-api agnishop-scheduler}"
+SUPERVISOR_PROGRAMS="${STB_SUPERVISOR_PROGRAMS:-$SUPERVISOR_PROGRAM agnishop-api}"
 STB_API_HEALTH_URL="${STB_API_HEALTH_URL:-http://127.0.0.1:8088/api/health}"
 EXIT_CODE=0
 
@@ -84,6 +84,12 @@ if [ -f /etc/cron.d/agnishop-scheduler ] && grep -q "schedule:run" /etc/cron.d/a
   ok "Cron scheduler installed"
 else
   warn "Cron scheduler not installed"
+fi
+
+if command -v supervisorctl >/dev/null 2>&1 && supervisorctl status agnishop-scheduler 2>&1 | grep -q "RUNNING"; then
+  warn "Duplicate Supervisor scheduler is running; remove agnishop-scheduler.conf"
+else
+  ok "No duplicate Supervisor scheduler"
 fi
 
 if command -v curl >/dev/null 2>&1; then

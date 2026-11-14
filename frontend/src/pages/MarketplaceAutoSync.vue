@@ -122,6 +122,11 @@
         <strong>{{ formatDate(stbStatus.last_order_sync_at) }}</strong>
       </article>
       <article>
+        <span>Order Sync Watchdog</span>
+        <strong :class="['badge', stbSyncWatchdog.badgeClass]">{{ stbSyncWatchdog.label }}</strong>
+        <small :title="stbSyncWatchdog.detail">{{ formatDate(stbSyncWatchdog.lastCompletedAt) }}</small>
+      </article>
+      <article>
         <span>Queue Worker Status</span>
         <strong :class="['badge', queueStatusClass]">{{ queueStatusLabel }}</strong>
       </article>
@@ -798,6 +803,7 @@
 import { computed, defineComponent, h, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { omnichannelService } from '@/services'
 import { canAuthorizeAccount, normalizeMarketplaceAccounts } from './marketplaceAccountReadinessState'
+import { describeStbSyncWatchdog } from './marketplaceAutoSyncStbState'
 
 const BROWSER_AUTO_SYNC_KEY = 'marketplace_auto_sync_browser_enabled'
 const BROWSER_AUTO_SYNC_INTERVAL_MS = 60 * 1000
@@ -959,6 +965,7 @@ const schedulerStatusLabel = computed(() => {
   return status === 'online' ? 'Online' : 'Offline'
 })
 const schedulerStatusClass = computed(() => stbStatus.value.scheduler_status?.status === 'online' ? 'success' : 'error')
+const stbSyncWatchdog = computed(() => describeStbSyncWatchdog(stbStatus.value.sync_watchdog))
 const bridgeStatusClass = computed(() => {
   if (bridgeStatus.value.status === 'ok') return 'success'
   if (bridgeStatus.value.status === 'warning') return 'neutral'
@@ -1905,10 +1912,11 @@ button:disabled { opacity:.6; cursor:not-allowed; }
 .browser-auto-strip div { display:flex; justify-content:space-between; align-items:center; gap:10px; background:#fff; border:1px solid #e2e8f0; border-radius:8px; padding:10px 12px; min-width:0; }
 .browser-auto-strip span { color:#64748b; font-size:12px; font-weight:800; }
 .browser-auto-strip strong:not(.badge) { color:#0f172a; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.stb-worker-strip { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; margin-bottom:14px; }
+.stb-worker-strip { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; margin-bottom:14px; }
 .stb-worker-strip article { display:grid; gap:6px; background:#fff; border:1px solid #bbf7d0; border-radius:8px; padding:12px; min-width:0; }
 .stb-worker-strip span { color:#166534; font-size:12px; font-weight:800; }
 .stb-worker-strip strong:not(.badge) { color:#0f172a; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.stb-worker-strip small { color:#64748b; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .runtime-strip { display:grid; grid-template-columns:1fr 1fr 1.2fr 1fr .8fr 1.8fr 2fr; gap:10px; margin-bottom:14px; }
 .runtime-strip article { display:grid; gap:6px; background:#fff; border:1px solid #dbeafe; border-radius:8px; padding:12px; min-width:0; }
 .runtime-strip span { color:#1d4ed8; font-size:12px; font-weight:800; }

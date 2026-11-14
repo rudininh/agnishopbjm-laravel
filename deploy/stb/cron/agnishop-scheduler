@@ -1,1 +1,1 @@
-* * * * * www-data cd /opt/agnishopbjm/backend && php artisan schedule:run >> /dev/null 2>&1
+* * * * * www-data /usr/bin/flock -n /tmp/agnishop-scheduler.lock /bin/sh -c 'cd /opt/agnishopbjm/backend && /usr/bin/php artisan schedule:run >> storage/logs/agnishop-scheduler.log 2>&1'

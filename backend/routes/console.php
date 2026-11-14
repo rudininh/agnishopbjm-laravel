@@ -433,10 +433,18 @@ if ($stbMode) {
 
     if ((bool) config('stb.features.order_sync', true)) {
         $orderSyncMinutes = (int) config('stb.intervals.order_sync_minutes', 5);
+        $orderSyncTimeoutSeconds = (int) config('stb.worker.order_sync_command_timeout_seconds', 600);
+        $orderSyncCommand = sprintf(
+            'timeout --foreground --signal=TERM --kill-after=15s %ds %s artisan agnishop:sync-orders --hours=%d',
+            $orderSyncTimeoutSeconds,
+            escapeshellarg(PHP_BINARY),
+            (int) config('stb.worker.hours', 24),
+        );
 
-        Schedule::command('agnishop:sync-orders --hours='.(int) config('stb.worker.hours', 24))
+        Schedule::exec($orderSyncCommand)
             ->cron($stbCron($orderSyncMinutes))
-            ->withoutOverlapping($stbOverlapMinutes($orderSyncMinutes, 3, 10));
+            ->runInBackground()
+            ->withoutOverlapping(max(3, (int) ceil($orderSyncTimeoutSeconds / 60) + 2));
     }
 
     $safetyCheckMinutes = (int) config('stb.intervals.safety_check_minutes', 15);

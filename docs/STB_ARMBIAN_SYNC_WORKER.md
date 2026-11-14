@@ -225,7 +225,7 @@ sudo chmod 0644 /etc/cron.d/agnishop-scheduler
 Isi cron:
 
 ```cron
-* * * * * www-data cd /opt/agnishopbjm/backend && php artisan schedule:run >> /dev/null 2>&1
+* * * * * www-data /usr/bin/flock -n /tmp/agnishop-scheduler.lock /bin/sh -c 'cd /opt/agnishopbjm/backend && /usr/bin/php artisan schedule:run >> storage/logs/agnishop-scheduler.log 2>&1'
 ```
 
 Saat `STB_SYNC_WORKER=true`, scheduler menjalankan:
@@ -234,6 +234,8 @@ Saat `STB_SYNC_WORKER=true`, scheduler menjalankan:
 - order sync setiap `ORDER_SYNC_INTERVAL_MINUTES` menit
 - safety check lite setiap `SAFETY_CHECK_INTERVAL_MINUTES` menit
 - marketplace lite setiap `FULL_MARKETPLACE_SYNC_INTERVAL_MINUTES` menit
+
+Cron adalah satu-satunya scheduler Laravel pada STB. Jangan menjalankan `php artisan schedule:work` melalui Supervisor karena akan menjalankan jadwal kedua. Perintah order sync dibatasi `STB_ORDER_SYNC_COMMAND_TIMEOUT_SECONDS` (default 600 detik). Bila proses melewati batas, proses dihentikan dan status `sync_watchdog` menjadi peringatan sampai sinkronisasi berikutnya selesai.
 
 Schedule berat lama tidak dijalankan otomatis di mode STB.
 
@@ -263,6 +265,7 @@ cd /opt/agnishopbjm/backend
 php artisan agnishop:runtime-status
 tail -f storage/logs/laravel-$(date +%F).log
 sudo supervisorctl status agnishop-worker
+sudo supervisorctl status agnishop-api
 sudo tail -f /var/log/syslog
 ```
 

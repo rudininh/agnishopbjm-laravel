@@ -135,6 +135,7 @@ class StbRuntimeService
         $lastHeartbeatAt = $runtime?->local_last_seen_at ?: Cache::get(self::CACHE_HEARTBEAT_KEY);
         $queueStatus = $this->queueStatus();
         $schedulerStatus = $this->schedulerStatus($runtime);
+        $syncWatchdog = $this->syncWatchdog();
         $disk = $this->diskStatus();
         $memory = $this->memoryStatus();
 
@@ -153,6 +154,7 @@ class StbRuntimeService
             'last_error' => $this->lastError(),
             'queue_status' => $queueStatus,
             'scheduler_status' => $schedulerStatus,
+            'sync_watchdog' => $syncWatchdog,
             'db_status' => $dbStatus,
             'disk_warning' => $disk,
             'memory_warning' => $memory,
@@ -217,6 +219,55 @@ class StbRuntimeService
             'status' => $online ? 'online' : 'offline',
             'last_tick_at' => $lastTickAt ? (string) $lastTickAt : null,
             'last_tick_status' => $runtime?->runner_last_scheduler_status ?? null,
+        ];
+    }
+
+    private function syncWatchdog(): array
+    {
+        if (! $this->hasTable('marketplace_sync_logs')) {
+            return [
+                'status' => 'unknown',
+                'last_completed_at' => null,
+                'overdue_seconds' => null,
+                'message' => 'Riwayat penyelesaian order sync STB belum tersedia.',
+            ];
+        }
+
+        $lastCompletedAt = DB::table('marketplace_sync_logs')
+            ->where('source_marketplace', 'stb_order_sync')
+            ->max('created_at');
+
+        if (! $lastCompletedAt) {
+            return [
+                'status' => 'unknown',
+                'last_completed_at' => null,
+                'overdue_seconds' => null,
+                'message' => 'STB belum mencatat order sync yang selesai.',
+            ];
+        }
+
+        try {
+            $ageSeconds = max(0, CarbonImmutable::parse($lastCompletedAt)->diffInSeconds(now()));
+        } catch (\Throwable) {
+            return [
+                'status' => 'unknown',
+                'last_completed_at' => (string) $lastCompletedAt,
+                'overdue_seconds' => null,
+                'message' => 'Waktu order sync STB terakhir tidak dapat dibaca.',
+            ];
+        }
+
+        $intervalSeconds = max(60, (int) config('stb.intervals.order_sync_minutes', 5) * 60);
+        $allowedAgeSeconds = (int) config('stb.worker.order_sync_command_timeout_seconds', 600) + (2 * $intervalSeconds);
+        $overdueSeconds = max(0, $ageSeconds - $allowedAgeSeconds);
+
+        return [
+            'status' => $overdueSeconds > 0 ? 'warning' : 'ok',
+            'last_completed_at' => (string) $lastCompletedAt,
+            'overdue_seconds' => $overdueSeconds,
+            'message' => $overdueSeconds > 0
+                ? 'STB belum menyelesaikan order sync dalam batas waktu. Periksa scheduler dan koneksi marketplace.'
+                : 'Order sync STB selesai dalam batas waktu.',
         ];
     }
 

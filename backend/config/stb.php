@@ -2,6 +2,7 @@
 
 $bool = static fn (string $key, bool $default = false): bool => filter_var(env($key, $default), FILTER_VALIDATE_BOOLEAN);
 $int = static fn (string $key, int $default, int $min = 1, int $max = 1440): int => max($min, min($max, (int) env($key, $default)));
+$orderSyncCommandTimeoutSeconds = $int('STB_ORDER_SYNC_COMMAND_TIMEOUT_SECONDS', 600, 60, 1800);
 
 return [
     'mode' => 'stb-sync-worker',
@@ -41,7 +42,8 @@ return [
         'retry_sleep_seconds' => $int('STB_SYNC_RETRY_SLEEP_SECONDS', 3, 0, 60),
         'order_product_refresh_limit' => $int('STB_ORDER_PRODUCT_REFRESH_LIMIT', 10, 1, 50),
         'heartbeat_timeout_minutes' => $int('STB_HEARTBEAT_TIMEOUT_MINUTES', 3, 1, 60),
-        'marketplace_operation_lease_seconds' => $int('STB_MARKETPLACE_OPERATION_LEASE_SECONDS', 3600, 60, 3600),
+        'order_sync_command_timeout_seconds' => $orderSyncCommandTimeoutSeconds,
+        'marketplace_operation_lease_seconds' => $int('STB_MARKETPLACE_OPERATION_LEASE_SECONDS', $orderSyncCommandTimeoutSeconds + 60, 60, 3600),
         'supervisor_program' => env('STB_SUPERVISOR_PROGRAM', 'agnishop-worker'),
     ],
 ];

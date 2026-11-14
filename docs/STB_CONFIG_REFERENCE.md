@@ -212,7 +212,7 @@ sudo systemctl restart cron
 Isi cron:
 
 ```cron
-* * * * * www-data cd /opt/agnishopbjm/backend && php artisan schedule:run >> /dev/null 2>&1
+* * * * * www-data /usr/bin/flock -n /tmp/agnishop-scheduler.lock /bin/sh -c 'cd /opt/agnishopbjm/backend && /usr/bin/php artisan schedule:run >> storage/logs/agnishop-scheduler.log 2>&1'
 ```
 
 ## Verifikasi
@@ -222,6 +222,7 @@ cd /opt/agnishopbjm/backend
 php artisan agnishop:runtime-status
 php artisan schedule:list
 sudo supervisorctl status agnishop-worker
+sudo supervisorctl status agnishop-api
 bash /opt/agnishopbjm/deploy/stb/health-check.sh
 ```
 
@@ -240,6 +241,7 @@ Yang harus terlihat:
 - `worker_online` berubah `true` setelah heartbeat/scheduler berjalan
 - `queue_status.status` idealnya `running` di STB Linux
 - `scheduler_status.status` menjadi `online` setelah cron berjalan
+- `sync_watchdog.status` menjadi `ok` setelah order sync STB selesai dalam batas waktu
 
 ## Restart Harian Saat Ada Perubahan Config
 

@@ -115,6 +115,7 @@ fi
 
 echo "==> Installing supervisor programs"
 $SUDO systemctl enable --now supervisor || true
+$SUDO rm -f /etc/supervisor/conf.d/agnishop-scheduler.conf
 if compgen -G "$REPO_ROOT/deploy/stb/supervisor/*.conf" >/dev/null; then
   for supervisor_conf in "$REPO_ROOT"/deploy/stb/supervisor/*.conf; do
     $SUDO cp "$supervisor_conf" "/etc/supervisor/conf.d/$(basename "$supervisor_conf")"
@@ -123,7 +124,6 @@ if compgen -G "$REPO_ROOT/deploy/stb/supervisor/*.conf" >/dev/null; then
   $SUDO supervisorctl update || true
   $SUDO supervisorctl restart agnishop-worker || true
   $SUDO supervisorctl restart agnishop-api || true
-  $SUDO supervisorctl restart agnishop-scheduler || true
 fi
 
 echo "==> Done"
