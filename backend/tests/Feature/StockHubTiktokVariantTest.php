@@ -47,6 +47,7 @@ class StockHubTiktokVariantTest extends TestCase
     private int $edits = 0;
     private int $uploads = 0;
     private string $mode = '';
+    private ?string $catalogStatus = 'ACTIVATE';
     private ?\Throwable $verificationFailure = null;
 
     public function test_failed_status_check_replaces_stale_pending_feedback_and_never_replays_edit(): void
@@ -65,6 +66,19 @@ class StockHubTiktokVariantTest extends TestCase
     }
     private bool $busy = false;
     private bool $coordinationError = false;
+
+    public function test_expired_token_during_addition_status_check_offers_same_run_refresh_without_replay(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());$id=$run['run_id'];
+        $this->verificationFailure=new \App\Services\MarketplaceTokenExpired();
+        $run=$this->postJson($this->base.'/runs/'.$id.'/step')->assertOk()->json('data');
+        $this->assertSame('token_expired',$run['verification']['code']??null);
+        $this->assertStringContainsString('Perbarui Token dan Periksa Status',$run['message']);
+        $this->assertSame('submitted_unverified',$run['status']);$this->assertFalse($run['can_retry']);$this->assertSame(1,$this->edits);
+        $this->verificationFailure=null;$this->mode='';
+        $run=$this->postJson($this->base.'/runs/'.$id.'/step')->assertOk()->json('data');
+        $this->assertSame('success',$run['status']);$this->assertSame($id,$run['run_id']);$this->assertSame(1,$this->edits);
+    }
 
     public function test_account_or_coordination_failure_before_readback_updates_latest_check_evidence(): void
     {
@@ -220,7 +234,7 @@ class StockHubTiktokVariantTest extends TestCase
                 return ['target'=>$this->targetData,'missing'=>array_values(array_filter($expected['variants'],fn($v)=>!in_array($v['seller_sku'],$skus,true)))];
             });
             $gateway->shouldReceive('page')->andReturn(['ids' => ['900', '910'], 'next' => null, 'total' => 2]);
-            $gateway->shouldReceive('catalogTarget')->andReturnUsing(fn ($id) => $id === '900' ? $this->targetData : ['id' => '910', 'skus' => [['id' => '911', 'seller_sku' => $this->mode === 'conflict' ? 'INT-10-BLUE' : 'OTHER']]]);
+            $gateway->shouldReceive('catalogTarget')->andReturnUsing(fn ($id) => $id === '900' ? $this->targetData : ['id' => '910', 'status'=>$this->catalogStatus, 'skus' => [['id' => '911', 'seller_sku' => $this->mode === 'conflict' ? 'INT-10-BLUE' : 'OTHER']]]);
             $gateway->shouldReceive('upload')->andReturnUsing(function ($variant) { $this->uploads++; if (($this->mode === 'image' && $variant['id'] === '103') || in_array($variant['id'],$this->failedImages,true)) { throw new \DomainException('Gambar varian gagal.'); } return 'tt-uri-'.$variant['id']; });
             $gateway->shouldReceive('prepareEdit')->andReturnUsing(function () {if($this->beforePrepareEdit)($this->beforePrepareEdit)();return function ($payload) {
                 $this->edits++; $this->sent = $payload;
@@ -526,6 +540,15 @@ class StockHubTiktokVariantTest extends TestCase
             $this->postJson($this->base.'/runs', ['source_product_id' => '10', 'request_key' => (string) Str::uuid(), ...$extra])->assertStatus(422);
         }
         $this->assertSame(0, $this->edits);
+    }
+
+    public static function deletedOwnershipStatuses(): array { return [['DELETED','success'],['SELLER_DEACTIVATED','blocked'],[null,'blocked']]; }
+
+    /** @dataProvider deletedOwnershipStatuses */
+    public function test_addition_catalog_ignores_only_fresh_explicit_deleted_product_ownership(?string $status,string $expected): void
+    {
+        $this->mode='conflict';$this->catalogStatus=$status;
+        $run=$this->finish($this->start());$this->assertSame($expected,$run['status']);$this->assertSame($expected==='success'?1:0,$this->edits);
     }
 
     public function test_legacy_entry_cannot_bypass_an_unresolved_new_batch(): void

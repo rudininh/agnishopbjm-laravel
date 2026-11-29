@@ -1,0 +1,9 @@
+# Verified repairs and historical bulk-add guards
+
+An old bulk-add audit can retain submitted_unverified after its SKU arrived and was later intentionally removed by an explicit Agni repair. Requiring that SKU to appear again blocks every subsequent addition despite a successful verified repair.
+
+During fresh addition preparation, allow only a historical action with the exact target partial-edit path and a known timestamp strictly before a successful accepted repair. The same source/target repair must have a valid complete saved audit and verified readback; its deleted SKU and original target SKU ID must match uniquely. The deleted target ID must still be absent from the current target snapshot. Other source/target runs, uncertain repairs, invalid audits, newer/unknown-time actions, unrelated missing SKUs and resurrected IDs remain blocked. Preserve original audit status/payload; no replay or marketplace writes. The next explicit addition reads current Agni normally.
+
+Validation: regression through real repair service and both source-bound/legacy interlock paths; negative evidence matrix; full affected backend suites. Real product check must exercise the complete addition prepare stage under marketplace GET-only middleware and a local transaction rollback, rather than only calling the payload builder.
+
+Completed 2026-10-24:14 evidence regressions186 assertions watched RED/GREEN, including unknown/different historical action sources for the legacy entry. Final affected backend348 tests3821 assertions passed; PHP lint/diff checks clean. Independent scoped review found no remaining P1/P2 issues after strengthening source binding. Actual full service preparation reached scanning with16 missing variants, no required fields, attempted_at null and no marketplace writes; local diagnostic transaction rolled back. Original historical actions are unchanged. Backend-only fix requires no frontend rebuild.

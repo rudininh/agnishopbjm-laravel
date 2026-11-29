@@ -27,6 +27,14 @@ class StockHubTiktokVariantGatewayTest extends TestCase
     private array $submitted = [];
     private string $sourceStatus='NORMAL';
 
+    public function test_expired_marketplace_token_is_identified_before_any_http_request(): void
+    {
+        DB::table('tiktok_tokens')->update(['access_token_expire_at'=>now()->subMinute()]);
+        try{$this->app->make(StockHubTiktokVariantGateway::class)->targetShop();$this->fail('Expired token was accepted');}
+        catch(\RuntimeException $e){$this->assertSame(\App\Services\MarketplaceTokenExpired::class,get_class($e));}
+        Http::assertNothingSent();
+    }
+
     protected function setUp(): void
     {
         parent::setUp();

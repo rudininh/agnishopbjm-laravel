@@ -186,13 +186,14 @@ class StockHubTiktokVariantService
             $fresh = $this->row($id);
             $attempted = $fresh->attempted_at !== null;
             if($checking) {
-                $state['verification']=['checked_at'=>now()->utc()->toIso8601String(),'outcome'=>'unavailable','code'=>'check_failed'];
+                $state['verification']=['checked_at'=>now()->utc()->toIso8601String(),'outcome'=>'unavailable','code'=>$e instanceof MarketplaceTokenExpired?'token_expired':'check_failed'];
                 if($e instanceof StockHubTiktokVariantCoverageMismatch)$state['verification']=[...$state['verification'],...$e->verification,'outcome'=>'mismatch'];
                 elseif($e instanceof StockHubTiktokVariantStockMismatch)$state['verification']=[...$state['verification'],'outcome'=>'mismatch','code'=>'stock_mismatch'];
             }
             if ($e instanceof StockHubTiktokVariantIdentityRepairRequired) { $state['repair_available'] = true; }
             $this->save($id, $attempted ? 'submitted_unverified' : 'blocked', $state, $attempted
-                ? ($e instanceof StockHubTiktokVariantStockMismatch || $e instanceof StockHubTiktokVariantCoverageMismatch ? $e->getMessage() : 'Hasil pengiriman varian belum dapat dipastikan. Gunakan Periksa Status; jangan menambahkan ulang.')
+                ? ($e instanceof MarketplaceTokenExpired?'Token akun kedaluwarsa. Gunakan Perbarui Token dan Periksa Status; varian tidak dikirim ulang.'
+                    :($e instanceof StockHubTiktokVariantStockMismatch || $e instanceof StockHubTiktokVariantCoverageMismatch ? $e->getMessage() : 'Hasil pengiriman varian belum dapat dipastikan. Gunakan Periksa Status; jangan menambahkan ulang.'))
                 : ($e instanceof \DomainException ? $e->getMessage() : 'Pemeriksaan varian gagal. Periksa akun, token, koneksi, dan katalog lalu coba kembali.'));
         } finally {
             $this->lease->release();
@@ -238,7 +239,7 @@ class StockHubTiktokVariantService
         $scan = &$state['scan'];
         if ($scan['queue']) {
             $id = array_shift($scan['queue']); $target = $this->gateway->catalogTarget($id);
-            if ($id !== $state['target_product_id']) {
+            if ($id !== $state['target_product_id'] && ($target['status'] ?? null) !== 'DELETED') {
                 $owned = array_column($state['source']['variants'], 'seller_sku');
                 foreach ($target['skus'] as $sku) {
                     $value = trim($sku['seller_sku']);

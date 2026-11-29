@@ -16,6 +16,8 @@ export function createTiktokVariantRepairController(api, options = {}) {
     runningStatuses: ['preparing', 'scanning', 'uploading', 'submitting', 'verifying'],
     checkableStatuses: ['submitted_unverified', 'under_review'],
     newRunStatuses: ['success', 'exists'], retryStatuses: ['blocked', 'rejected', 'success', 'exists'],
+    definitiveStartError: 'repair_start_blocked',
+    contextlessRequests: true,
     prerequisiteMessages: {
       agni_sku_pending: 'Normalisasi SKU Agni masih berjalan atau belum terverifikasi. Gunakan Periksa dan Lanjutkan SKU Agni untuk memeriksa kiriman lama dan melanjutkan mengikuti nama Agni terbaru.'
     },

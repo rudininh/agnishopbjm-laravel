@@ -69,7 +69,11 @@ class StockHubTiktokVariantRepairService
             if(!in_array($this->status($row),[...self::RUNNING,'under_review','submitted_unverified'],true))return $this->snapshot($row);
             if($this->delay($state)>0)return $this->show($id);
             unset($state['coordination_retry_at']);
-            try{$this->lease->acquire();$held=true;}catch(MarketplaceOperationBusy){$state['coordination_retry_at']=now()->addSeconds(5)->getTimestampMs();$this->save($id,$this->status($row),$state,'Menunggu proses marketplace lain selesai. Progres perbaikan tersimpan.');return $this->show($id);}
+            try{$this->lease->acquire();$held=true;}catch(MarketplaceOperationBusy){
+                $state['coordination_retry_at']=now()->addSeconds(5)->getTimestampMs();
+                if($row->attempted_at)$state['verification']=['checked_at'=>now()->utc()->toIso8601String(),'outcome'=>'unavailable','code'=>'coordination_busy'];
+                $this->save($id,$this->status($row),$state,'Menunggu proses marketplace lain selesai. Progres perbaikan tersimpan.');return $this->show($id);
+            }
             if(isset($state['target_shop_id']))$this->gateway->assertShop($state['target_shop_id']);
             if($row->attempted_at)$this->readback($row,$state);
             elseif($row->status==='preparing')$this->prepare($row,$state);
@@ -77,8 +81,14 @@ class StockHubTiktokVariantRepairService
             elseif($row->status==='uploading')$this->upload($row,$state);
             elseif($row->status==='submitting')$this->submit($row,$state);
         }catch(StockHubTiktokProductRejected $e){$fresh=$this->row($id);if($fresh->attempted_at)$state=json_decode($fresh->state,true,512,JSON_THROW_ON_ERROR);$this->save($id,'rejected',$state,$e->getMessage());}
-        catch(\Throwable $e){$fresh=$this->row($id);$attempted=$fresh->attempted_at!==null;if($attempted)$state=json_decode($fresh->state,true,512,JSON_THROW_ON_ERROR);$this->save($id,($state['invalid_audit']??false)?'blocked':($attempted?'submitted_unverified':'blocked'),$state,
-            $e instanceof \DomainException?$e->getMessage():($attempted?'Hasil perbaikan belum pasti. Periksa Status; jangan kirim ulang.':'Pemeriksaan perbaikan gagal. Periksa akun, token, koneksi dan katalog.'));}
+        catch(\Throwable $e){$fresh=$this->row($id);$attempted=$fresh->attempted_at!==null;if($attempted){
+                $state=json_decode($fresh->state,true,512,JSON_THROW_ON_ERROR);
+                $state['verification']=['checked_at'=>now()->utc()->toIso8601String(),'outcome'=>'unavailable','code'=>$e instanceof MarketplaceTokenExpired?'token_expired':'check_failed'];
+            }
+            $message=$e instanceof MarketplaceTokenExpired?($attempted?'Token akun kedaluwarsa. Gunakan Perbarui Token dan Periksa Status; perubahan tidak dikirim ulang.':'Token akun kedaluwarsa. Perbarui token akun lalu coba kembali.')
+                :($e instanceof \DomainException?$e->getMessage():($attempted?'Pemeriksaan terbaru belum berhasil. Periksa akun, token, dan koneksi lalu Periksa Status; perubahan tidak dikirim ulang.':'Pemeriksaan perbaikan gagal. Periksa akun, token, koneksi dan katalog.'));
+            $this->save($id,($state['invalid_audit']??false)?'blocked':($attempted?'submitted_unverified':'blocked'),$state,$message);
+        }
         finally{if($held)$this->lease->release();DB::table(self::GUARDS)->where('key','source:'.$row->source_product_id)->where('owner',$owner)->update(['owner'=>null,'expires_at'=>null]);}
         return $this->show($id);
     }
@@ -102,7 +112,7 @@ class StockHubTiktokVariantRepairService
         $scan=&$state['scan'];
         if($scan['queue']){
             $id=array_shift($scan['queue']);$target=$this->gateway->catalog($id);
-            if($id!==$row->target_product_id)foreach($target['skus'] as $sku)$this->require(!in_array(trim($sku['seller_sku']),array_column($state['source']['variants'],'seller_sku'),true)&&!preg_match('/^INT-'.preg_quote($row->source_product_id,'/').'-/i',trim($sku['seller_sku'])),'SKU Agni dimiliki produk TikTok lain. Perbaiki relasi katalog.');
+            if($id!==$row->target_product_id&&($target['status']??null)!=='DELETED')foreach($target['skus'] as $sku)$this->require(!in_array(trim($sku['seller_sku']),array_column($state['source']['variants'],'seller_sku'),true)&&!preg_match('/^INT-'.preg_quote($row->source_product_id,'/').'-/i',trim($sku['seller_sku'])),'SKU Agni dimiliki produk TikTok lain. Perbaiki relasi katalog.');
             $state['progress']['scanned_products']++;
         }elseif(!$scan['complete']){
             $page=$this->gateway->page($scan['cursor']);
@@ -160,20 +170,29 @@ class StockHubTiktokVariantRepairService
         $plan=$state['plan']??null;
         if(!is_array($plan)||!is_array($state['source']??null)||!is_array($plan['payload']['skus']??null)||!is_array($plan['changed']??null)||!is_array($plan['deleted']??null)
             ||(isset($state['audit_item_id'])&&!$this->gateway->validAudit($state['source'],$state['before']??[],$plan,$row->source_product_id,$row->target_product_id))){
-            $state['invalid_audit']=true;$this->save($row->id,'blocked',$state,'Audit perbaikan lama belum lengkap. Periksa Seller Center; perubahan tidak dikirim ulang.');return;
+            $state['invalid_audit']=true;
+            $state['verification']=['checked_at'=>now()->utc()->toIso8601String(),'outcome'=>'unavailable','code'=>'invalid_audit'];
+            $this->save($row->id,'blocked',$state,'Audit perbaikan lama belum lengkap. Periksa Seller Center; perubahan tidak dikirim ulang.');return;
         }
         $state['target_shop_id']??=$this->gateway->shop();$this->gateway->assertShop($state['target_shop_id']);
-        $result=$this->gateway->verify($row->target_product_id,$plan,$state['before']??[]);$this->gateway->assertShop($state['target_shop_id']);$state['result']=$this->result($plan);
+        $acceptedReadback=$row->accepted_at!==null;
+        $result=$this->gateway->verify($row->target_product_id,$plan,$state['before']??[],$acceptedReadback);$this->gateway->assertShop($state['target_shop_id']);$state['result']=$this->result($plan);$state['verification']=$result['verification'];
         if(in_array($result['status'],['success','under_review'],true))DB::table(self::TABLE)->where('id',$row->id)->update(['accepted_at'=>$row->accepted_at??now()]);
         if($result['status']==='success'){
             // Read again immediately before local reconciliation; neither version may drift.
-            $final=$this->gateway->verify($row->target_product_id,$plan,$state['before']??[]);$this->gateway->assertShop($state['target_shop_id']);
-            $this->require($final['status']==='success','Hasil TikTok berubah pada pemeriksaan terakhir. Periksa Status tanpa mengirim ulang.');
-            $source=$this->gateway->assertFreshRelation($row->source_product_id,$row->target_product_id,$state['source'],$plan,$state['allow_inactive_source']??false);
+            $final=$this->gateway->verify($row->target_product_id,$plan,$state['before']??[],$acceptedReadback);$this->gateway->assertShop($state['target_shop_id']);
+            $state['verification']=$final['verification'];
+            if($final['status']!=='success'){
+                $this->save($row->id,$final['status'],$state,'Hasil TikTok berubah pada pemeriksaan terakhir. Periksa Status tanpa mengirim ulang.');return;
+            }
+            $source=$this->gateway->assertFreshRelation($row->source_product_id,$row->target_product_id,$state['source'],$plan,$state['allow_inactive_source']??false,$acceptedReadback);
             $this->gateway->assertOwnership($source,[$final['live'],$final['review']]);
             DB::transaction(function()use($row,$state,$plan){$this->coordinationGuard('target:'.$row->target_product_id);$this->assertTargetAuditOwned($row,$state);$this->gateway->cache($row->target_product_id,$plan);
                 if(isset($state['audit_item_id'])){$evidence=json_decode(DB::table('tiktok_reconciliation_run_items')->where('id',$state['audit_item_id'])->value('result')??'',true);$evidence=is_array($evidence)?$evidence:[];$evidence['repair_verification']=['run_id'=>$row->id,'status'=>'verified'];DB::table('tiktok_reconciliation_run_items')->where('id',$state['audit_item_id'])->update(['status'=>'verified','result'=>json_encode($evidence),'updated_at'=>now()]);DB::table('tiktok_reconciliation_runs')->where('id',$state['audit_run_id'])->update(['status'=>'completed','completed_at'=>now(),'updated_at'=>now()]);}
-                StockHubTiktokVariantInterlock::finishLegacy($state['legacy_attempt_id']??null,'resolved');$this->save($row->id,'success',$state,'Identitas varian TikTok terverifikasi mengikuti Agni.');
+                StockHubTiktokVariantInterlock::finishLegacy($state['legacy_attempt_id']??null,'resolved');
+                $this->save($row->id,'success',$state,($state['verification']['stock_change_count']??0)>0
+                    ?'Identitas varian TikTok terverifikasi mengikuti Agni; stok TikTok terbaru dicatat tanpa menulis ulang stok.'
+                    :'Identitas varian TikTok terverifikasi mengikuti Agni.');
             });
         }else $this->save($row->id,$result['status'],$state,$result['status']==='under_review'?'Perbaikan terlihat pada versi pemeriksaan. Tunggu persetujuan TikTok lalu Periksa Status.':'Kedua versi TikTok belum cocok dengan perbaikan. Periksa Status; perubahan tidak dikirim ulang.');
     }
@@ -232,5 +251,5 @@ class StockHubTiktokVariantRepairService
             $state['message']=$message;DB::table(self::TABLE)->where('id',$id)->update(['status'=>$status,'state'=>json_encode($state,JSON_THROW_ON_ERROR),'updated_at'=>now()]);
         });
     }
-    private function snapshot(object $r): array { $s=json_decode($r->state,true,512,JSON_THROW_ON_ERROR);$status=$this->status($r);return ['run_id'=>$r->id,'source_product_id'=>$r->source_product_id,'remote_product_id'=>$r->target_product_id,'status'=>$status,'message'=>$s['message']??'','can_continue'=>in_array($status,self::RUNNING,true),'can_retry'=>$this->restartable($r),'progress'=>$s['progress']??['scanned_products'=>0,'uploaded_images'=>0,'total_images'=>0],'result'=>$s['result']??null,'next_step_after_ms'=>$this->delay($s)]; }
+    private function snapshot(object $r): array { $s=json_decode($r->state,true,512,JSON_THROW_ON_ERROR);$status=$this->status($r);return ['run_id'=>$r->id,'source_product_id'=>$r->source_product_id,'remote_product_id'=>$r->target_product_id,'status'=>$status,'message'=>$s['message']??'','can_continue'=>in_array($status,self::RUNNING,true),'can_retry'=>$this->restartable($r),'progress'=>$s['progress']??['scanned_products'=>0,'uploaded_images'=>0,'total_images'=>0],'result'=>$s['result']??null,'verification'=>$s['verification']??null,'next_step_after_ms'=>$this->delay($s)]; }
 }

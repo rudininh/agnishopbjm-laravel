@@ -10,6 +10,37 @@ const run = (status, extra = {}) => ({ run_id: 'repair-1', source_product_id: '1
 const crypto = { getRandomValues(bytes) { bytes.fill(8); return bytes } }
 const controller = (api, options = {}) => createTiktokVariantRepairController(api, { crypto, ...options })
 
+test('definitive repair-start rejection clears pending identity and shows the actual blocker', async () => {
+  const values=new Map();let starts=0
+  const c=controller({tiktokVariantRepairSource:async()=>response(null),startTiktokVariantRepair:async payload=>{
+    starts++;throw {response:{status:409,data:{error:{code:'repair_start_blocked',source_product_id:payload.source_product_id,request_key:payload.request_key,message:'Produk TikTok terkait belum dapat dipastikan.'}}}}
+  }},{storage:{getItem:key=>values.get(key),setItem:(key,value)=>values.set(key,value)}})
+  await c.start('10')
+  assert.equal(c.state.pendingKey,'');assert.equal(c.state.startBlocked,true)
+  assert.match(c.state.error,/Produk TikTok terkait/);assert.doesNotMatch(c.state.error,/Respons belum/)
+  assert.equal(JSON.parse(values.get('stock-hub-tiktok-variant-repairs:identifiers'))['10'],undefined)
+  assert.equal(starts,1)
+})
+
+for(const kind of ['unbound_key','unbound_source','unknown_code','unavailable'])test(`ambiguous start failure retains request identity: ${kind}`,async()=>{
+  const c=controller({tiktokVariantRepairSource:async()=>response(null),startTiktokVariantRepair:async payload=>{
+    const error={code:'repair_start_blocked',source_product_id:'10',request_key:payload.request_key,message:'Do not expose an untrusted error'}
+    if(kind==='unbound_key')error.request_key='other';if(kind==='unbound_source')error.source_product_id='20';if(kind==='unknown_code')error.code='unknown'
+    throw {response:{status:kind==='unavailable'?503:409,data:{error}}}
+  }})
+  await c.start('10');assert.ok(c.state.pendingKey);assert.notEqual(c.state.startBlocked,true)
+  assert.doesNotMatch(c.state.error,/untrusted/)
+})
+
+test('contextless repair retry after reload reuses the lost request even when an older repair exists',async()=>{
+  const values=new Map([['stock-hub-tiktok-variant-repairs:identifiers',JSON.stringify({10:{run_id:'repair-old',request_key:'lost-contextless'}})]])
+  let starts=0
+  const c=controller({tiktokVariantRepairSource:async()=>response(run('success',{run_id:'repair-old'})),startTiktokVariantRepair:async payload=>{
+    starts++;assert.deepEqual(payload,{source_product_id:'10',request_key:'lost-contextless'});return response(run('preparing',{run_id:'repair-new'}))
+  }},{maxSteps:0,storage:{getItem:key=>values.get(key),setItem:(key,value)=>values.set(key,value)}})
+  await c.recover('10');assert.equal(starts,0);await c.retryPending();assert.equal(starts,1);assert.equal(c.state.run.run_id,'repair-new')
+})
+
 test('source SKU prerequisite blocks repair writes, preserves lost identity, and clears on read-only recovery', async () => {
   let prerequisite = { code: 'agni_sku_pending' }, starts = 0
   const values = new Map([['stock-hub-tiktok-variant-repairs:identifiers', JSON.stringify({ 10: { request_key: 'saved-key' } })]])

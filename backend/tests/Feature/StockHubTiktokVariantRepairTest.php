@@ -21,14 +21,18 @@ class StockHubTiktokVariantRepairTest extends TestCase
     private array $sent = [];
     private int $edits = 0;
     private string $mode = '';
+    private ?string $catalogStatus = 'ACTIVATE';
     private ?\Closure $onEditPreparation = null;
+    private ?\Throwable $accountFailure = null;
+    private bool $coordinationBusy = false;
+    private ?\Closure $onTargetRead = null;
 
     protected function setUp(): void
     {
         parent::setUp(); Http::preventStrayRequests();
         Schema::create('shopee_product', function (Blueprint $t) { $t->id(); $t->string('item_id'); $t->string('shop_id'); $t->boolean('is_active')->default(true); });
         Schema::create('shopee_product_model', function (Blueprint $t) { $t->id(); $t->string('item_id'); $t->string('model_id'); $t->string('model_sku'); });
-        Schema::create('tiktok_products', function (Blueprint $t) { $t->id(); $t->string('product_id'); $t->string('sku_id'); $t->string('seller_sku'); $t->string('sku_name')->nullable(); $t->string('image_url')->nullable(); $t->boolean('is_active')->default(true); $t->timestamps(); });
+        Schema::create('tiktok_products', function (Blueprint $t) { $t->id(); $t->string('product_id'); $t->string('sku_id'); $t->string('seller_sku'); $t->string('sku_name')->nullable(); $t->string('image_url')->nullable(); $t->boolean('is_active')->nullable()->default(true); $t->timestamps(); });
         DB::table('shopee_product')->insert(['item_id'=>'10','shop_id'=>'11']);
         $variants=[];
         foreach ([['101','Rose','INT-10-RED'],['102','Blue','INT-10-BLUE'],['103','Green','INT-10-GREEN']] as [$id,$name,$sku]) {
@@ -45,14 +49,15 @@ class StockHubTiktokVariantRepairTest extends TestCase
         $this->review=$this->live; $this->review['skus'][0]['seller_sku']='INT-10-STALE';
         $this->snapshotData=['account_key'=>'tiktok-agnishopbjm','source_account_key'=>'shopee-agnishopbjm','source_product_id'=>'10','target_product_id'=>'900','source_complete'=>true,'target_complete'=>true,'mapping_conflicts'=>false,'source_variants'=>array_map(fn($v)=>array_intersect_key($v,array_flip(['id','name','seller_sku'])),$variants),'target_variants'=>array_map(fn($v)=>['id'=>$v['id'],'seller_sku'=>$v['seller_sku'],'name'=>$v['sales_attributes'][0]['value_name']],$rows)];
         $products=Mockery::mock(StockHubTiktokProductGateway::class);
-        $products->shouldReceive('target')->andReturnUsing(fn($id,$review=false)=>$review?$this->review:$this->live);
+        $products->shouldReceive('target')->andReturnUsing(function($id,$review=false){if($this->onTargetRead)($this->onTargetRead)($review);return $review?$this->review:$this->live;});
         $this->app->instance(StockHubTiktokProductGateway::class,$products);
         $orphans=Mockery::mock(OrphanVariantGateway::class); $orphans->shouldReceive('snapshot')->andReturnUsing(fn()=>$this->snapshotData); $this->app->instance(OrphanVariantGateway::class,$orphans);
         $gateway=Mockery::mock(StockHubTiktokVariantGateway::class);
         $gateway->shouldReceive('source')->andReturnUsing(fn()=>$this->sourceData);
-        $gateway->shouldReceive('targetShop')->andReturn('33'); $gateway->shouldReceive('assertTargetShop')->andReturnNull();
+        $gateway->shouldReceive('targetShop')->andReturn('33');
+        $gateway->shouldReceive('assertTargetShop')->andReturnUsing(function(){if($this->accountFailure)throw $this->accountFailure;});
         $gateway->shouldReceive('page')->andReturn(['ids'=>['900','910'],'next'=>null,'total'=>2]);
-        $gateway->shouldReceive('catalogTarget')->andReturnUsing(fn($id)=>$id==='900'?$this->live:['id'=>'910','skus'=>[['seller_sku'=>$this->mode==='conflict'?'INT-10-BLUE':'OTHER']]]);
+        $gateway->shouldReceive('catalogTarget')->andReturnUsing(fn($id)=>$id==='900'?$this->live:['id'=>'910','status'=>$this->catalogStatus,'skus'=>[['seller_sku'=>$this->mode==='conflict'?'INT-10-BLUE':'OTHER']]]);
         $gateway->shouldReceive('upload')->andReturn('new/image');
         $gateway->shouldReceive('prepareEdit')->andReturnUsing(function() {
             if($this->onEditPreparation)($this->onEditPreparation)();
@@ -66,11 +71,275 @@ class StockHubTiktokVariantRepairTest extends TestCase
             };
         });
         $this->app->instance(StockHubTiktokVariantGateway::class,$gateway);
-        $lease=Mockery::mock(MarketplaceStockMirrorLease::class); $lease->shouldReceive('acquire')->andReturnNull(); $lease->shouldReceive('renew')->andReturnNull(); $lease->shouldReceive('release')->andReturnNull(); $this->app->instance(MarketplaceStockMirrorLease::class,$lease);
+        $lease=Mockery::mock(MarketplaceStockMirrorLease::class); $lease->shouldReceive('acquire')->andReturnUsing(function(){if($this->coordinationBusy)throw new \App\Services\MarketplaceOperationBusy();}); $lease->shouldReceive('renew')->andReturnNull(); $lease->shouldReceive('release')->andReturnNull(); $this->app->instance(MarketplaceStockMirrorLease::class,$lease);
     }
     private function start(?string $key=null): array { return $this->postJson($this->base.'/runs',['source_product_id'=>'10','request_key'=>$key??(string)Str::uuid()])->assertOk()->json('data'); }
     private function step(array $run): array { return $this->postJson($this->base.'/runs/'.$run['run_id'].'/step')->assertOk()->json('data'); }
     private function finish(array $run): array { for($i=0;$i<30&&$run['can_continue'];$i++)$run=$this->step($run); return $run; }
+
+    public function test_deleted_cached_product_does_not_ambiguate_the_existing_live_repair_target(): void
+    {
+        Schema::table('tiktok_products',fn(Blueprint $t)=>$t->string('product_status')->nullable());
+        DB::table('tiktok_products')->where('product_id','900')->update(['product_status'=>'ACTIVATE']);
+        DB::table('tiktok_products')->insert(['product_id'=>'800','sku_id'=>'801','seller_sku'=>'INT-10-RED','product_status'=>'DELETED','is_active'=>false]);
+        $run=$this->start();$this->assertSame('preparing',$run['status']);$this->assertSame('900',$run['remote_product_id']);
+        $this->assertSame(0,$this->edits);Http::assertNothingSent();
+    }
+
+    public static function ambiguousCachedTargets(): array { return [[null,false],['SELLER_DEACTIVATED',false],['DELETED',true],['DELETED',null]]; }
+
+    public function test_mixed_deleted_and_live_cached_rows_keep_target_ambiguity_guard(): void
+    {
+        Schema::table('tiktok_products',fn(Blueprint $t)=>$t->string('product_status')->nullable());
+        DB::table('tiktok_products')->insert([
+            ['product_id'=>'800','sku_id'=>'801','seller_sku'=>'INT-10-RED','product_status'=>'DELETED','is_active'=>false],
+            ['product_id'=>'800','sku_id'=>'802','seller_sku'=>'OTHER','product_status'=>'ACTIVATE','is_active'=>true],
+        ]);
+        $this->postJson($this->base.'/runs',['source_product_id'=>'10','request_key'=>(string)Str::uuid()])->assertStatus(409)->assertJsonPath('error.code','repair_start_blocked');
+        $this->assertSame(0,DB::table('stock_hub_tiktok_variant_repair_runs')->count());Http::assertNothingSent();
+    }
+
+    /** @dataProvider ambiguousCachedTargets */
+    public function test_definitive_start_block_reports_bound_identity_without_creating_a_pending_repair(?string $status,?bool $active): void
+    {
+        Schema::table('tiktok_products',fn(Blueprint $t)=>$t->string('product_status')->nullable());
+        DB::table('tiktok_products')->insert(['product_id'=>'800','sku_id'=>'801','seller_sku'=>'INT-10-RED','product_status'=>$status,'is_active'=>$active]);
+        $key=(string)Str::uuid();
+        $this->postJson($this->base.'/runs',['source_product_id'=>'10','request_key'=>$key])->assertStatus(409)
+            ->assertJsonPath('error.code','repair_start_blocked')->assertJsonPath('error.source_product_id','10')->assertJsonPath('error.request_key',$key);
+        $this->assertSame(0,DB::table('stock_hub_tiktok_variant_repair_runs')->count());Http::assertNothingSent();
+    }
+
+    public static function conflictingCatalogStatuses(): array { return [['DELETED','success'],['SELLER_DEACTIVATED','blocked'],[null,'blocked']]; }
+
+    /** @dataProvider conflictingCatalogStatuses */
+    public function test_only_fresh_explicit_deleted_products_release_sku_ownership_in_catalog_scan(?string $status,string $expected): void
+    {
+        $this->mode='conflict';$this->catalogStatus=$status;
+        $run=$this->finish($this->start());$this->assertSame($expected,$run['status']);$this->assertSame($expected==='success'?1:0,$this->edits);
+    }
+
+    private function historicalDeletedVariantAction(): array
+    {
+        $run=$this->finish($this->start());$this->assertSame('success',$run['status']);
+        Schema::create('stock_master',function(Blueprint $t){$t->id();$t->string('shopee_product_id');});
+        $master=DB::table('stock_master')->insertGetId(['shopee_product_id'=>'10']);
+        Schema::create('sku_variant_actions',function(Blueprint $t){$t->id();$t->integer('stock_master_id');$t->string('target_channel');$t->string('action_type');$t->string('status');$t->json('payload');$t->timestamps();});
+        $action=DB::table('sku_variant_actions')->insertGetId(['stock_master_id'=>$master,'target_channel'=>'tiktok','action_type'=>'bulk_create_variant','status'=>'submitted_unverified',
+            'payload'=>json_encode(['mutation'=>['request'=>['method'=>'POST','path'=>'/product/202509/products/900/partial_edit']], 'outcome'=>['seller_sku'=>'INT-10-EXTRA']]),'created_at'=>now()->subDay(),'updated_at'=>now()->subDay()]);
+        return [$run,$action];
+    }
+
+    public function test_verified_repair_deletion_resolves_old_bulk_interlock_without_replaying_history(): void
+    {
+        [$run,$action]=$this->historicalDeletedVariantAction();
+        $before=DB::table('sku_variant_actions')->where('id',$action)->first();
+        $blocked=null;try{StockHubTiktokVariantInterlock::assertNoUnresolvedLegacy('900',$this->sourceData,$this->live);}catch(\DomainException $e){$blocked=$e->getMessage();}
+        $this->assertNull($blocked,'A verified later deletion must resolve the stale interlock.');
+        $legacy=StockHubTiktokVariantInterlock::beginLegacy('900',['INT-10-GREEN'],$this->live);
+        $this->assertNotNull($legacy);$this->assertSame(1,$this->edits);
+        $this->assertEquals($before,DB::table('sku_variant_actions')->where('id',$action)->first());
+        $this->assertSame('success',$this->getJson($this->base.'/runs/'.$run['run_id'])->assertOk()->json('data.status'));
+        Http::assertNothingSent();
+    }
+
+    public static function unsafeDeletedHistoryEvidence(): array
+    {
+        return [['newer_action'],['pending_repair'],['unaccepted_repair'],['failed_verification'],['different_source'],['different_action_source'],['unknown_action_source'],['different_target'],['wrong_deleted_id'],['reappeared_id'],['unplanned_sku'],['unknown_action_path'],['missing_before']];
+    }
+
+    /** @dataProvider unsafeDeletedHistoryEvidence */
+    public function test_old_bulk_interlock_requires_exact_verified_later_deletion_evidence(string $kind): void
+    {
+        [$run,$action]=$this->historicalDeletedVariantAction();
+        $row=DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$run['run_id'])->first();$state=json_decode($row->state,true);
+        if($kind==='newer_action')DB::table('sku_variant_actions')->where('id',$action)->update(['created_at'=>now()->addDay()]);
+        elseif($kind==='pending_repair')DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$row->id)->update(['status'=>'under_review']);
+        elseif($kind==='unaccepted_repair')DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$row->id)->update(['accepted_at'=>null]);
+        elseif($kind==='different_source')DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$row->id)->update(['source_product_id'=>'20']);
+        elseif($kind==='different_action_source')DB::table('stock_master')->update(['shopee_product_id'=>'20']);
+        elseif($kind==='unknown_action_source')DB::table('stock_master')->update(['shopee_product_id'=>'']);
+        elseif($kind==='different_target')DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$row->id)->update(['target_product_id'=>'910']);
+        elseif($kind==='reappeared_id'){$extra=$this->live['skus'][0];$extra['id']='903';$extra['seller_sku']='NEW-SKU';$this->live['skus'][]=$extra;}
+        elseif(in_array($kind,['unplanned_sku','unknown_action_path'],true)){
+            $audit=json_decode(DB::table('sku_variant_actions')->where('id',$action)->value('payload'),true);
+            if($kind==='unplanned_sku')$audit['outcome']['seller_sku']='INT-10-GREEN';else unset($audit['mutation']['request']['path']);
+            DB::table('sku_variant_actions')->where('id',$action)->update(['payload'=>json_encode($audit)]);
+        }else{
+            if($kind==='failed_verification')$state['verification']['outcome']='unavailable';
+            elseif($kind==='wrong_deleted_id')$state['plan']['deleted'][0]['id']='999';
+            elseif($kind==='missing_before')unset($state['before']);
+            DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$row->id)->update(['state'=>json_encode($state)]);
+        }
+        $checkingSource=in_array($kind,['different_action_source','unknown_action_source'],true)?[]:$this->sourceData;
+        try{StockHubTiktokVariantInterlock::assertNoUnresolvedLegacy('900',$checkingSource,$this->live);$this->fail('Unproven historical deletion must remain guarded: '.$kind);}
+        catch(\DomainException){$this->assertSame(1,$this->edits);$this->assertSame('submitted_unverified',DB::table('sku_variant_actions')->where('id',$action)->value('status'));}
+        Http::assertNothingSent();
+    }
+
+    public function test_failed_repair_status_check_replaces_stale_evidence_and_recovers_same_attempt(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());$id=$run['run_id'];
+        $attempt=DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->value('attempted_at');
+        $this->accountFailure=new \RuntimeException('private token and signed URL');$this->travel(2)->seconds();
+        $run=$this->step($run);
+        $this->assertSame('unavailable',$run['verification']['outcome']??null);
+        $this->assertNotEmpty($run['verification']['checked_at']??null);
+        $this->assertStringContainsString('Pemeriksaan terbaru',$run['message']);
+        $this->assertStringNotContainsString('private',json_encode($run));$this->assertSame(1,$this->edits);
+        $checked=$run['verification']['checked_at'];$this->travel(2)->seconds();$this->accountFailure=null;
+        $this->review['audit']['status']='APPROVED';$this->live=$this->review;
+        $run=$this->step($run);$this->assertSame('success',$run['status']);
+        $this->assertSame('verified',$run['verification']['outcome']);$this->assertNotSame($checked,$run['verification']['checked_at']);
+        $this->assertSame(2,$run['verification']['actual_count']);$this->assertSame(2,$run['verification']['expected_count']);
+        $this->assertSame($id,$run['run_id']);$this->assertSame(1,$this->edits);
+        $this->assertSame($attempt,DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->value('attempted_at'));
+        $before=DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->first();
+        $this->getJson($this->base.'/source/10')->assertOk()->assertJsonPath('data.verification.outcome','verified');
+        $this->assertEquals($before,DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->first());
+    }
+
+    public function test_repair_status_mismatch_reports_live_and_review_counts_without_resending(): void
+    {
+        $this->mode='timeout';$run=$this->finish($this->start());$run=$this->step($run);
+        $this->assertSame('submitted_unverified',$run['status']);
+        $this->assertSame('mismatch',$run['verification']['outcome']??null);
+        $this->assertSame(3,$run['verification']['actual_count']);$this->assertSame(3,$run['verification']['review_count']);
+        $this->assertSame(2,$run['verification']['expected_count']);$this->assertSame(1,$run['verification']['pending_deletion_count']);
+        $this->assertSame(1,$this->edits);$this->assertFalse($run['can_retry']);
+    }
+
+    public function test_busy_repair_check_records_unavailable_evidence_without_replaying(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());$this->coordinationBusy=true;$run=$this->step($run);
+        $this->assertSame('unavailable',$run['verification']['outcome']??null);
+        $this->assertSame('coordination_busy',$run['verification']['code']);$this->assertSame(1,$this->edits);
+    }
+
+    public function test_expired_token_after_repair_reports_refresh_action_and_preserves_attempt(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());$id=$run['run_id'];
+        $this->accountFailure=new \App\Services\MarketplaceTokenExpired();$run=$this->step($run);
+        $this->assertSame('token_expired',$run['verification']['code']??null);
+        $this->assertStringContainsString('Perbarui Token dan Periksa Status',$run['message']);
+        $this->assertFalse($run['can_retry']);$this->assertSame(1,$this->edits);
+        $this->accountFailure=null;$this->review['audit']['status']='APPROVED';$this->live=$this->review;
+        $run=$this->step($run);$this->assertSame('success',$run['status']);$this->assertSame($id,$run['run_id']);$this->assertSame(1,$this->edits);
+    }
+
+    public function test_final_repair_readback_drift_preserves_observed_mismatch_counts_without_caching(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());
+        $this->review['audit']['status']='APPROVED';$this->live=$this->review;$reads=0;
+        $this->onTargetRead=function(bool $review)use(&$reads){
+            if(!$review&&++$reads===2){$this->live['skus'][0]['price']['sale_price']='99000';$this->review=$this->live;}
+        };
+        $run=$this->step($run);
+        $this->assertSame('submitted_unverified',$run['status']);$this->assertSame('mismatch',$run['verification']['outcome']??null);
+        $this->assertSame(2,$run['verification']['actual_count']);$this->assertSame(2,$run['verification']['expected_count']);
+        $this->assertSame('Red',DB::table('tiktok_products')->where('sku_id','901')->value('sku_name'));$this->assertSame(1,$this->edits);
+    }
+
+    public function test_accepted_identity_repair_recovers_after_consistent_stock_movement_without_rewriting_history(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());$id=$run['run_id'];
+        $old=DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->first();$history=json_decode($old->state,true)['plan'];
+        $this->review['audit']['status']='APPROVED';$this->review['skus'][0]['inventory'][0]['quantity']=2;
+        $this->review['skus'][1]['inventory'][0]['quantity']=0;$this->live=$this->review;
+        $gateway=$this->app->make(\App\Services\StockHubTiktokVariantRepairGateway::class);
+        $this->assertFalse($gateway->matches($this->live,$history['payload']));
+        $this->assertSame('submitted_unverified',$gateway->verify('900',$history)['status']);
+        $run=$this->step($run);
+        $this->assertSame('success',$run['status']);$this->assertSame('verified_with_stock_changes',$run['verification']['code']??null);
+        $this->assertSame(2,$run['verification']['stock_change_count']);
+        $this->assertSame([2,0],array_column($run['verification']['stock_changes'],'current_quantity'));
+        $this->assertSame([7,7],array_column($run['verification']['stock_changes'],'submitted_quantity'));
+        $this->assertStringContainsString('stok TikTok terbaru',$run['message']);
+        $fresh=DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->first();
+        $this->assertSame($old->attempted_at,$fresh->attempted_at);$this->assertSame($old->accepted_at,$fresh->accepted_at);
+        $this->assertSame($history,json_decode($fresh->state,true)['plan']);$this->assertSame(1,$this->edits);
+        $this->assertSame([2,0],array_map(fn($r)=>$r['inventory'][0]['quantity'],$this->live['skus']));
+        $this->assertSame('Rose',DB::table('tiktok_products')->where('sku_id','901')->value('sku_name'));
+    }
+
+    public function test_accepted_repair_confirms_kept_identities_when_only_unsubmitted_source_variants_change(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());$id=$run['run_id'];
+        $old=DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->first();$history=json_decode($old->state,true)['plan'];
+        // A missing model now uses the name/SKU of a historically deleted target row.
+        $this->sourceData['variants'][2]['name']='Extra';$this->sourceData['variants'][2]['seller_sku']='INT-10-EXTRA';
+        $this->sourceData['variants'][2]['attributes'][0]['value_name']='Extra';
+        $this->sourceData['variants'][2]['attributes'][0]['image_url']='https://img.test/latest.jpg';
+        $this->sourceData['variants']=array_reverse($this->sourceData['variants']);
+        $this->snapshotData['source_variants']=array_map(fn($v)=>array_intersect_key($v,array_flip(['id','name','seller_sku'])),$this->sourceData['variants']);
+        DB::table('shopee_product_model')->where('model_id','103')->update(['model_sku'=>'INT-10-EXTRA']);
+        $this->review['audit']['status']='APPROVED';$this->review['skus'][0]['inventory'][0]['quantity']=2;$this->live=$this->review;
+        $run=$this->step($run);
+        $this->assertSame('success',$run['status']);$this->assertSame(1,$run['result']['missing_count']);
+        $this->assertSame(0,$run['verification']['pending_deletion_count']);$this->assertSame(1,$run['verification']['stock_change_count']);
+        $this->assertSame('Rose',DB::table('tiktok_products')->where('sku_id','901')->value('sku_name'));
+        $this->assertFalse((bool)DB::table('tiktok_products')->where('sku_id','903')->value('is_active'));
+        $fresh=DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$id)->first();
+        $this->assertSame($old->attempted_at,$fresh->attempted_at);$this->assertSame($old->accepted_at,$fresh->accepted_at);
+        $this->assertSame($history,json_decode($fresh->state,true)['plan']);$this->assertSame(1,$this->edits);
+        $this->assertSame('INT-10-EXTRA',DB::table('shopee_product_model')->where('model_id','103')->value('model_sku'));
+    }
+
+    public static function unrelatedSourceChanges(): array
+    {
+        return [['new_model'],['missing_model'],['shop'],['title'],['inconsistent_snapshot'],['model_mapping']];
+    }
+
+    /** @dataProvider unrelatedSourceChanges */
+    public function test_accepted_repair_missing_variant_exception_keeps_source_relation_guards(string $kind): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());
+        $this->sourceData['variants'][2]['name']='Other missing';
+        if($kind==='new_model'){$extra=$this->sourceData['variants'][2];$extra['id']='104';$extra['seller_sku']='INT-10-OTHER';$this->sourceData['variants'][]=$extra;}
+        elseif($kind==='missing_model')array_pop($this->sourceData['variants']);
+        elseif($kind==='shop')$this->sourceData['shop_id']='22';
+        elseif($kind==='title')$this->sourceData['title']='Changed product';
+        elseif($kind==='model_mapping')$this->snapshotData['target_variants'][0]['source_model_id']='103';
+        if($kind!=='inconsistent_snapshot')$this->snapshotData['source_variants']=array_map(fn($v)=>array_intersect_key($v,array_flip(['id','name','seller_sku'])),$this->sourceData['variants']);
+        $this->review['audit']['status']='APPROVED';$this->live=$this->review;
+        $run=$this->step($run);$this->assertSame('submitted_unverified',$run['status']);$this->assertFalse($run['can_retry']);
+        $this->assertSame('Red',DB::table('tiktok_products')->where('sku_id','901')->value('sku_name'));$this->assertSame(1,$this->edits);
+    }
+
+    public function test_unaccepted_repair_cannot_infer_success_from_inventory_only_mismatch(): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());
+        DB::table('stock_hub_tiktok_variant_repair_runs')->where('id',$run['run_id'])->update(['accepted_at'=>null]);
+        $this->review['audit']['status']='APPROVED';$this->review['skus'][0]['inventory'][0]['quantity']=2;$this->live=$this->review;
+        $run=$this->step($run);$this->assertSame('submitted_unverified',$run['status']);$this->assertSame('mismatch',$run['verification']['outcome']);
+        $this->assertSame('Red',DB::table('tiktok_products')->where('sku_id','901')->value('sku_name'));$this->assertSame(1,$this->edits);
+    }
+
+    public static function unsafeAcceptedStockReadback(): array
+    {
+        return [['review_quantity'],['warehouse'],['price'],['name'],['package'],['sku_id'],['negative_quantity'],['pending_review'],['source_identity']];
+    }
+
+    /** @dataProvider unsafeAcceptedStockReadback */
+    public function test_accepted_stock_movement_never_relaxes_other_repair_guards(string $kind): void
+    {
+        $this->mode='review';$run=$this->finish($this->start());
+        $this->review['audit']['status']='APPROVED';$this->review['skus'][0]['inventory'][0]['quantity']=2;$this->live=$this->review;
+        if($kind==='review_quantity')$this->review['skus'][0]['inventory'][0]['quantity']=3;
+        elseif($kind==='source_identity')$this->sourceData['variants'][0]['name']='Different';
+        else{
+            if($kind==='warehouse')foreach($this->live['skus'] as &$r)$r['inventory'][0]['warehouse_id']='other';
+            elseif($kind==='price')$this->live['skus'][0]['price']['sale_price']='99000';
+            elseif($kind==='name')$this->live['skus'][0]['sales_attributes'][0]['value_name']='Other';
+            elseif($kind==='package')$this->live['package_dimensions']['length']='80';
+            elseif($kind==='sku_id')$this->live['skus'][0]['id']='999';
+            elseif($kind==='negative_quantity')$this->live['skus'][0]['inventory'][0]['quantity']=-1;
+            elseif($kind==='pending_review')$this->live['audit']['status']='AUDITING';
+            unset($r);$this->review=$this->live;
+        }
+        $run=$this->step($run);$this->assertNotSame('success',$run['status']);$this->assertFalse($run['can_retry']);
+        $this->assertSame('Red',DB::table('tiktok_products')->where('sku_id','901')->value('sku_name'));$this->assertSame(1,$this->edits);
+    }
 
     public function test_duplicate_review_seller_sku_does_not_block_agni_repair_of_unique_live_variants(): void
     {
@@ -453,6 +722,7 @@ class StockHubTiktokVariantRepairTest extends TestCase
         DB::table('tiktok_reconciliation_run_items')->insert(['run_id'=>$id,'item_key'=>'900','action_type'=>'agni_source_reconcile','status'=>'attempted','source_fingerprint'=>str_repeat('a',64),'target_product_id'=>'900','payload'=>json_encode($audit),'result'=>json_encode(['original_evidence'=>'keep']),'created_at'=>now(),'updated_at'=>now()]);
         $this->getJson($this->base.'/source/10')->assertOk()->assertJsonPath('data.status','submitted_unverified');
         $run=$this->step(['run_id'=>$id]);$this->assertSame('blocked',$run['status']);$this->assertFalse($run['can_retry']);$this->assertSame(0,$this->edits);
+        $this->assertSame('unavailable',$run['verification']['outcome']??null);$this->assertSame('invalid_audit',$run['verification']['code']);
         $this->assertSame($id,$this->start()['run_id']);$this->assertSame(json_encode($audit),DB::table('tiktok_reconciliation_run_items')->value('payload'));
         $this->assertSame(['original_evidence'=>'keep'],json_decode(DB::table('tiktok_reconciliation_run_items')->value('result'),true));
     }

@@ -9,6 +9,16 @@
         <p>Pemeriksaan terakhir: <time :datetime="latestVerification.checked_at">{{ checkedTime(latestVerification.checked_at) }}</time></p>
         <p v-if="Number.isInteger(latestVerification.actual_count)">TikTok: {{ latestVerification.actual_count }} varian · Kiriman tersimpan: {{ latestVerification.expected_count }} varian.</p>
         <p v-if="latestVerification.missing_count">Belum ditemukan: {{ latestVerification.missing_count }} varian.</p>
+        <p v-if="latestVerification.pending_deletion_count">{{ latestVerification.pending_deletion_count }} varian yang direncanakan dihapus masih terlihat di versi aktif TikTok.</p>
+        <template v-if="latestVerification.stock_change_count">
+          <p>{{ latestVerification.stock_change_count }} varian memiliki stok yang berubah sejak kiriman. Hasil identitas diperiksa memakai data TikTok terbaru, tanpa menulis ulang stok.</p>
+          <ul class="variant-results">
+            <li v-for="variant in latestVerification.stock_changes" :key="`stock-${variant.seller_sku}`">
+              <strong>{{ variant.name }}</strong><small>{{ variant.seller_sku }}</small>
+              <span>Stok saat kiriman: {{ variant.submitted_quantity }} · Stok TikTok terbaru: {{ variant.current_quantity }}</span>
+            </li>
+          </ul>
+        </template>
         <p><strong>{{ verificationConclusion }}</strong></p>
       </div>
       <p v-if="displayError || formError" role="alert">{{ formError || displayError }}</p>
@@ -39,7 +49,7 @@
               <strong>{{ variant.name }}</strong><small v-if="variant.old_name">Sebelumnya: {{ variant.old_name }}</small><small>{{ variant.seller_sku }}</small><span>{{ repairVerified ? 'Diperbaiki mengikuti Agni' : 'Rencana perbaikan mengikuti Agni' }}</span>
             </li>
             <li v-for="variant in repair.run.result.deleted" :key="`deleted-${variant.seller_sku}`">
-              <strong>{{ variant.name }}</strong><small>{{ variant.seller_sku }}</small><span>{{ repairVerified ? 'Dihapus karena sudah tidak ada di Agni' : 'Rencana penghapusan: sudah tidak ada di Agni' }}</span>
+              <strong>{{ variant.name }}</strong><small>{{ variant.seller_sku }}</small><span>{{ repairVerified ? 'Penghapusan kiriman ini terverifikasi' : 'Rencana penghapusan: sudah tidak ada di Agni' }}</span>
             </li>
           </ul>
         </template>
@@ -76,7 +86,9 @@
         <button :disabled="busy || disabled" @click="startRepair">Perbaiki Mengikuti Agni</button>
       </div>
       <div class="variant-actions">
+        <button v-if="canRefreshTokens" :disabled="busy || disabled" @click="refreshTokensAndCheckStatus">Perbarui Token dan Periksa Status</button>
         <template v-if="showRepair">
+          <button v-if="repair.startBlocked && !repair.pendingKey && !(repair.run?.can_retry && ['blocked', 'rejected'].includes(repair.run.status))" :disabled="busy || disabled" @click="execute(() => repairController.start(sourceId))">Coba Lagi Perbaikan</button>
           <button v-if="repair.run?.can_continue" :disabled="busy || disabled" @click="execute(() => repairController.resume())">Lanjutkan Proses</button>
           <button v-if="['submitted_unverified', 'under_review'].includes(repair.run?.status) && repair.run.remote_product_id" :disabled="busy || disabled" @click="checkMarketplaceStatus(() => execute(() => repairController.checkStatus()))">Periksa Status</button>
           <button v-if="repair.run?.can_retry && ['blocked', 'rejected'].includes(repair.run.status) && !repair.pendingKey" :disabled="busy || disabled" @click="execute(() => repairController.retry())">Coba Lagi Perbaikan</button>
@@ -149,6 +161,12 @@ const repairAvailable = computed(() => repairEnabled && !normalizationBlocked.va
   && (state.value.run.repair_available === true || state.value.run.repair_check_available === true))
 const result = computed(() => variantRowResult(state.value.run))
 const latestVerification = computed(() => showRepair.value ? repair.value.run?.verification : (additionVisible.value ? state.value.run?.verification : null))
+const canRefreshTokens = computed(() => {
+  const selected = showRepair.value ? repair.value : state.value
+  return typeof omnichannelService.pullStbMarketplaceTokens === 'function' && !selected.pendingKey
+    && latestVerification.value?.code === 'token_expired' && selected.run?.remote_product_id
+    && ['submitted_unverified', 'under_review'].includes(selected.run?.status)
+})
 const verificationConclusion = computed(() => ({ verified: 'Pemeriksaan kiriman selesai dan terverifikasi di TikTok.',
   partial: 'Sebagian varian terverifikasi; periksa varian yang gagal.',
   under_review: 'Belum selesai; menunggu peninjauan TikTok.', mismatch: 'Belum selesai; data TikTok terbaru belum sesuai kiriman.',
@@ -164,6 +182,21 @@ async function checkMarketplaceStatus(action) {
   if (busy.value || props.disabled) return
   checkingMarketplace.value = true
   try { return await action() } finally { checkingMarketplace.value = false }
+}
+async function refreshTokensAndCheckStatus() {
+  if (!canRefreshTokens.value) return
+  const selectedController = showRepair.value ? repairController : controller
+  return execute(async () => {
+    formError.value = ''
+    checkingMarketplace.value = true
+    try {
+      const response = await omnichannelService.pullStbMarketplaceTokens()
+      if (response?.data?.data?.status !== 'success') throw Error('Token refresh not confirmed')
+      if (alive) await selectedController.checkStatus()
+    } catch {
+      if (alive) formError.value = 'Token belum dapat diperbarui. Periksa koneksi STB lalu coba kembali; perubahan produk tidak dikirim ulang.'
+    } finally { checkingMarketplace.value = false }
+  })
 }
 const packageTemplate = computed(() => packageTemplateText(state.value.run?.package_template))
 const needsPrice = computed(() => state.value.run?.required_fields?.some(field => field.key === 'manual_price'))

@@ -8,6 +8,115 @@ const run = (status, extra = {}) => ({ run_id: 'variant-ui', source_product_id: 
   status, can_continue: ['preparing', 'uploading', 'submitting', 'verifying'].includes(status), can_retry: status === 'blocked',
   context: {}, required_fields: [], progress: { scanned_products: 2, uploaded_images: 0, total_images: 2 }, message: 'Progres tersimpan', ...extra })
 
+test('definitive repair-start blocker is actionable and never appears as a lost response', async () => {
+  let starts=0,blocked=true
+  const api={tiktokVariantRepairSource:async()=>response(null),tiktokVariantAdditionSource:async()=>response(run('blocked',{can_retry:true,repair_available:true})),
+    startTiktokVariantRepair:async payload=>{starts++;if(!blocked)return response(run('success'));throw {response:{status:409,data:{error:{code:'repair_start_blocked',source_product_id:payload.source_product_id,request_key:payload.request_key,message:'Produk TikTok terkait belum dapat dipastikan.'}}}}}}
+  const view=mount(await loadComponent('../src/components/StockHubTiktokVariantAddition.vue',api),{})
+  try{
+    await view.app._instance.exposed.request({item_id:'10'},true);await tick()
+    await view.button('Perbaiki Mengikuti Agni').props.onClick();await tick()
+    assert.match(view.text(view.root),/Produk TikTok terkait belum dapat dipastikan/)
+    assert.doesNotMatch(view.text(view.root),/Respons perbaikan belum diterima|Ulangi Permintaan yang Sama/)
+    assert.ok(view.button('Coba Lagi Perbaikan'));assert.equal(starts,1)
+    blocked=false;await view.button('Coba Lagi Perbaikan').props.onClick();await tick()
+    assert.equal(starts,2);assert.ok(view.button('Lanjutkan Tambah Varian'))
+    assert.doesNotMatch(view.text(view.root),/Produk TikTok terkait belum dapat dipastikan|Respons perbaikan belum diterima/)
+  }finally{view.app.unmount()}
+})
+
+test('definitive rejection of a saved blocked or rejected repair keeps exactly one working retry', async () => {
+  for (const status of ['blocked', 'rejected']) {
+    let starts=0, blocked=true
+    const api={tiktokVariantRepairSource:async()=>response(run(status,{can_retry:true})),tiktokVariantAdditionSource:async()=>response(null),
+      startTiktokVariantRepair:async payload=>{starts++;if(!blocked)return response(run('success',{run_id:'new-repair'}));throw {response:{status:409,data:{error:{code:'repair_start_blocked',source_product_id:payload.source_product_id,request_key:payload.request_key,message:'Produk TikTok terkait belum dapat dipastikan.'}}}}}}
+    const view=mount(await loadComponent('../src/components/StockHubTiktokVariantAddition.vue',api),{})
+    try{
+      await view.app._instance.exposed.request({item_id:'10'},true);await tick()
+      await view.button('Coba Lagi Perbaikan').props.onClick();await tick()
+      assert.equal(starts,1);assert.match(view.text(view.root),/Produk TikTok terkait belum dapat dipastikan/)
+      assert.equal(view.all().filter(el=>el.type==='button'&&view.text(el).trim()==='Coba Lagi Perbaikan').length,1)
+      blocked=false;await view.button('Coba Lagi Perbaikan').props.onClick();await tick()
+      assert.equal(starts,2);assert.ok(view.button('Lanjutkan Tambah Varian'))
+      assert.doesNotMatch(view.text(view.root),/Produk TikTok terkait belum dapat dipastikan|Respons perbaikan belum diterima/)
+    }finally{view.app.unmount()}
+  }
+})
+
+test('verified repair explains observed stock changes and offers explicit addition without writing stock', async () => {
+  let writes=0
+  const saved=run('success',{result:{changed:[],deleted:[],missing_count:16},verification:{checked_at:'2026-10-24T02:03:04Z',outcome:'verified',code:'verified_with_stock_changes',actual_count:17,expected_count:17,stock_change_count:2,
+    stock_changes:[{name:'Mahogany',seller_sku:'INT-10-MAHOGANY',submitted_quantity:0,current_quantity:2},{name:'Beigi',seller_sku:'INT-10-BEIGI',submitted_quantity:4,current_quantity:1}]}})
+  const api={tiktokVariantRepairSource:async()=>response(saved),tiktokVariantAdditionSource:async()=>response(null),
+    startTiktokVariantRepair:async()=>{writes++},startTiktokVariantAddition:async()=>{writes++}}
+  const view=mount(await loadComponent('../src/components/StockHubTiktokVariantAddition.vue',api),{})
+  try{
+    await view.app._instance.exposed.request({item_id:'10'},true);await tick()
+    assert.match(view.text(view.root),/2 varian.*stok.*berubah/)
+    assert.match(view.text(view.root),/Mahogany.*0.*2/)
+    assert.match(view.text(view.root),/Beigi.*4.*1/)
+    assert.match(view.text(view.root),/tanpa menulis ulang stok/)
+    assert.ok(view.button('Lanjutkan Tambah Varian'));assert.equal(writes,0)
+    assert.doesNotMatch(view.text(view.root),/Belum selesai/)
+  }finally{view.app.unmount()}
+})
+
+test('expired-token recovery refreshes once and checks the same repair or addition before explicit continuation', async () => {
+  for (const kind of ['repair', 'addition']) {
+    let saved=run('submitted_unverified',{run_id:`${kind}-saved`,verification:{checked_at:'2026-10-24T01:02:03Z',outcome:'unavailable',code:'token_expired'}})
+    let release, pulls=0, checks=0, writes=0
+    const check=async id=>{checks++;assert.equal(id,`${kind}-saved`);saved={...saved,status:'success',verification:{checked_at:'2026-10-24T01:03:04Z',outcome:'verified',actual_count:15,expected_count:15},result:{changed:[],deleted:[],missing_count:10}};return response(saved)}
+    const api={tiktokVariantRepairSource:async()=>response(kind==='repair'?saved:null),tiktokVariantAdditionSource:async()=>response(kind==='addition'?saved:null),
+      pullStbMarketplaceTokens:async()=>{pulls++;return new Promise(resolve=>{release=resolve})},
+      stepTiktokVariantRepair:check,stepTiktokVariantAddition:check,
+      startTiktokVariantRepair:async()=>{writes++},startTiktokVariantAddition:async()=>{writes++}}
+    const view=mount(await loadComponent('../src/components/StockHubTiktokVariantAddition.vue',api),{})
+    try{
+      await view.app._instance.exposed.request({item_id:'10'},true);await tick()
+      const refresh=view.button('Perbarui Token dan Periksa Status');assert.ok(refresh)
+      const action=refresh.props.onClick();await tick()
+      await refresh.props.onClick();await tick();assert.equal(pulls,1);assert.equal(checks,0)
+      assert.equal(view.button('Muat Status Tersimpan').props.disabled,true)
+      release(response({status:'success'}));await action;await tick()
+      assert.equal(checks,1);assert.equal(writes,0)
+      assert.match(view.text(view.root),/Pemeriksaan kiriman selesai dan terverifikasi/)
+      assert.equal(view.button('Perbarui Token dan Periksa Status'),undefined)
+      if(kind==='repair')assert.ok(view.button('Lanjutkan Tambah Varian'))
+    }finally{view.app.unmount()}
+  }
+})
+
+test('failed or ambiguous token refresh keeps the saved repair and never checks or replays it', async () => {
+  for(const result of ['failure','malformed','partial']){
+    let checks=0,writes=0
+    const saved=run('submitted_unverified',{verification:{checked_at:'2026-10-24T01:02:03Z',outcome:'unavailable',code:'token_expired'}})
+    const api={tiktokVariantRepairSource:async()=>response(saved),tiktokVariantAdditionSource:async()=>response(null),
+      pullStbMarketplaceTokens:async()=>{if(result==='failure')throw Error('private token');return result==='malformed'?{}:response({status:'partial'})},
+      stepTiktokVariantRepair:async()=>{checks++},startTiktokVariantRepair:async()=>{writes++},startTiktokVariantAddition:async()=>{writes++}}
+    const view=mount(await loadComponent('../src/components/StockHubTiktokVariantAddition.vue',api),{})
+    try{
+      await view.app._instance.exposed.request({item_id:'10'},true);await tick()
+      const refresh=view.button('Perbarui Token dan Periksa Status');assert.ok(refresh);await refresh.props.onClick();await tick()
+      assert.equal(checks,0);assert.equal(writes,0)
+      assert.match(view.text(view.root),/Token belum dapat diperbarui/)
+      assert.doesNotMatch(view.text(view.root),/private/)
+      assert.equal(view.button('Lanjutkan Tambah Varian'),undefined)
+    }finally{view.app.unmount()}
+  }
+})
+
+test('unmount during token refresh prevents follow-up marketplace checks', async () => {
+  let release,checks=0
+  const saved=run('submitted_unverified',{verification:{outcome:'unavailable',code:'token_expired'}})
+  const api={tiktokVariantRepairSource:async()=>response(saved),tiktokVariantAdditionSource:async()=>response(null),
+    pullStbMarketplaceTokens:async()=>new Promise(resolve=>{release=resolve}),stepTiktokVariantRepair:async()=>{checks++}}
+  const view=mount(await loadComponent('../src/components/StockHubTiktokVariantAddition.vue',api),{})
+  await view.app._instance.exposed.request({item_id:'10'},true);await tick()
+  const refresh=view.button('Perbarui Token dan Periksa Status');assert.ok(refresh)
+  const action=refresh.props.onClick();await tick();view.app.unmount()
+  release(response({status:'success'}));await action;assert.equal(checks,0)
+})
+
 test('pending normalization can recover changed names and continue in the same modal without TikTok writes', async () => {
   let normalized=false, recoveries=0, sourceWrites=0, tiktokWrites=0
   let sku=run('submitted_unverified',{run_id:'sku-old',can_retry:false,result:{changed:[{name:'Latte',seller_sku:'INT-10-LATTE',status:'submitted_unverified'}]}})

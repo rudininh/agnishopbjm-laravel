@@ -108,18 +108,44 @@ class StockHubTiktokVariantInterlock
         if (! Schema::hasTable('sku_variant_actions')) { return; }
         $query = DB::table('sku_variant_actions as a')->where('a.target_channel', 'tiktok')->where('a.action_type', 'bulk_create_variant')
             ->where('a.status', 'submitted_unverified');
+        $hasActionSource=Schema::hasTable('stock_master')&&Schema::hasColumn('stock_master','shopee_product_id');
         if (isset($source['id'])) {
-            if (! Schema::hasTable('stock_master') || ! Schema::hasColumn('stock_master', 'shopee_product_id')) { return; }
+            if (! $hasActionSource) { return; }
             $query->join('stock_master as s', 'a.stock_master_id', '=', 's.id')->where('s.shopee_product_id', $source['id']);
-        }
-        $actions = $query->get(['a.payload']);
+        }elseif($hasActionSource)$query->leftJoin('stock_master as s','a.stock_master_id','=','s.id');
+        $actions = $query->get($hasActionSource?['a.*','s.shopee_product_id as historical_source_product_id']:['a.*']);
         foreach ($actions as $action) {
             $audit = json_decode($action->payload, true, 512, JSON_THROW_ON_ERROR);
             $path = $audit['mutation']['request']['path'] ?? null;
             if (is_string($path) && $path !== '/product/202509/products/'.$target.'/partial_edit') { continue; }
             $sku = $audit['outcome']['seller_sku'] ?? null;
+            $historicalSource=$action->historical_source_product_id??null;
+            // A later, verified operator repair may intentionally delete an old bulk result.
+            // Do not require that deleted identity to reappear, and do not rewrite/replay its audit.
+            if(is_string($sku)&&($counts[$sku]??0)===0&&$path==='/product/202509/products/'.$target.'/partial_edit'
+                &&is_scalar($historicalSource)&&ctype_digit((string)$historicalSource)
+                &&self::verifiedHistoricalDeletion($target,(string)$historicalSource,$snapshot,$sku,$action->created_at??null))continue;
             self::requireObserved(is_string($sku) ? [$sku] : [], $counts);
         }
+    }
+
+    private static function verifiedHistoricalDeletion(string $target,string $source,array $snapshot,string $sku,?string $created): bool
+    {
+        if($created===null||$created===''||($snapshot['id']??null)!==$target||!Schema::hasTable('stock_hub_tiktok_variant_repair_runs'))return false;
+        $repairs=DB::table('stock_hub_tiktok_variant_repair_runs')->where('target_product_id',$target)->where('source_product_id',$source)->where('status','success')
+            ->whereNotNull('accepted_at')->where('attempted_at','>',$created);
+        foreach($repairs->get() as $repair){
+            $state=json_decode($repair->state,true);$plan=$state['plan']??null;
+            if(!is_array($plan)||!is_array($state['source']??null)||!is_array($state['before']??null)||($state['verification']['outcome']??null)!=='verified')continue;
+            if(!app(StockHubTiktokVariantRepairGateway::class)->validAudit($state['source']??[],$state['before']??[],$plan,$repair->source_product_id,$target))continue;
+            $deleted=array_values(array_filter($plan['deleted'],fn($row)=>($row['seller_sku']??null)===$sku));
+            if(count($deleted)!==1)continue;
+            $id=$deleted[0]['id']??null;
+            $before=array_values(array_filter($state['before']['skus']??[],fn($row)=>($row['id']??null)===$id&&($row['seller_sku']??null)===$sku));
+            if(count($before)!==1||in_array($id,array_column($snapshot['skus']??[],'id'),true))continue;
+            return true;
+        }
+        return false;
     }
 
     private static function requireObserved(array $skus, array $counts): void

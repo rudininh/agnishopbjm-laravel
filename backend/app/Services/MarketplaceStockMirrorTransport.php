@@ -36,7 +36,7 @@ class MarketplaceStockMirrorTransport
         }
         $expiry = $token->access_token_expire_at ?? $token->expire_at ?? null;
         if (! $expiry || Carbon::parse($expiry)->lessThanOrEqualTo(now()->addMinutes(2))) {
-            throw new \RuntimeException('Token akun perlu disegarkan sebelum cleanup.');
+            throw new MarketplaceTokenExpired();
         }
         if ($shopee) {
             if (1 !== $tokens->pluck('shop_id')->unique()->count() || ! ($token->shop_id ?? null)) {

@@ -24,7 +24,11 @@ class StockHubTiktokVariantRepairGateway
             $skus=DB::table('shopee_product_model')->where('item_id',$source)->pluck('model_sku')->map(fn($s)=>trim((string)$s))->all();
             $query=DB::table('tiktok_products');
             if(Schema::hasColumn('tiktok_products','account_key'))$query->where('account_key',StockHubTiktokProductGateway::TARGET);
-            foreach($query->get(['product_id','seller_sku']) as $row) {
+            $hasStatus=Schema::hasColumn('tiktok_products','product_status')&&Schema::hasColumn('tiktok_products','is_active');
+            $rows=$query->get($hasStatus?['product_id','seller_sku','product_status','is_active']:['product_id','seller_sku']);
+            $deleted=$hasStatus?$rows->groupBy('product_id')->filter(fn($group)=>$group->every(fn($r)=>$r->product_status==='DELETED'&&in_array($r->is_active,[false,0,'0'],true)))->keys()->map('strval')->all():[];
+            foreach($rows as $row) {
+                if(in_array((string)$row->product_id,$deleted,true))continue;
                 if(in_array(trim((string)$row->seller_sku),$skus,true)||preg_match('/^INT-'.preg_quote($source,'/').'-/i',(string)$row->seller_sku))$ids[]=(string)$row->product_id;
             }
         }
@@ -65,7 +69,7 @@ class StockHubTiktokVariantRepairGateway
         }
     }
 
-    public function assertFreshRelation(string $sourceId,string $targetId,array $expectedSource,array $plan,bool $allowInactive = false): array
+    public function assertFreshRelation(string $sourceId,string $targetId,array $expectedSource,array $plan,bool $allowInactive = false,bool $acceptedReadback = false): array
     {
         $source=$this->variants->source($sourceId,$allowInactive);
         $snapshot=$this->orphans->snapshot(StockHubTiktokProductGateway::TARGET,$targetId);
@@ -75,7 +79,7 @@ class StockHubTiktokVariantRepairGateway
             &&($snapshot['source_complete']??false)===true&&($snapshot['target_complete']??false)===true
             &&($snapshot['mapping_conflicts']??true)===false,'Hubungan sumber Agni dan tujuan TikTok berubah. Periksa mapping; perubahan tidak dikirim ulang.');
         $canonical=new OrphanVariantClassifier();
-        $this->require($canonical->revision($this->sourceIdentity($source,$plan))===$canonical->revision($this->sourceIdentity($expectedSource,$plan)),
+        $this->require($canonical->revision($this->sourceIdentity($source,$plan,$acceptedReadback))===$canonical->revision($this->sourceIdentity($expectedSource,$plan,$acceptedReadback)),
             'Identitas sumber Agni berubah setelah perbaikan dikirim. Periksa Status dan katalog; perubahan tidak dikirim ulang.');
         $identity=fn($rows)=>array_map(fn($v)=>['id'=>(string)$v['id'],'name'=>$v['name'],'seller_sku'=>$v['seller_sku']],$rows);
         $this->require($canonical->revision($identity($source['variants']))===$canonical->revision($identity($snapshot['source_variants']??[])), 'Snapshot sumber Agni belum konsisten pada pemeriksaan terakhir.');
@@ -88,9 +92,16 @@ class StockHubTiktokVariantRepairGateway
     }
 
     /** After submission, sales and source repricing do not alter an accepted identity edit. */
-    private function sourceIdentity(array $source,array $plan): array
+    private function sourceIdentity(array $source,array $plan,bool $acceptedReadback = false): array
     {
         $variants=array_map(fn($v)=>array_intersect_key($v,array_flip(['id','name','seller_sku','attributes'])),$source['variants']??[]);
+        // An accepted edit only submitted retained rows. Missing rows are freshly prepared by the next addition.
+        // Keep the complete model-ID set frozen, and keep every retained identity/image guard unchanged.
+        $modelIds=array_column($variants,'id');
+        if($acceptedReadback){
+            $retained=array_column($plan['payload']['skus']??[],'seller_sku');
+            $variants=array_values(array_filter($variants,fn($v)=>in_array($v['seller_sku']??null,$retained,true)));
+        }
         $bySku=array_column($source['variants']??[],null,'seller_sku');$images=[];
         foreach($plan['changed']??[] as $change) {
             if(($change['name']??null)===($change['old_name']??null))continue;
@@ -99,7 +110,7 @@ class StockHubTiktokVariantRepairGateway
             $images[]=['id'=>$variant['id']??null,'url'=>$url];
         }
         return ['account_key'=>$source['account_key']??StockHubTiktokProductGateway::SOURCE,'id'=>$source['id']??null,
-            'shop_id'=>$source['shop_id']??null,'title'=>$source['title']??null,'variants'=>$variants,'planned_images'=>$images];
+            'shop_id'=>$source['shop_id']??null,'title'=>$source['title']??null,'model_ids'=>$modelIds,'variants'=>$variants,'planned_images'=>$images];
     }
 
     public function shop(): string { return $this->variants->targetShop(); }
@@ -110,14 +121,49 @@ class StockHubTiktokVariantRepairGateway
     public function edit(string $id,string $shop): \Closure { return $this->variants->prepareEdit($id,$shop); }
 
     /** No cache writes: runner performs a final fresh guard before committing local state. */
-    public function verify(string $id,array $plan,array $before=[]): array
+    public function verify(string $id,array $plan,array $before=[],bool $acceptedReadback=false): array
     {
         foreach(['package_weight','package_dimensions'] as $field)if(!isset($plan['payload'][$field])&&isset($before[$field]))$plan['payload'][$field]=$before[$field];
         $live=$this->products->target($id);$review=$this->products->target($id,true);
         $a=$this->matches($live,$plan['payload']??[]);$b=$this->matches($review,$plan['payload']??[]);
         $approved=true;
         foreach([$live,$review] as $p)$approved=$approved&&in_array($p['status']??null,['ACTIVATE','ACTIVE',4],true)&&($p['audit']['status']??null)==='APPROVED';
-        return ['status'=>$a&&$b&&$approved?'success':($b?'under_review':'submitted_unverified'),'live'=>$live,'review'=>$review];
+        $stockChanges=[];
+        if($acceptedReadback&&$approved&&(!$a||!$b)){
+            $changes=$this->acceptedStockChanges($live,$review,$plan['payload']??[]);
+            if($changes!==null&&$changes!==[]){$a=$b=true;$stockChanges=$changes;}
+        }
+        $status=$a&&$b&&$approved?'success':($b?'under_review':'submitted_unverified');
+        $expected=$plan['payload']['skus']??[];$liveRows=$live['skus']??[];$reviewRows=$review['skus']??[];
+        $liveById=array_column($liveRows,null,'id');
+        $missing=array_filter($expected,fn($row)=>!isset($liveById[$row['id']])||$liveById[$row['id']]['seller_sku']!==$row['seller_sku']);
+        $outcome=$status==='success'?'verified':($status==='under_review'?'under_review':'mismatch');
+        return ['status'=>$status,'live'=>$live,'review'=>$review,'verification'=>[
+            'checked_at'=>now()->utc()->toIso8601String(),'outcome'=>$outcome,'code'=>$stockChanges?'verified_with_stock_changes':($outcome==='mismatch'?'contract_mismatch':$outcome),
+            'actual_count'=>count($liveRows),'review_count'=>count($reviewRows),'expected_count'=>count($expected),'missing_count'=>count($missing),
+            'pending_deletion_count'=>count(array_intersect(array_column($plan['deleted']??[],'id'),array_column($liveRows,'id'))),
+            'stock_change_count'=>count($stockChanges),'stock_changes'=>$stockChanges,
+        ]];
+    }
+
+    /** Compare only accepted identity edits against agreed current stock; never build a new outgoing edit. */
+    private function acceptedStockChanges(array $live,array $review,array $body): ?array
+    {
+        try{
+            $expected=array_column($this->payload->retained(['skus'=>$body['skus']??null]),null,'id');
+            $current=array_column($this->payload->retained($live),null,'id');
+            $other=array_column($this->payload->retained($review),null,'id');
+            $comparison=$body;$changes=[];
+            foreach($comparison['skus'] as &$row){
+                $id=$row['id'];$a=$current[$id]??null;$b=$other[$id]??null;
+                if($a===null||$b===null||$a['inventory']!==$b['inventory'])return null;
+                $old=$expected[$id]['inventory'][0]['quantity'];$latest=$a['inventory'][0]['quantity'];
+                if($old!==$latest)$changes[]=['seller_sku'=>$row['seller_sku'],'name'=>implode(' / ',array_column($row['sales_attributes'],'value_name')),
+                    'submitted_quantity'=>$old,'current_quantity'=>$latest];
+                $row['inventory'][0]['quantity']=$latest;
+            }unset($row);
+            return $this->matches($live,$comparison)&&$this->matches($review,$comparison)?$changes:null;
+        }catch(\DomainException){return null;}
     }
 
     public function sameWritable(array $live,array $review): bool

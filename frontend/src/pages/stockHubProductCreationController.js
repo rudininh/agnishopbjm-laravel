@@ -9,7 +9,7 @@ export function createProductCreationController(api, config, options = {}) {
   const retryable = run => Boolean(run?.can_retry && retryStatuses.has(run.status))
   const storageKey = config.storageKey
   const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)))
-  const state = { sourceId: '', run: null, pendingKey: '', busy: false, paused: false, error: '', prerequisite: '' }
+  const state = { sourceId: '', run: null, pendingKey: '', busy: false, paused: false, error: '', prerequisite: '', startBlocked: false }
   let alive = true, pendingPayload = null, pendingPreviousRunId = '', identifiers = {}
   try { identifiers = JSON.parse(options.storage?.getItem(storageKey) || '{}') } catch {}
   const notify = () => { if (alive) options.onChange?.({ ...state }) }
@@ -75,7 +75,18 @@ export function createProductCreationController(api, config, options = {}) {
       if (!run?.run_id || String(run.source_product_id) !== state.sourceId) throw Error('Respons belum dapat dipastikan.')
       update(run, confirmedStart)
       return true
-    } catch {
+    } catch (error) {
+      const failure = error?.response?.data?.error
+      if (alive && confirmedStart && config.definitiveStartError && error?.response?.status === 409
+        && failure?.code === config.definitiveStartError && failure.source_product_id === state.sourceId && failure.request_key === state.pendingKey) {
+        state.pendingKey = ''; pendingPayload = null; pendingPreviousRunId = ''; state.paused = true; state.startBlocked = true
+        if (state.run?.run_id) identifiers[state.sourceId] = { run_id: state.run.run_id }
+        else delete identifiers[state.sourceId]
+        persist()
+        state.error = typeof failure.message === 'string' && failure.message.trim() && failure.message.length <= 500
+          ? failure.message : 'Perbaikan belum dimulai. Periksa hubungan produk lalu coba kembali.'
+        notify(); return false
+      }
       if (alive) await recoverFailure()
       return false
     }
@@ -104,7 +115,7 @@ export function createProductCreationController(api, config, options = {}) {
   }
   const execute = async action => {
     if (!alive || state.busy) return
-    busy(true); state.error = ''; state.paused = false
+    busy(true); state.error = ''; state.paused = false; state.startBlocked = false
     try { await action() } catch { if (alive) { state.paused = true; state.error = 'Status belum dapat dimuat. Periksa koneksi lalu muat status kembali.'; notify() } }
     finally { if (alive) busy(false) }
   }
