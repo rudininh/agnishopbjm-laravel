@@ -9,6 +9,7 @@ backend/storage/logs/*.log
 backend/storage/framework/views/*.php
 backend/bootstrap/cache/*.php
 backend/.phpunit.result.cache
+/.phpunit.result.cache
 frontend/node_modules/
 frontend/dist/
 frontend/.env
@@ -16,4 +17,5 @@ frontend/.env
 tools/gitashop-mass-upload-worker/.profile/
 .playwright-cli/
 output/playwright/
+output/stock-hub/
 tools/gita-order-scraper/.profile/
