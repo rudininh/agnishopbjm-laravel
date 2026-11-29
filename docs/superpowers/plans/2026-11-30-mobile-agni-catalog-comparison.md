@@ -38,9 +38,9 @@ $this->assertSame('different', $detail['variants'][0]['destinations']['tiktok-ag
 $this->assertSame(2, $detail['variants'][0]['destinations']['tiktok-agnishopbjm']['stock']);
 ```
 
-- [ ] **Step 2: Run RED.** `cd backend; php artisan test --filter=MobileAgniCatalogTest` must fail because the service or its outputs are absent.
+- [ ] **Step 2: Run RED.** `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` must fail because the service or its outputs are absent.
 - [ ] **Step 3: Implement the service.** Resolve unique source shop identity from active account-scoped tokens. Query only source shop products for the current page and source models in one batch. Feed source models to `MarketplaceVariantCoverageService::forProducts`. For each destination with a proven target ID, fetch target model/SKU/stock rows in batches scoped to target account or Gita shop; count one exact SKU match, otherwise return `unknown` or `missing_variant` according to coverage. Build summary counts from model states. If target catalog is unavailable, keep `unknown`; do not equate zero with null.
-- [ ] **Step 4: Run GREEN.** `cd backend; php artisan test --filter=MobileAgniCatalogTest` must pass.
+- [ ] **Step 4: Run GREEN.** `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` must pass.
 - [ ] **Step 5: Commit.** `git add backend/app/Services/MobileAgniCatalogService.php backend/tests/Feature/MobileAgniCatalogTest.php; git commit -m "feat(mobile): compare Agni catalog with saved destinations"`
 
 ### Task 2: Mobile API contract
@@ -54,9 +54,9 @@ $this->assertSame(2, $detail['variants'][0]['destinations']['tiktok-agnishopbjm'
 - `GET /api/mobile/products/detail?product_id=<id>` returns the source detail, including destination model states; never accepts a different account as source.
 
 - [ ] **Step 1: Add failing endpoint assertions.** Assert source-only search and pagination, 503 when the source shop identity is unavailable, 404 for a Gita product ID, and detail returns comparison rows.
-- [ ] **Step 2: Run RED.** `cd backend; php artisan test --filter=MobileAgniCatalogTest` must fail on the old union query and source-unscoped detail.
+- [ ] **Step 2: Run RED.** `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` must fail on the old union query and source-unscoped detail.
 - [ ] **Step 3: Wire controller to service.** Validate bounded query parameters, call `page()` and `detail()`, return sanitized availability errors, and preserve the existing write endpoints for source Shopee price changes.
-- [ ] **Step 4: Run GREEN.** `cd backend; php artisan test --filter=MobileAgniCatalogTest` must pass.
+- [ ] **Step 4: Run GREEN.** `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` must pass.
 - [ ] **Step 5: Commit.** `git add backend/app/Http/Controllers/MobileProductController.php backend/tests/Feature/MobileAgniCatalogTest.php; git commit -m "feat(mobile): serve source-only comparison API"`
 
 ### Task 3: Mobile presentation
@@ -86,7 +86,7 @@ assert.equal(variantComparison({ stock: 0, destinations: { 'tiktok-agnishopbjm':
 **Files:**
 - Modify only files above if verification reveals a concrete defect.
 
-- [ ] **Step 1: Run affected backend suites.** `cd backend; php artisan test --filter='MobileAgniCatalogTest|MarketplaceVariantCoverageServiceTest'` must pass.
+- [ ] **Step 1: Run affected backend suites.** Run `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` and `cd backend; .\vendor\bin\phpunit.bat --filter=MarketplaceVariantCoverageServiceTest`; both must pass.
 - [ ] **Step 2: Run frontend tests and build.** `cd frontend; npm test; npm run build` must pass.
 - [ ] **Step 3: Inspect local route and built output.** Verify `/mobile/kelola-produk` loads and the JSON list contains only Shopee Agni source products. Use read-only GET requests; do not expose customer data in reports.
 - [ ] **Step 4: Check changes.** `git diff --check; git status --short` must show no unintended changes.
