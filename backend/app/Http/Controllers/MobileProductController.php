@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\MobileStockAdjustmentService;
+use App\Services\MobileAgniCatalogService;
 use DomainException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -13,16 +14,14 @@ use InvalidArgumentException;
 
 class MobileProductController extends Controller
 {
-    public function index(Request $request): JsonResponse
+    public function index(Request $request, MobileAgniCatalogService $catalog): JsonResponse
     {
         try {
-            $this->ensureMobileProductColumns();
-
             $search = trim((string) $request->input('search', ''));
-            $marketplace = (string) $request->input('marketplace', 'all');
             $perPage = max(1, min(100, (int) $request->input('per_page', 20)));
+            $page = max(1, (int) $request->input('page', 1));
 
-            $products = $this->buildProductQuery($search, $marketplace)->paginate($perPage);
+            $products = $catalog->page($search, $perPage, $page);
 
             return response()->json([
                 'success' => true,
@@ -34,6 +33,8 @@ class MobileProductController extends Controller
                     'total' => $products->total(),
                 ],
             ]);
+        } catch (DomainException $exception) {
+            return response()->json(['success' => false, 'message' => $exception->getMessage()], 503);
         } catch (\Throwable $exception) {
             return response()->json([
                 'success' => false,
@@ -42,24 +43,24 @@ class MobileProductController extends Controller
         }
     }
 
-    public function show(Request $request): JsonResponse
+    public function show(Request $request, MobileAgniCatalogService $catalog): JsonResponse
     {
         try {
-            $this->ensureMobileProductColumns();
-
             $productId = trim((string) $request->input('product_id', ''));
-            $marketplace = (string) $request->input('marketplace', 'shopee');
-
-            abort_if($productId === '', 422, 'Product ID wajib diisi.');
-
-            $product = $marketplace === 'tiktok'
-                ? $this->getTiktokProductDetail($productId)
-                : $this->getShopeeProductDetail($productId);
+            if ($productId === '') {
+                return response()->json(['success' => false, 'message' => 'Product ID wajib diisi.'], 422);
+            }
+            $product = $catalog->detail($productId);
+            if ($product === null) {
+                return response()->json(['success' => false, 'message' => 'Produk Shopee AgniShopBJM tidak ditemukan.'], 404);
+            }
 
             return response()->json([
                 'success' => true,
                 'data' => $product,
             ]);
+        } catch (DomainException $exception) {
+            return response()->json(['success' => false, 'message' => $exception->getMessage()], 503);
         } catch (\Throwable $exception) {
             return response()->json([
                 'success' => false,
@@ -68,16 +69,14 @@ class MobileProductController extends Controller
         }
     }
 
-    public function updateStockPrice(Request $request): JsonResponse
+    public function updateStockPrice(Request $request, MobileAgniCatalogService $catalog): JsonResponse
     {
         try {
-            $this->ensureMobileProductColumns();
-
             $validator = Validator::make($request->all(), [
-                'marketplace' => 'required|in:shopee,tiktok',
+                'marketplace' => 'required|in:shopee',
                 'product_id' => 'required|string',
                 'variant_id' => 'required|string',
-                'stock' => 'required|integer|min:0',
+                'stock' => 'prohibited',
                 'price' => 'required|numeric|min:0',
                 'cost_price' => 'nullable|numeric|min:0',
             ]);
@@ -90,37 +89,52 @@ class MobileProductController extends Controller
                 ], 422);
             }
 
-            $marketplace = (string) $request->input('marketplace');
             $productId = (string) $request->input('product_id');
             $variantId = (string) $request->input('variant_id');
-            $stock = (int) $request->input('stock');
             $price = (float) $request->input('price');
             $costPrice = $request->filled('cost_price') ? (float) $request->input('cost_price') : null;
 
-            $result = $marketplace === 'tiktok'
-                ? $this->updateTiktokVariant($productId, $variantId, $stock, $price, $costPrice)
-                : $this->updateShopeeVariant($productId, $variantId, $stock, $price, $costPrice);
+            $shopId = $catalog->sourceShopId();
+            if ($shopId === null) {
+                return response()->json(['success' => false, 'message' => 'Akun Shopee AgniShopBJM belum dapat diidentifikasi.'], 503);
+            }
+            $isSource = DB::table('shopee_product')->where('item_id', $productId)->where('shop_id', $shopId)
+                ->where(function ($query) {
+                    $query->whereNull('status')->orWhere('status', '!=', 'DELETED');
+                })->exists();
+            if (! $isSource) {
+                return response()->json(['success' => false, 'message' => 'Produk Shopee AgniShopBJM tidak ditemukan.'], 404);
+            }
+
+            $this->ensureMobileProductColumns();
+            $data = ['price' => $price, 'updated_at' => now()];
+            if ($costPrice !== null) {
+                $data['cost_price'] = $costPrice;
+            }
+            $updated = DB::table('shopee_product_model')
+                ->where('item_id', $productId)->where('model_id', $variantId)->update($data);
+            if ($updated < 1) {
+                return response()->json(['success' => false, 'message' => 'Varian Shopee AgniShopBJM tidak ditemukan.'], 404);
+            }
 
             return response()->json([
                 'success' => true,
-                'message' => 'Stok dan harga berhasil diupdate',
-                'data' => $result,
+                'message' => 'Harga berhasil diperbarui',
+                'data' => ['product_id' => $productId, 'variant_id' => $variantId, 'price' => $price, 'cost_price' => $costPrice],
             ]);
         } catch (\Throwable $exception) {
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal update stok dan harga: '.$exception->getMessage(),
+                'message' => 'Gagal memperbarui harga: '.$exception->getMessage(),
             ], 500);
         }
     }
 
-    public function updateCostPrice(Request $request): JsonResponse
+    public function updateCostPrice(Request $request, MobileAgniCatalogService $catalog): JsonResponse
     {
         try {
-            $this->ensureMobileProductColumns();
-
             $validator = Validator::make($request->all(), [
-                'marketplace' => 'required|in:shopee,tiktok',
+                'marketplace' => 'required|in:shopee',
                 'product_id' => 'required|string',
                 'variant_id' => 'required|string',
                 'cost_price' => 'required|numeric|min:0',
@@ -134,19 +148,29 @@ class MobileProductController extends Controller
                 ], 422);
             }
 
-            $marketplace = (string) $request->input('marketplace');
             $productId = (string) $request->input('product_id');
             $variantId = (string) $request->input('variant_id');
             $costPrice = (float) $request->input('cost_price');
 
-            $updated = $marketplace === 'tiktok'
-                ? $this->tiktokVariantQuery($productId, $variantId)->update(['cost_price' => $costPrice, 'updated_at' => now()])
-                : DB::table('shopee_product_model')
-                    ->where('item_id', $productId)
-                    ->where('model_id', $variantId)
-                    ->update(['cost_price' => $costPrice, 'updated_at' => now()]);
+            $shopId = $catalog->sourceShopId();
+            if ($shopId === null) {
+                return response()->json(['success' => false, 'message' => 'Akun Shopee AgniShopBJM belum dapat diidentifikasi.'], 503);
+            }
+            $isSource = DB::table('shopee_product')->where('item_id', $productId)->where('shop_id', $shopId)
+                ->where(function ($query) {
+                    $query->whereNull('status')->orWhere('status', '!=', 'DELETED');
+                })->exists();
+            if (! $isSource) {
+                return response()->json(['success' => false, 'message' => 'Produk Shopee AgniShopBJM tidak ditemukan.'], 404);
+            }
 
-            abort_if($updated < 1, 404, 'Varian tidak ditemukan.');
+            $this->ensureMobileProductColumns();
+            $updated = DB::table('shopee_product_model')
+                ->where('item_id', $productId)->where('model_id', $variantId)
+                ->update(['cost_price' => $costPrice, 'updated_at' => now()]);
+            if ($updated < 1) {
+                return response()->json(['success' => false, 'message' => 'Varian Shopee AgniShopBJM tidak ditemukan.'], 404);
+            }
 
             return response()->json([
                 'success' => true,

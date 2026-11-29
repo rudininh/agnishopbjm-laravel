@@ -13,7 +13,9 @@
 - Use saved catalog tables only; GET routes never refresh remote marketplaces or write database rows.
 - Source account is exactly `shopee-agnishopbjm`; destinations are `tiktok-agnishopbjm` and `shopee-gitacollectionbjm`.
 - Compare numeric stocks per exact, unambiguous SKU; preserve zero and use `unknown` when evidence is insufficient.
+- Derive the Shopee Agni product-card stock total from compared variant stocks when those stocks are available.
 - Keep Stock Master adjustment behavior and source Shopee price editing behavior.
+- Authenticate price writes, reject stock fields, and scope them to Shopee Agni.
 - Display cached-data wording and available update timestamps.
 
 ---
@@ -47,15 +49,16 @@ $this->assertSame(2, $detail['variants'][0]['destinations']['tiktok-agnishopbjm'
 
 **Files:**
 - Modify: `backend/app/Http/Controllers/MobileProductController.php`
+- Modify: `backend/routes/api.php`
 - Test: `backend/tests/Feature/MobileAgniCatalogTest.php`
 
 **Interfaces:**
 - `GET /api/mobile/products` retains `success`, `data`, and `pagination`, but returns source-only summaries.
 - `GET /api/mobile/products/detail?product_id=<id>` returns the source detail, including destination model states; never accepts a different account as source.
 
-- [ ] **Step 1: Add failing endpoint assertions.** Assert source-only search and pagination, 503 when the source shop identity is unavailable, 404 for a Gita product ID, and detail returns comparison rows.
+- [ ] **Step 1: Add failing endpoint assertions.** Assert source-only search and pagination, 503 when the source shop identity is unavailable, 404 for a Gita product ID, and detail returns comparison rows. Assert price-only save requires login, rejects Gita/TikTok and stock input, updates only source price/cost, and preserves unknown stock.
 - [ ] **Step 2: Run RED.** `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` must fail on the old union query and source-unscoped detail.
-- [ ] **Step 3: Wire controller to service.** Validate bounded query parameters, call `page()` and `detail()`, return sanitized availability errors, and preserve the existing write endpoints for source Shopee price changes.
+- [ ] **Step 3: Wire controller to service.** Validate bounded query parameters, call `page()` and `detail()`, and return sanitized availability errors. Restrict the two mobile write routes to Sanctum-authenticated source Shopee products; make the form's write price-only and reject stock input.
 - [ ] **Step 4: Run GREEN.** `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` must pass.
 - [ ] **Step 5: Commit.** `git add backend/app/Http/Controllers/MobileProductController.php backend/tests/Feature/MobileAgniCatalogTest.php; git commit -m "feat(mobile): serve source-only comparison API"`
 
@@ -63,6 +66,8 @@ $this->assertSame(2, $detail['variants'][0]['destinations']['tiktok-agnishopbjm'
 
 **Files:**
 - Modify: `frontend/src/pages/MobileProductManagement.vue`
+- Modify: `frontend/src/App.vue`
+- Modify: `frontend/src/components/Navbar.vue`
 - Create: `frontend/src/pages/mobileCatalogComparisonState.js`
 - Test: `frontend/tests/mobileCatalogComparisonState.test.js`
 
@@ -77,7 +82,7 @@ assert.equal(variantComparison({ stock: 0, destinations: { 'tiktok-agnishopbjm':
 ```
 
 - [ ] **Step 2: Run RED.** `cd frontend; node --test tests/mobileCatalogComparisonState.test.js` must fail because the module is absent.
-- [ ] **Step 3: Implement helpers and Vue view.** Remove marketplace tabs and parameters, show source-only header and cached-data note, compact the HP guide with native `details`, retain Stock Master panel, render TikTok/Gita summary on each card and per-source-variant comparison in the modal. Keep the source price controls and Stock Master actions.
+- [ ] **Step 3: Implement helpers and Vue view.** Remove marketplace tabs and parameters, show source-only header and cached-data note, compact the HP guide with native `details`, retain Stock Master panel, render TikTok/Gita summary on each card and per-source-variant comparison in the modal. Keep the source price controls and Stock Master actions. In `App.vue`, hide Order Sync on this route; in `Navbar.vue`, use a closed drawer on this route so the content appears immediately on a phone.
 - [ ] **Step 4: Run GREEN and build.** `cd frontend; node --test tests/mobileCatalogComparisonState.test.js; npm run build` must pass.
 - [ ] **Step 5: Commit.** `git add frontend/src/pages/MobileProductManagement.vue frontend/src/pages/mobileCatalogComparisonState.js frontend/tests/mobileCatalogComparisonState.test.js; git commit -m "feat(mobile): show Agni destination comparisons"`
 
@@ -88,6 +93,6 @@ assert.equal(variantComparison({ stock: 0, destinations: { 'tiktok-agnishopbjm':
 
 - [ ] **Step 1: Run affected backend suites.** Run `cd backend; .\vendor\bin\phpunit.bat --filter=MobileAgniCatalogTest` and `cd backend; .\vendor\bin\phpunit.bat --filter=MarketplaceVariantCoverageServiceTest`; both must pass.
 - [ ] **Step 2: Run frontend tests and build.** `cd frontend; npm test; npm run build` must pass.
-- [ ] **Step 3: Inspect local route and built output.** Verify `/mobile/kelola-produk` loads and the JSON list contains only Shopee Agni source products. Use read-only GET requests; do not expose customer data in reports.
+- [ ] **Step 3: Inspect local route and built output.** Verify `/mobile/kelola-produk` loads and the JSON list contains only Shopee Agni source products. At a 390px browser viewport, verify the drawer is closed initially, Order Sync is absent, and a product detail shows source/target variant stock. Use read-only GET requests; do not expose customer data in reports.
 - [ ] **Step 4: Check changes.** `git diff --check; git status --short` must show no unintended changes.
 
