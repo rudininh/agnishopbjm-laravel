@@ -33,9 +33,12 @@ class MobileVariantIdentityTest extends TestCase
         }
         $snapshots[$gita]['variants'][] = ['id' => '23', 'seller_sku' => 'OLD', 'variation_values' => []];
         $this->assertSame('blocked', $prepare()->prepare($draft, $snapshots)['accounts'][$gita]['action']);
+        array_pop($snapshots[$gita]['variants']);
         $snapshots[$gita]['product_id'] = '999';
         $this->assertSame('blocked', $prepare()->prepare($draft, $snapshots)['accounts'][$gita]['action']);
         DB::table('marketplace_listings')->whereIn('account_key', [$gita,$tiktok])->delete();
+        $snapshots[$gita]['product_id'] = '21';
+        $this->assertSame('blocked', $prepare()->prepare($draft, $snapshots)['accounts'][$gita]['action']);
         $snapshots[$gita]['variants'] = [['id' => '23', 'seller_sku' => 'NEW', 'variation_values' => []]];
         $this->assertSame('blocked', $prepare()->prepare($draft, $snapshots)['accounts'][$gita]['action']);
         $snapshots[$gita]['variants'] = [];
@@ -46,5 +49,27 @@ class MobileVariantIdentityTest extends TestCase
         $this->assertSame('skip', $plan['accounts'][$tiktok]['action']);
         $snapshots[$gita]['sku_owners'][] = ['product_id' => '88', 'variant_id' => '99','seller_sku' => 'NEW'];
         $this->assertSame('blocked', $prepare()->prepare($draft, $snapshots)['accounts'][$gita]['action']);
+    }
+
+    public function test_add_and_edit_detect_dimension_aware_collisions(): void
+    {
+        $account = MobileVariantRunService::ACCOUNT_KEYS[0];
+        $values = [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'L']];
+        $draft = ['operation' => 'add', 'source_product_id' => '11', 'seller_sku' => 'NEW', 'variation_values' => $values];
+        $snapshot = ['shop_id' => '1', 'product_id' => '11', 'sku_owners' => [], 'variants' => [
+            ['id' => '13', 'seller_sku' => 'OTHER', 'variation_values' => array_reverse($values)],
+        ]];
+        $identity = app(MobileVariantIdentity::class);
+        $this->assertSame('blocked', $identity->prepare($draft, [$account => $snapshot])['source']['action']);
+
+        DB::table('marketplace_listings')->insert(['stock_master_id' => 7, 'account_key' => $account,
+            'channel' => 'shopee', 'remote_product_id' => '11', 'remote_variant_id' => '12',
+            'remote_identity_hash' => hash('sha256', '12'), 'seller_sku' => 'OLD']);
+        $draft['operation'] = 'edit';
+        $draft['source_variant_id'] = '12';
+        $snapshot['variants'][] = ['id' => '12', 'seller_sku' => 'OLD', 'variation_values' => $values];
+        $this->assertSame('blocked', $identity->prepare($draft, [$account => $snapshot])['source']['action']);
+        $snapshot['variants'][0]['variation_values'] = [['name' => 'Size', 'value' => 'Red'], ['name' => 'Color', 'value' => 'L']];
+        $this->assertSame('edit', $identity->prepare($draft, [$account => $snapshot])['source']['action']);
     }
 }

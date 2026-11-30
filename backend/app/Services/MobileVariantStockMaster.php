@@ -9,9 +9,6 @@ class MobileVariantStockMaster
     public function assertReady(array $plan): void
     {
         abort_unless(($plan['source']['action'] ?? null) === $plan['operation'], 409, 'Identitas sumber belum pasti.');
-        foreach ($plan['accounts'] as $account) {
-            abort_if($account['action'] === 'blocked', 409, $account['reason'] ?? 'Identitas belum pasti.');
-        }
         $id = $plan['stock_master_id'] ?? null;
         $conflicts = DB::table('stock_master')->where(function ($query) use ($plan) {
             $query->where('internal_sku', $plan['seller_sku'])->orWhere('shopee_seller_sku', $plan['seller_sku']);

@@ -59,10 +59,14 @@ class MobileVariantIdentity
         $skus = array_filter([$draft['seller_sku'], $oldSku], fn ($sku) => $sku !== null && $sku !== '');
         $matches = [];
         $variants = [];
+        $combination = $this->combination($draft['variation_values']);
         foreach ($snapshot['variants'] as $variant) {
             $id = (string) $variant['id'];
             if ($id === '' || isset($variants[$id])) {
                 return $blocked('ID varian ambigu.');
+            }
+            if ($id !== $candidateId && $this->combination($variant['variation_values']) === $combination) {
+                return $blocked('Kombinasi variasi sudah digunakan.');
             }
             $variants[$id] = $variant;
             if (in_array($variant['seller_sku'], $skus, true)) {
@@ -72,9 +76,6 @@ class MobileVariantIdentity
         if (count($matches) > 1 || ($candidateId !== null && (! isset($variants[$candidateId])
             || ($matches && $matches[0] !== $candidateId)))) {
             return $blocked('Identitas varian tidak sesuai.');
-        }
-        if ($candidateId === null && $editing && ! $source && $matches && $variants[$matches[0]]['seller_sku'] === $oldSku) {
-            $candidateId = $matches[0];
         }
         if ($candidateId === null && $matches) {
             return $blocked('SKU sudah digunakan.');
@@ -99,5 +100,16 @@ class MobileVariantIdentity
         }
 
         return $base + ['action' => 'add', 'reason' => null];
+    }
+
+    private function combination(array $values): array
+    {
+        $pairs = [];
+        foreach ($values as $value) {
+            $pairs[] = [mb_strtolower(trim($value['name'])), mb_strtolower(trim($value['value']))];
+        }
+        sort($pairs);
+
+        return $pairs;
     }
 }

@@ -40,6 +40,7 @@ class MobileVariantStockMasterTest extends TestCase
         $source = ['action' => 'add','product_id' => '11','variant_id' => null];
         $plan = $draft + ['source' => $source,'accounts' => ['shopee-agnishopbjm' => $source],
             'stock_master_id' => null,'product_name' => 'Shirt','variant_name' => 'Red'];
+        $plan['accounts']['shopee-gitacollectionbjm'] = ['action' => 'blocked', 'reason' => 'Konflik tujuan.'];
         $stock = app(MobileVariantStockMaster::class);
         $id = $stock->recordInitialStock($run, $plan);
         $this->assertSame($id, $stock->recordInitialStock($run, $plan));
