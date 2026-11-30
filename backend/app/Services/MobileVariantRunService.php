@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use stdClass;
@@ -85,6 +86,100 @@ class MobileVariantRunService
         return $run === null ? null : $this->snapshot($run);
     }
 
+    public function step(string $runId): array
+    {
+        $current = $this->show($runId);
+        $runId = $current['run_id'];
+        if (! in_array($current['phase'], ['prepare', 'stock_recording'], true)) {
+            return $current;
+        }
+        $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
+        if (! $claim->get()) {
+            return $this->show($runId);
+        }
+        $lease = app(MarketplaceStockMirrorLease::class);
+        try {
+            try {
+                $lease->acquire();
+            } catch (MarketplaceOperationBusy) {
+                return $this->show($runId);
+            }
+            try {
+                $run = DB::table('mobile_variant_runs')->where('id', $runId)->firstOrFail();
+                if ($run->phase !== $current['phase']) {
+                    return $this->snapshot($run);
+                }
+                $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                if ($run->phase === 'prepare') {
+                    $state['plan'] = $this->preparePlan($state['input']);
+                }
+                $lease->renew();
+
+                return DB::transaction(function () use ($run, $state, $claim) {
+                    $query = DB::table('mobile_variant_runs')->where('id', $run->id);
+                    $locked = $query->lockForUpdate()->firstOrFail();
+                    if ($locked->phase !== $run->phase || ! $claim->isOwnedByCurrentProcess()) {
+                        return $this->snapshot($locked);
+                    }
+                    $stocks = app(MobileVariantStockMaster::class);
+                    $plan = $state['plan'];
+                    $status = 'running';
+                    try {
+                        if ($run->phase === 'prepare') {
+                            $stocks->assertReady($plan);
+                            $state['source_pin'] = $plan['source'] + ['variant' => $plan['source_variant']];
+                            $state['source_fingerprint'] = hash('sha256', json_encode($state['source_pin'], JSON_THROW_ON_ERROR));
+                            $phase = 'stock_recording';
+                        } else {
+                            $stocks->recordInitialStock($run->id, $plan);
+                            $phase = 'agni_submitting';
+                        }
+                    } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+                        if ($e->getStatusCode() !== 409) {
+                            throw $e;
+                        }
+                        $status = $phase = 'blocked';
+                        $state['message'] = $e->getMessage();
+                        DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
+                    }
+                    $query->update(['phase' => $phase, 'status' => $status,
+                        'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+
+                    return $this->show($run->id);
+                }, 3);
+            } finally {
+                $lease->release();
+            }
+        } finally {
+            $claim->release();
+        }
+    }
+
+    private function preparePlan(array $draft): array
+    {
+        $snapshots = [];
+        foreach (self::ACCOUNT_KEYS as $key) {
+            try {
+                $snapshots[$key] = $key === self::ACCOUNT_KEYS[2]
+                    ? app(MobileVariantTiktokGateway::class)->snapshot($draft)
+                    : app(MobileVariantShopeeGateway::class)->snapshot($key, $draft);
+            } catch (\DomainException|\RuntimeException|\Illuminate\Http\Client\HttpClientException $e) {
+                if ($e instanceof \Illuminate\Database\QueryException) {
+                    throw $e;
+                }
+                $snapshots[$key] = [];
+            }
+        }
+
+        $plan = app(MobileVariantIdentity::class)->prepare($draft, $snapshots);
+        $plan['source_variant'] = $draft['operation'] === 'edit'
+            ? collect($snapshots[self::ACCOUNT_KEYS[0]]['variants'] ?? [])
+                ->first(fn (array $variant) => (string) $variant['id'] === $draft['source_variant_id'])
+            : null;
+
+        return $plan;
+    }
+
     private function findRequest(string $requestKey): ?stdClass
     {
         return DB::table('mobile_variant_runs')->where('request_key', $requestKey)->first();
@@ -99,6 +194,7 @@ class MobileVariantRunService
 
     private function snapshot(stdClass $run): array
     {
+        $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
         return [
             'run_id' => $run->id,
             'status' => $run->status,
@@ -108,8 +204,12 @@ class MobileVariantRunService
             'operation' => $run->operation,
             'stock_master_id' => isset($run->stock_master_id) ? (int) $run->stock_master_id : null,
             'required_fields' => [],
-            'accounts' => (object) [],
-            'message' => 'Draf varian tersimpan.',
+            'accounts' => $state['plan']['accounts'] ?? (object) [],
+            'message' => $state['message'] ?? match ($run->phase) {
+                'stock_recording' => 'Identitas varian telah diperiksa.',
+                'agni_submitting' => 'Stok varian siap.',
+                default => 'Draf varian tersimpan.',
+            },
         ];
     }
 }
