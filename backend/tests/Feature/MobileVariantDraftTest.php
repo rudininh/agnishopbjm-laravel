@@ -44,6 +44,68 @@ class MobileVariantDraftTest extends TestCase
         $this->assertDatabaseCount('mobile_variant_runs', 1);
     }
 
+    public function test_omitted_destination_values_default_to_agni_before_hashing(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $agniImage = (string) Str::uuid();
+        $gitaImage = (string) Str::uuid();
+        $input = [
+            ...$this->input(),
+            'prices' => ['agni' => 10000, 'gita' => 11000],
+            'images' => ['agni' => $agniImage, 'gita' => $gitaImage],
+        ];
+        $runId = $this->postJson(self::URL, $input)->assertOk()->json('data.run_id');
+
+        $this->postJson(self::URL, [
+            ...$input,
+            'prices' => ['agni' => 10000, 'gita' => 11000, 'tiktok' => 10000],
+            'images' => ['agni' => $agniImage, 'gita' => $gitaImage, 'tiktok' => $agniImage],
+        ])->assertOk()->assertJsonPath('data.run_id', $runId);
+        $this->postJson(self::URL, [
+            ...$input,
+            'images' => [...$input['images'], 'tiktok' => null],
+        ])->assertConflict();
+        $state = json_decode(DB::table('mobile_variant_runs')->where('id', $runId)->value('state'), true);
+        $this->assertSame(['agni' => 10000, 'gita' => 11000, 'tiktok' => 10000], $state['input']['prices']);
+        $this->assertSame(['agni' => $agniImage, 'gita' => $gitaImage, 'tiktok' => $agniImage], $state['input']['images']);
+
+        $this->postJson(self::URL, [
+            ...$this->input(),
+            'source_product_id' => '456',
+            'prices' => ['agni' => 10000],
+        ])->assertOk();
+    }
+
+    public function test_decimal_id_aliases_share_a_guard_and_recover_the_same_run(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $productId = '123456789012345678901234567890';
+        $variantId = '987654321098765432109876543210';
+        $input = [
+            ...$this->input(),
+            'operation' => 'edit',
+            'source_product_id' => '00'.$productId,
+            'source_variant_id' => '0'.$variantId,
+        ];
+        unset($input['initial_stock']);
+        $draft = $this->postJson(self::URL, $input)->assertOk()->json();
+        $this->getJson(self::URL.'/source/'.$productId)->assertOk()->assertExactJson($draft);
+        $this->getJson(self::URL.'/source/0'.$productId)->assertOk()->assertExactJson($draft);
+        $this->postJson(self::URL, [
+            ...$input,
+            'source_product_id' => $productId,
+            'source_variant_id' => $variantId,
+        ])->assertOk()->assertExactJson($draft);
+        $this->postJson(self::URL, [
+            ...$input,
+            'request_key' => (string) Str::uuid(),
+            'source_product_id' => $productId,
+        ])->assertConflict();
+        $this->assertSame($productId, $draft['data']['source_product_id']);
+        $this->assertSame($variantId, $draft['data']['source_variant_id']);
+        $this->assertDatabaseCount('mobile_variant_guards', 1);
+    }
+
     public function test_draft_reads_and_creation_make_no_marketplace_requests(): void
     {
         Http::fake();

@@ -78,7 +78,7 @@ class MobileVariantRunService
     {
         $run = DB::table('mobile_variant_guards as guards')
             ->join('mobile_variant_runs as runs', 'runs.id', '=', 'guards.run_id')
-            ->where('guards.source_product_id', $productId)
+            ->where('guards.source_product_id', MobileVariantInput::canonicalDecimalId($productId))
             ->first('runs.*');
 
         return $run === null ? null : $this->snapshot($run);

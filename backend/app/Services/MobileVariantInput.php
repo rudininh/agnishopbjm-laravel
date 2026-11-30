@@ -27,8 +27,8 @@ class MobileVariantInput
             'variation_values.*.value' => ['required', 'string'],
             'prices' => ['required', 'array:agni,gita,tiktok'],
             'prices.agni' => ['required', $integer, 'integer', 'min:1'],
-            'prices.gita' => ['required', $integer, 'integer', 'min:1'],
-            'prices.tiktok' => ['required', $integer, 'integer', 'min:1'],
+            'prices.gita' => ['sometimes', 'required', $integer, 'integer', 'min:1'],
+            'prices.tiktok' => ['sometimes', 'required', $integer, 'integer', 'min:1'],
             'initial_stock' => ['required_if:operation,add', 'missing_if:operation,edit', $integer, 'integer', 'min:0'],
             'images' => ['sometimes', 'array:agni,gita,tiktok'],
             'images.*' => ['nullable', 'uuid'],
@@ -42,11 +42,20 @@ class MobileVariantInput
         ])->validate();
 
         $input['request_key'] = strtolower($input['request_key']);
+        $input['source_product_id'] = self::canonicalDecimalId($input['source_product_id']);
+        if (isset($input['source_variant_id'])) {
+            $input['source_variant_id'] = self::canonicalDecimalId($input['source_variant_id']);
+        }
+
+        $input['prices'] += array_fill_keys(['gita', 'tiktok'], $input['prices']['agni']);
         $input['prices'] = array_map(static fn (int|string $price): int => (int) $price, $input['prices']);
         if (isset($input['initial_stock'])) {
             $input['initial_stock'] = (int) $input['initial_stock'];
         }
         if (isset($input['images'])) {
+            if (array_key_exists('agni', $input['images'])) {
+                $input['images'] += array_fill_keys(['gita', 'tiktok'], $input['images']['agni']);
+            }
             $input['images'] = array_map(
                 static fn (?string $assetId): ?string => $assetId === null ? null : strtolower($assetId),
                 $input['images'],
@@ -54,6 +63,11 @@ class MobileVariantInput
         }
 
         return $this->canonicalize($input);
+    }
+
+    public static function canonicalDecimalId(string $id): string
+    {
+        return ltrim($id, '0') ?: '0';
     }
 
     private function canonicalize(array $values): array
