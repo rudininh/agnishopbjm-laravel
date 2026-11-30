@@ -133,6 +133,7 @@ class MobileVariantShopeeGateway
             'seller_sku' => $sku, 'variation_values' => $tier['values'], 'image_id' => $image, 'image_tier' => $tier['image_tier'],
             'price' => $price, 'stock' => $stock, 'metadata' => $metadata, 'mutations' => $mutations,
             'tier_before' => $tier['changed'] ? $this->tierState($product) : null,
+            'existing_model_ids' => $action === 'add' ? array_column($product['variants'], 'id') : [],
         ];
     }
 
@@ -197,6 +198,100 @@ class MobileVariantShopeeGateway
     public function submit(string $accountKey, array $plan): array
     {
         return ($this->prepareSubmission($accountKey, $plan))();
+    }
+
+    public function verifyMutation(string $accountKey, array $plan, string $kind): array
+    {
+        $this->channel($accountKey);
+        $id = $this->id($plan['product_id'] ?? null);
+        $body = $plan['mutations'][$kind] ?? null;
+        $this->need(($plan['account_key'] ?? null) === $accountKey && is_array($body)
+            && (string) ($body['item_id'] ?? '') === $id, 'Rencana mutasi Shopee tidak valid.');
+        $read = $this->transport->prepareShopeeVariantRead($accountKey, $this->id($plan['shop_id'] ?? null));
+        $product = $this->product($read, $id);
+        $modelId = $plan['variant_id'];
+        $result = ['verified' => false, 'product_id' => $id, 'variant_id' => $modelId];
+        if (in_array($product['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true)) {
+            return $result;
+        }
+        if ($kind === 'update_tier_variation') {
+            $result['verified'] = $this->matchesTierMutation($product, $body);
+        } elseif ($kind === 'add_model') {
+            $row = $body['model_list'][0];
+            $matches = array_filter($product['models'], fn ($model) => $model['model_sku'] === $row['model_sku']);
+            $model = count($matches) === 1 ? reset($matches) : null;
+            $candidate = $model ? (string) $model['model_id'] : null;
+            $existing = $plan['existing_model_ids'] ?? array_map('strval', array_keys($plan['tier_before']['indexes'] ?? []));
+            if ($candidate !== null && ($modelId === null || $modelId === $candidate)
+                && (isset($plan['existing_model_ids']) || isset($plan['tier_before']['indexes']))
+                && ! in_array($candidate, $existing, true)
+                && $model['tier_index'] === $row['tier_index']
+                && $product['variants'][$candidate]['variation_values'] === $plan['variation_values']
+                && $this->matchesNumber(data_get($model, 'price_info.0.original_price'), $row['original_price'])
+                && $this->matchesStockMutation($model, $row['seller_stock'])
+                && $this->matchesMetadata($model, $row)) {
+                $result['verified'] = true;
+                $result['variant_id'] = $candidate;
+            }
+        } else {
+            $list = match ($kind) {
+                'update_model' => 'model',
+                'update_price' => 'price_list',
+                'update_stock' => 'stock_list',
+                default => throw new DomainException('Jenis mutasi Shopee tidak valid.'),
+            };
+            $row = $body[$list][0];
+            $this->need($modelId !== null && (string) $row['model_id'] === $modelId, 'ID model Shopee pada rencana berbeda.');
+            $model = $product['models'][$modelId] ?? null;
+            $result['verified'] = $model !== null && match ($kind) {
+                'update_model' => $model['model_sku'] === $row['model_sku'] && $this->matchesMetadata($model, $row),
+                'update_price' => $this->matchesNumber(data_get($model, 'price_info.0.original_price'), $row['original_price']),
+                'update_stock' => $this->matchesStockMutation($model, $row['seller_stock']),
+            };
+        }
+
+        return $result;
+    }
+
+    private function matchesStockMutation(array $model, array $expected): bool
+    {
+        $rows = data_get($model, 'stock_info_v2.seller_stock');
+
+        return is_array($rows) && count($rows) === 1 && $this->stock($model) === $expected[0]['stock']
+            && (! isset($expected[0]['location_id']) || ($rows[0]['location_id'] ?? null) === $expected[0]['location_id']);
+    }
+
+    private function matchesTierMutation(array $product, array $body): bool
+    {
+        $expected = $body[$product['tier_key']] ?? [];
+        if ($expected === [] || count($product['tiers']) !== count($expected)) {
+            return false;
+        }
+        $standard = $product['tier_key'] === 'standardise_tier_variation';
+        $list = $standard ? 'variation_option_list' : 'option_list';
+        foreach ($expected as $i => $tier) {
+            $actual = $product['tiers'][$i];
+            if ($this->tierName($tier, $standard) !== $this->tierName($actual, $standard)
+                || count($tier[$list]) !== count($actual[$list])) {
+                return false;
+            }
+            foreach ($tier[$list] as $j => $option) {
+                $observed = $actual[$list][$j];
+                $image = $standard ? ($option['image_id'] ?? null) : ($option['image']['image_id'] ?? null);
+                if ($this->optionName($option, $standard) !== $this->optionName($observed, $standard)
+                    || $this->optionImage($product, $i, $j) !== $image
+                    || (! empty($option['variation_option_id']) && $option['variation_option_id'] !== ($observed['variation_option_id'] ?? null))) {
+                    return false;
+                }
+            }
+        }
+        foreach ($body['model_list'] as $row) {
+            if (($product['models'][$row['model_id']]['tier_index'] ?? null) !== $row['tier_index']) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public function verify(string $accountKey, array $plan): array

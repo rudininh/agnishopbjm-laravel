@@ -15,6 +15,77 @@ class MobileVariantShopeeGatewayTest extends TestCase
 {
     private int $attempts = 0;
 
+    private ?\Closure $changeReadback = null;
+
+    public function test_tier_readback_after_lost_response_requires_retained_model_identity(): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway('lost-tier');
+        $plan = $gateway->prepare($account, $this->draft(), $this->identity());
+        try {
+            $gateway->submit($account, $plan + ['kind' => 'update_tier_variation']);
+            $this->fail('Expected a lost response.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame(1, $this->attempts);
+        }
+        $this->changeReadback = function (&$tiers, &$models) {
+            $models[0]['tier_index'] = [1];
+        };
+        $this->assertFalse($gateway->verifyMutation($account, $plan, 'update_tier_variation')['verified']);
+        $this->changeReadback = null;
+        $this->assertSame(['verified' => true, 'product_id' => '100', 'variant_id' => null],
+            $gateway->verifyMutation($account, $plan, 'update_tier_variation'));
+        $this->assertSame(1, $this->attempts);
+    }
+
+    public function test_added_model_requires_new_id_raw_sku_and_planned_combination(): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway('readback');
+        $plan = $gateway->prepare($account, $this->draft(), $this->identity());
+        $gateway->submit($account, $plan + ['kind' => 'update_tier_variation']);
+        $gateway->submit($account, $plan + ['kind' => 'add_model']);
+        foreach (['missing', 'wrong-sku', 'wrong-index', 'old-id'] as $mode) {
+            $this->changeReadback = function (&$tiers, &$models) use ($mode) {
+                match ($mode) {
+                    'missing' => array_pop($models),
+                    'wrong-sku' => $models[1]['model_sku'] .= ' ',
+                    'wrong-index' => [$models[0]['tier_index'], $models[1]['tier_index']] = [[1], [0]],
+                    'old-id' => [$models[0]['model_id'], $models[1]['model_id']] = [303, 101],
+                };
+            };
+            $this->assertFalse($gateway->verifyMutation($account, $plan, 'add_model')['verified'], $mode);
+        }
+        $this->changeReadback = null;
+        $this->assertSame(['verified' => true, 'product_id' => '100', 'variant_id' => '303'],
+            $gateway->verifyMutation($account, $plan, 'add_model'));
+        $this->assertSame(2, $this->attempts);
+    }
+
+    public function test_edit_steps_prove_only_the_fields_sent_for_pinned_model(): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway();
+        $draft = array_replace($this->draft(), ['operation' => 'edit', 'source_variant_id' => '101',
+            'stock' => 7, 'sku_weight' => ['value' => 500, 'unit' => 'GRAM']]);
+        $plan = $gateway->prepare($account, $draft, $this->identity('101'));
+        foreach (['update_model', 'update_price', 'update_stock'] as $kind) {
+            $this->changeReadback = null;
+            $gateway->submit($account, $plan + ['kind' => $kind]);
+            $this->assertFalse($gateway->verifyMutation($account, $plan, $kind)['verified']);
+            $this->changeReadback = function (&$tiers, &$models) use ($kind) {
+                $models[0] = array_replace($models[0], match ($kind) {
+                    'update_model' => ['model_sku' => 'NEW', 'weight' => '0.50'],
+                    'update_price' => ['price_info' => [['original_price' => 70000]]],
+                    'update_stock' => ['stock_info_v2' => ['seller_stock' => [['stock' => 7]]]],
+                });
+            };
+            $this->assertSame(['verified' => true, 'product_id' => '100', 'variant_id' => '101'],
+                $gateway->verifyMutation($account, $plan, $kind));
+        }
+        $this->assertSame(3, $this->attempts);
+    }
+
     public function test_signed_mutation_keeps_selected_account_and_sends_once(): void
     {
         $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
@@ -253,6 +324,9 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 }
                 if ($kind === 'update_tier_variation') {
                     $blue = true;
+                    if ($mode === 'lost-tier') {
+                        return (Http::failedConnection('timed out'))($request);
+                    }
                 }
                 if ($kind === 'add_model' && in_array($mode, ['readback', 'whitespace'], true)) {
                     $model = $request['model_list'][0];
@@ -273,6 +347,9 @@ class MobileVariantShopeeGatewayTest extends TestCase
             }
             if ($added !== null) {
                 $models[] = $added;
+            }
+            if ($kind === 'get_model_list' && $this->changeReadback !== null) {
+                ($this->changeReadback)($tiers, $models);
             }
             $catalog = ['item' => $mode === 'short' ? [] : [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false];
             if ($mode === 'paged' && $kind === 'get_item_list') {
