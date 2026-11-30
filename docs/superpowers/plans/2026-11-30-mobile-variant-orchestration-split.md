@@ -25,11 +25,13 @@
 | --- | --- |
 | `backend/app/Services/MobileVariantAttemptService.php` | One mutation attempt, safe result classification, and no-replay. |
 | `backend/app/Services/MobileVariantRunService.php` | One-step source and destination orchestration. |
+| `backend/app/Services/MobileVariantShopeeGateway.php` | Exact readback for one Shopee mutation before the next mutation. |
 | `backend/app/Services/MobileVariantTiktokGateway.php` | TikTok preflight before attempt marker. |
 | `backend/app/Http/Controllers/MobileVariantController.php` | Authenticated step/correct endpoints. |
 | `backend/routes/api.php` | New POST routes. |
 | `backend/tests/Feature/MobileVariantAttemptTest.php` | Durable attempt and ambiguous response cases. |
 | `backend/tests/Feature/MobileVariantSourceRunTest.php` | Stock Master and Shopee Agni sequence. |
+| `backend/tests/Feature/MobileVariantSourcePrepareTest.php` | Fresh identity pin, source preparation and initial stock. |
 | `backend/tests/Feature/MobileVariantTargetRunTest.php` | Gita/TikTok continuation and partial outcomes. |
 | `backend/tests/Feature/MobileVariantRunApiTest.php` | HTTP validation, correction, reload, and safe snapshots. |
 
@@ -55,15 +57,36 @@ try { $accepted = $send(); } catch (\Throwable) { return $this->reconcile($runId
 - [ ] **Step 4: Run GREEN.** Run both focused test files and relevant legacy TikTok variant tests. Confirm `GET` recovery sends no POST.
 - [ ] **Step 5: Commit.** Commit service, gateway adjustment, migration if needed, and tests as `feat: persist mobile variant mutation attempts`.
 
-### Task 2: Stock Master and Shopee Agni source sequence
+### Task 2: Shopee mutation-specific readback
 
-**Files:** Modify `MobileVariantRunService.php`; create `backend/tests/Feature/MobileVariantSourceRunTest.php`.
+**Files:** Modify `MobileVariantShopeeGateway.php`; extend `backend/tests/Feature/MobileVariantShopeeGatewayTest.php`.
 
-**Interfaces:** `MobileVariantRunService::step(string $runId): array` advances at most one preparation/upload/mutation/verification action. It uses Task 1 `dispatch` and existing `MobileVariantStockMaster::recordInitialStock/linkVerifiedAgni`.
+**Interfaces:** `MobileVariantShopeeGateway::verifyMutation(string $accountKey, array $plan, string $kind): array` returns `{verified: bool, product_id, variant_id|null}`. It makes signed GETs only. Existing `verify()` remains the full final contract check.
 
-- [ ] **Step 1: Write failing tests.** Add variant: fresh snapshots → identity plan → one opening Stock Master row → Shopee Agni tier/model/price/stock steps → exact readback → linked listing. Edit variant: preserve owner/ledger, remote ID pin, update SKU and price, stock from Stock Master. Rejected Agni leaves new stock row without mapping and does not start targets. Timeout leaves attempted marker and repeated step uses readback only.
-- [ ] **Step 2: Run RED.** `cd backend; php vendor/bin/phpunit tests/Feature/MobileVariantSourceRunTest.php`.
-- [ ] **Step 3: Implement.** Resolve fresh Shopee Agni, Gita, and TikTok snapshots through their gateways, then prepare and pin the identity; save a source plan in run state. Task 3 will revalidate each target before its write. Call `recordInitialStock` before Shopee POST. For each Shopee mutation kind, invoke Task 1 attempt service and advance only after appropriate acceptance/readback. Call `linkVerifiedAgni` only after full Agni verification. Capture `source` account result and `stock_master_id` in safe state. Lease/guard protection wraps the step; a second concurrent step returns current snapshot without a second POST.
+- [ ] **Step 1: Write failing tests.** After `update_tier_variation`, verify the new option and retained model tier indices without requiring the not-yet-added model. After `add_model`, require the new model ID, SKU and tier combination. For `update_model`, `update_price`, and `update_stock`, require the pinned model and exact fields modified by that request. Simulate accepted write with stale readback, then later visibility. Simulate lost response followed by readback; no verifier sends POST.
+- [ ] **Step 2: Run RED.** `cd backend; php vendor/bin/phpunit tests/Feature/MobileVariantShopeeGatewayTest.php`.
+- [ ] **Step 3: Implement.** Reuse account-pinned GET methods, preserving raw SKU byte comparison and account/shop/model pins. Keep unrelated model fields untouched during each per-kind check. For tier verification, compare every pre-existing model's tier option identity so an accepted tier update cannot reassign a sibling. Return `verified=false` for stale snapshots, not a claimed acceptance.
+
+```php
+return match ($kind) {
+    'update_tier_variation' => $this->verifyTierMutation($accountKey, $plan),
+    'add_model' => $this->verifyAddedModel($accountKey, $plan),
+    'update_model', 'update_price', 'update_stock' => $this->verifyPinnedModelMutation($accountKey, $plan, $kind),
+};
+```
+
+- [ ] **Step 4: Run GREEN.** Run gateway and affected Shopee regression tests, then full backend once before commit.
+- [ ] **Step 5: Commit.** Commit gateway/test change as `feat: verify individual Shopee variant mutations`.
+
+### Task 3: Source preparation and initial Stock Master balance
+
+**Files:** Modify `MobileVariantRunService.php`; create `backend/tests/Feature/MobileVariantSourcePrepareTest.php`.
+
+**Interfaces:** `MobileVariantRunService::step(string $runId): array` advances one preparation or stock-recording phase. It does not send a product-changing marketplace POST in this task. A prepared run stores the immutable source pin, per-account identity plan, and Stock Master ID.
+
+- [ ] **Step 1: Write failing tests.** Fresh snapshots from all three gateways feed `MobileVariantIdentity::prepare`; no cached title/ambiguous SKU fallback. New variant records one initial stock balance before any marketplace POST, including zero and repeat-step replay. Edit retains the same Stock Master ID and ledger. A source identity conflict blocks the run; a blocked Gita target remains per-account and does not block Agni. Concurrent step claims cannot both advance.
+- [ ] **Step 2: Run RED.** `cd backend; php vendor/bin/phpunit tests/Feature/MobileVariantSourcePrepareTest.php`.
+- [ ] **Step 3: Implement.** Resolve fresh Shopee Agni/Gita and TikTok snapshots, classify identity and save a pin/fingerprint in run state. Guard the step with the shared marketplace lease and a per-run claim. Task 5 revalidates each target before its write. In the next step, call `recordInitialStock` for a new variant; never change edit balance. Leave phase ready for Agni mutation without sending one.
 
 ```php
 if ($state['phase'] === 'stock_recording') {
@@ -73,10 +96,29 @@ if ($state['phase'] === 'stock_recording') {
 }
 ```
 
-- [ ] **Step 4: Run GREEN.** Run source-run, attempt, draft, identity, stock tests; run the full backend suite once before commit.
-- [ ] **Step 5: Commit.** Commit source service and tests as `feat: run Agni mobile variant source steps`.
+- [ ] **Step 4: Run GREEN.** Run source-prepare, draft, identity and stock tests, then full backend once before commit.
+- [ ] **Step 5: Commit.** Commit source preparation and tests as `feat: prepare Agni variant source and opening stock`.
 
-### Task 3: Gita and TikTok target continuation
+### Task 4: Shopee Agni mutation sequence and final linkage
+
+**Files:** Modify `MobileVariantRunService.php`; create `backend/tests/Feature/MobileVariantSourceRunTest.php`.
+
+**Interfaces:** `step(string $runId): array` handles one Agni upload, one Shopee mutation, or one readback. It calls Task 1 attempt service outside all DB transactions and Task 2 `verifyMutation` for each kind. Full `verify()` gates `linkVerifiedAgni`.
+
+- [ ] **Step 1: Write failing tests.** Add variant: stock recorded → tier/model/price/stock steps → per-kind exact readback → full final readback → linked listing. Edit: existing Stock Master ID/ledger retained; remote ID pin; SKU and price edits; stock from Stock Master. Rejected Agni leaves new stock row without mapping and never starts targets. Timeout after one mutation leaves attempt marker; repeated step uses GET-only recovery. Concurrent step cannot send twice.
+- [ ] **Step 2: Run RED.** `cd backend; php vendor/bin/phpunit tests/Feature/MobileVariantSourceRunTest.php`.
+- [ ] **Step 3: Implement.** Upload the selected Agni image, prepare an ordered Shopee mutation plan, and save its fingerprint. For each kind, call attempt `dispatch` with a fresh preflight closure and mutation-specific verifier; advance only after that kind is verified. Do not wrap dispatch in an outer DB transaction. After all kinds, use full `verify()` and call `linkVerifiedAgni`; only then expose `source.status=verified` and hand off to Gita.
+
+```php
+$result = $attempts->dispatch($runId, 'shopee-agnishopbjm', $kind, $sequence,
+    fn () => $shopee->prepareSubmission('shopee-agnishopbjm', [...$plan, 'kind' => $kind]),
+    fn () => $shopee->verifyMutation('shopee-agnishopbjm', $plan, $kind));
+```
+
+- [ ] **Step 4: Run GREEN.** Run source-run, source-prepare, attempt and Shopee gateway tests, then full backend once before commit.
+- [ ] **Step 5: Commit.** Commit source mutation runner and tests as `feat: execute recoverable Agni variant writes`.
+
+### Task 5: Gita and TikTok target continuation
 
 **Files:** Modify `MobileVariantRunService.php`; create `backend/tests/Feature/MobileVariantTargetRunTest.php`.
 
@@ -97,7 +139,7 @@ return $this->finishIfSafe($runId, $state);
 - [ ] **Step 4: Run GREEN.** Run target-run, source-run, attempt, Shopee gateway and TikTok gateway tests; run the full backend suite once before commit.
 - [ ] **Step 5: Commit.** Commit target runner and tests as `feat: fan out mobile variants to Gita and TikTok`.
 
-### Task 4: HTTP correction, recovery, and safe status
+### Task 6: HTTP correction, recovery, and safe status
 
 **Files:** Modify `MobileVariantRunService.php`, `MobileVariantController.php`, `backend/routes/api.php`; create `backend/tests/Feature/MobileVariantRunApiTest.php`.
 
@@ -117,6 +159,6 @@ Route::post('variant-runs/{runId}/correct', [MobileVariantController::class, 'co
 
 ## Self-Review
 
-- The four tasks together cover every requirement of the original Task 6; Tasks 1–3 are directly testable without the final HTTP route.
-- Task 1 owns no-replay; Task 2 owns source order; Task 3 owns target partial outcomes; Task 4 owns authenticated correction/recovery and sanitized response.
-- The main plan's Task 7 resumes only after all four subtasks are reviewed.
+- The six tasks together cover every requirement of the original Task 6; Tasks 1–5 are directly testable without the final HTTP route.
+- Task 1 owns no-replay; Task 2 owns per-mutation readback; Tasks 3–4 own source order; Task 5 owns target partial outcomes; Task 6 owns authenticated correction/recovery and sanitized response.
+- The main plan's Task 7 resumes only after all six subtasks are reviewed.
