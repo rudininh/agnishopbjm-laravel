@@ -12,6 +12,10 @@ class MobileVariantAttemptService
 
     public function dispatch(string $runId, string $accountKey, string $kind, int $sequence, callable $prepare, callable $verify): array
     {
+        if (DB::transactionLevel() > 0) {
+            return ['outcome' => 'not_sent', 'result' => ['reason' => 'Pengiriman varian harus dilakukan di luar transaksi database.']];
+        }
+
         $key = $this->key($runId, $accountKey, $kind, $sequence);
         if (DB::table(self::TABLE)->where($key)->exists()) {
             return $this->recover($key, $verify);
