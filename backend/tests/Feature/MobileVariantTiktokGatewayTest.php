@@ -78,7 +78,7 @@ class MobileVariantTiktokGatewayTest extends TestCase
 
     private function draft(): array
     {
-        return ['operation' => 'add', 'source_product_id' => '10', 'seller_sku' => 'BLUE', 'variation_values' => [['name' => 'Color', 'value' => 'Blue']], 'prices' => ['tiktok' => 30000], 'initial_stock' => 0, 'image_id' => 'blue-uri', 'sku_weight' => ['value' => '24', 'unit' => 'GRAM'], 'sku_dimensions' => ['length' => '2', 'width' => '3', 'height' => '4', 'unit' => 'CENTIMETER']];
+        return ['operation' => 'add', 'source_product_id' => '10', 'seller_sku' => 'BLUE', 'variation_values' => [['name' => 'Color', 'value' => 'Blue']], 'prices' => ['tiktok' => 30000], 'initial_stock' => 0, 'stock' => 0, 'image_id' => 'blue-uri', 'sku_weight' => ['value' => '24', 'unit' => 'GRAM'], 'sku_dimensions' => ['length' => '2', 'width' => '3', 'height' => '4', 'unit' => 'CENTIMETER']];
     }
 
     private function plan(bool $edit = false): array
@@ -125,6 +125,7 @@ class MobileVariantTiktokGatewayTest extends TestCase
         $gateway = app(MobileVariantTiktokGateway::class);
         $plan = $this->plan(true);
         try { $gateway->submit($plan); $this->fail('Expected uncertain response'); } catch (\RuntimeException $e) {}
+        $this->assertSame(0,$this->submitted['skus'][0]['inventory'][0]['quantity']);
         $this->assertCount(1,$this->submitted['skus']);
         $this->assertSame('901',$this->submitted['skus'][0]['id']);
         $this->assertSame('BLUE',$this->submitted['skus'][0]['seller_sku']);
@@ -150,6 +151,48 @@ class MobileVariantTiktokGatewayTest extends TestCase
         $this->live = $this->review;
         $this->assertSame('unverified', $gateway->verify($plan)['status']);
     }
+
+    public function test_missing_authoritative_stock_blocks_edit(): void
+    {
+        $draft = $this->draft();
+        unset($draft['stock']);
+        try {
+            app(MobileVariantTiktokGateway::class)->prepare($draft, ['account_key'=>'tiktok-agnishopbjm','shop_id'=>'33','product_id'=>'90','action'=>'edit','variant_id'=>'901']);
+            $this->fail('Missing Stock Master quantity accepted');
+        } catch (\DomainException $e) {
+            $this->assertSame(0, $this->edits);
+        }
+    }
+
+    public function test_foreign_ownership_acquired_after_preparation_blocks_write(): void
+    {
+        $gateway = app(MobileVariantTiktokGateway::class);
+        $send = $gateway->prepareSubmission($this->plan());
+        $this->foreign = true;
+        try { $send(); $this->fail('Late ownership change accepted'); }
+        catch (\DomainException $e) { $this->assertSame(0, $this->edits); }
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('retainedChanges')]
+    public function test_readback_detects_retained_sibling_drift(string $field): void
+    {
+        $this->live['skus'][0]['inventory'][0]['warehouse_id'] = '01';
+        $this->live['skus'][0]['price']['tax_exclusive_price'] = '23000';
+        $this->review = $this->live;
+        $plan = $this->plan();
+        $rows = $plan['body']['skus'];
+        $rows[1]['id'] = '902';
+        $rows[1]['price'] = ['sale_price'=>'30000.00','currency'=>'IDR'];
+        $this->live['skus'] = $this->review['skus'] = $rows;
+        $gateway = app(MobileVariantTiktokGateway::class);
+        $this->assertSame('verified', $gateway->verify($plan)['status']);
+        if ($field === 'price') { $rows[0]['price']['tax_exclusive_price'] = '24000'; }
+        else { foreach ($rows as &$row) { $row['inventory'][0]['warehouse_id'] = '1'; } unset($row); }
+        $this->live['skus'] = $this->review['skus'] = $rows;
+        $this->assertSame('unverified', $gateway->verify($plan)['status']);
+    }
+
+    public static function retainedChanges(): array { return [['warehouse'], ['price']]; }
 
     public function test_divergent_live_and_review_block_edit(): void
     {

@@ -73,12 +73,7 @@ class MobileVariantTiktokGateway
         $this->need(($identity['account_key'] ?? null) === self::ACCOUNT && ctype_digit($identity['product_id'] ?? '')
             && in_array($identity['action'] ?? null, ['edit','add'], true), 'Identitas TikTok tidak sesuai.');
         $this->variants->assertTargetShop($identity['shop_id']);
-        $snapshot = $this->snapshot($draft);
-        $this->need($snapshot['shop_id'] === $identity['shop_id'] && $snapshot['product_id'] === $identity['product_id'], 'Relasi produk TikTok berubah.');
-        foreach ($snapshot['sku_owners'] as $owner) {
-            $this->need($owner['seller_sku'] !== $draft['seller_sku'] || ($owner['product_id'] === $identity['product_id']
-                && $owner['variant_id'] === ($identity['variant_id'] ?? null)), 'SKU TikTok dimiliki varian lain.');
-        }
+        $this->assertOwnership($draft, $identity);
         $target = $this->variants->target($identity['product_id']);
         $before = $rows = $this->payload->retained($target);
         $edit = $identity['action'] === 'edit';
@@ -104,7 +99,7 @@ class MobileVariantTiktokGateway
         $price = $draft['prices']['tiktok'] ?? $draft['prices']['agni'] ?? null;
         $this->need(is_int($price) && $price > 0, 'Harga IDR TikTok tidak valid.');
         $row['price'] = ['amount' => (string) $price, 'currency' => 'IDR'];
-        $stock = $draft['stock'] ?? ($edit ? $base['inventory'][0]['quantity'] : ($draft['initial_stock'] ?? null));
+        $stock = $draft['stock'] ?? ($edit ? null : ($draft['initial_stock'] ?? null));
         $this->need(is_int($stock) && $stock >= 0, 'Stok TikTok tidak valid.');
         $row['inventory'][0]['quantity'] = $stock;
         foreach (['sku_weight', 'sku_dimensions'] as $field) {
@@ -115,7 +110,17 @@ class MobileVariantTiktokGateway
         $validation = $rows;
         if (! $edit) { $validation[$index]['id'] = str_repeat('0', max(array_map('strlen', array_column($before, 'id'))) + 1); }
         $this->payload->retained(['skus' => $validation]);
-        return $identity + ['seller_sku' => $row['seller_sku'], 'before' => $before, 'body' => ['save_mode' => 'LISTING', 'skus' => $rows]];
+        return $identity + ['source_product_id' => $draft['source_product_id'], 'seller_sku' => $row['seller_sku'], 'before' => $before, 'body' => ['save_mode' => 'LISTING', 'skus' => $rows]];
+    }
+
+    private function assertOwnership(array $draft, array $identity): void
+    {
+        $snapshot = $this->snapshot($draft);
+        $this->need($snapshot['shop_id'] === $identity['shop_id'] && $snapshot['product_id'] === $identity['product_id'], 'Relasi produk TikTok berubah.');
+        foreach ($snapshot['sku_owners'] as $owner) {
+            $this->need($owner['seller_sku'] !== $draft['seller_sku'] || ($owner['product_id'] === $identity['product_id']
+                && $owner['variant_id'] === ($identity['variant_id'] ?? null)), 'SKU TikTok dimiliki varian lain.');
+        }
     }
 
     public function upload(array $asset): string
@@ -130,7 +135,11 @@ class MobileVariantTiktokGateway
         $this->variants->assertTargetShop($plan['shop_id']);
         $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
         $send = $this->variants->prepareEdit($plan['product_id'], $plan['shop_id']);
-        return fn () => $send($plan['body']);
+        return function () use ($send, $plan): array {
+            $this->assertOwnership($plan, $plan);
+            $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
+            return $send($plan['body']);
+        };
     }
 
     public function submit(array $plan): array
@@ -175,8 +184,16 @@ class MobileVariantTiktokGateway
                 if (! isset($attr['value_id'])) { unset($got['sales_attributes'][$i]['value_id']); }
             }
             if ($got['sales_attributes'] !== $row['sales_attributes']) { return null; }
-            foreach (['inventory', 'sku_dimensions', 'sku_weight', 'pre_sale'] as $field) {
+            if ($got['inventory'] !== $row['inventory']) { return null; }
+            foreach (['sku_dimensions', 'sku_weight', 'pre_sale'] as $field) {
                 if (($got[$field] ?? null) != ($row[$field] ?? null)) { return null; }
+            }
+            if ($row['seller_sku'] !== $plan['seller_sku']) {
+                $actualPrice = $got['price'];
+                $expectedPrice = $row['price'];
+                ksort($actualPrice);
+                ksort($expectedPrice);
+                if ($actualPrice !== $expectedPrice) { return null; }
             }
             if (($got['price']['sale_price'] ?? $got['price']['amount']) !== ($row['price']['sale_price'] ?? $row['price']['amount'])) { return null; }
         }
