@@ -99,6 +99,68 @@ class MarketplaceStockMirrorTransport
         return $this->request($this->context('tiktok-agnishopbjm', false, 6), false, 'POST', '/product/202309/products', [], $body, true, 8);
     }
 
+    public function prepareShopeeVariantMutation(string $accountKey, string $expectedShopId, string $path): \Closure
+    {
+        $paths = array_map(fn (string $kind): string => '/api/v2/product/'.$kind, [
+            'update_tier_variation', 'add_model', 'update_model', 'update_price', 'update_stock',
+        ]);
+        if (! in_array($accountKey, ['shopee-agnishopbjm', 'shopee-gitacollectionbjm'], true)
+            || ! in_array($path, $paths, true)) {
+            throw new \DomainException('Operasi varian Shopee tidak valid.');
+        }
+        $context = $this->context($accountKey, false, 6);
+        if ($context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Identitas toko Shopee berubah.');
+        }
+
+        return fn (array $body): array => $this->request($context, true, 'POST', $path, [], $body, false, 8, true);
+    }
+
+    public function prepareShopeeVariantRead(string $accountKey, string $expectedShopId): \Closure
+    {
+        $context = $this->context($accountKey, false, 8);
+        if ($context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Identitas toko Shopee berubah.');
+        }
+
+        return fn (string $path, array $query): array => $this->request($context, true, 'GET', $path, $query, null, false, 8, true);
+    }
+
+    public function uploadShopeeVariantImage(string $accountKey, string $bytes): string
+    {
+        $config = $this->context($accountKey, false, 8)['config'];
+        $path = '/api/v2/media_space/upload_image';
+        $timestamp = time();
+        $query = ['partner_id' => $config['partner_id'], 'timestamp' => $timestamp,
+            'sign' => hash_hmac('sha256', $config['partner_id'].$path.$timestamp, $config['partner_key'])];
+        try {
+            $type = getimagesizefromstring($bytes)['mime'] ?? '';
+            $extension = match ($type) {
+                'image/jpeg' => 'jpg',
+                'image/png' => 'png',
+                'image/webp' => 'webp',
+                default => throw new \DomainException('Format gambar tidak valid.'),
+            };
+            $response = Http::timeout(12)->withOptions(['allow_redirects' => false])
+                ->attach('image', $bytes, 'variant.'.$extension, ['Content-Type' => $type])
+                ->post(rtrim($config['host'], '/').$path.'?'.http_build_query($query), ['scene' => 'normal']);
+            $json = $response->json();
+            $image = $json['response']['image_info']['image_id'] ?? null;
+            $list = $json['response']['image_info_list'] ?? null;
+            if ($image === null && is_array($list) && count($list) === 1
+                && in_array($list[0]['id'] ?? null, [0, '0'], true) && ($list[0]['error'] ?? null) === '') {
+                $image = $list[0]['image_info']['image_id'] ?? null;
+            }
+            if ($response->successful() && ($json['error'] ?? null) === '' && is_string($image) && $image !== '') {
+                return $image;
+            }
+        } catch (\Throwable) {
+            // Client exceptions can contain signed URLs.
+        }
+
+        throw new \DomainException('Unggah gambar varian Shopee gagal.');
+    }
+
     public function prepareShopeeModelSkuUpdate(string $sourceId, string $expectedShopId): \Closure
     {
         if (!ctype_digit($sourceId)) { throw new \DomainException('Identitas produk Agni tidak valid.'); }
@@ -205,7 +267,7 @@ class MarketplaceStockMirrorTransport
             $url = rtrim($host, '/').$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986);
             $response = 'GET' === $method ? $request->get($url) : $request->withBody(json_encode($body ?? [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 'application/json')->post($url);
             $json = json_decode($response->body(), true, 512, JSON_BIGINT_AS_STRING);
-            if($shopee&&$variantEdit&&($response->successful()||($response->status()>=400&&$response->status()<500))
+            if($shopee&&$variantEdit&&$method==='POST'&&($response->successful()||($response->status()>=400&&$response->status()<500))
                 &&is_array($json)&&is_string($json['error']??null)&&trim($json['error'])!==''
                 &&(!array_key_exists('response',$json)||$json['response']===[])) {
                 throw new StockHubAgniSkuRejected('Shopee menolak update SKU. Periksa template dan akun sebelum mencoba permintaan baru.');

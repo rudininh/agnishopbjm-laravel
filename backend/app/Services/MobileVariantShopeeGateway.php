@@ -1,0 +1,532 @@
+<?php
+
+namespace App\Services;
+
+use Closure;
+use DomainException;
+use Illuminate\Support\Facades\DB;
+
+class MobileVariantShopeeGateway
+{
+    private const AGNI = 'shopee-agnishopbjm';
+
+    private const GITA = 'shopee-gitacollectionbjm';
+
+    private const STATUSES = ['NORMAL', 'UNLIST', 'BANNED', 'REVIEWING', 'SELLER_DELETE', 'SHOPEE_DELETE'];
+
+    public function __construct(private MarketplaceStockMirrorTransport $transport) {}
+
+    public function snapshot(string $accountKey, array $draft): array
+    {
+        $this->channel($accountKey);
+        $sourceId = $this->id($draft['source_product_id']);
+        $shop = $this->shop($accountKey);
+        $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
+        $sourceRead = $accountKey === self::AGNI ? $read : $this->sourceRead($shop);
+        $source = $this->product($sourceRead, $sourceId);
+        $catalog = $this->catalog($read);
+        $owners = [];
+        $candidates = [];
+        $selected = $accountKey === self::AGNI ? $source : null;
+        $links = $accountKey === self::GITA ? $this->gitaLinks($sourceId) : [];
+        $titleMatches = [];
+
+        if ($accountKey === self::AGNI) {
+            $catalog[$sourceId] ??= $source['base']['item_status'] ?? 'NORMAL';
+        }
+
+        foreach ($catalog as $rawId => $status) {
+            $id = (string) $rawId;
+            $product = $accountKey === self::AGNI && $id === $sourceId ? $source : $this->product($read, $id);
+            $parentSku = trim($product['base']['item_sku']);
+            if ($parentSku !== '') {
+                $owners[] = ['product_id' => $id, 'variant_id' => '0', 'seller_sku' => $parentSku];
+            }
+            foreach ($product['variants'] as $variant) {
+                if ($variant['seller_sku'] !== '') {
+                    $owners[] = ['product_id' => $id, 'variant_id' => $variant['id'], 'seller_sku' => $variant['seller_sku']];
+                }
+            }
+            if ($accountKey === self::GITA && $this->gitaRelated($sourceId, $source, $product, $links)) {
+                $this->need(! in_array($status, ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Produk Gita yang terkait telah dihapus.');
+                $candidates[] = $id;
+                $selected = $product;
+            } elseif ($accountKey === self::GITA && $this->key($source['base']['item_name']) === $this->key($product['base']['item_name'])) {
+                $titleMatches[] = $id;
+            }
+        }
+
+        $this->need(count($candidates) <= 1 && ! array_diff($links, $candidates)
+            && ($candidates !== [] || $titleMatches === []), 'Relasi produk Gita tidak pasti.');
+        $id = $accountKey === self::AGNI ? $sourceId : ($candidates[0] ?? null);
+
+        return [
+            'shop_id' => $shop, 'product_id' => $id, 'product_name' => $selected['base']['item_name'] ?? null,
+            'variants' => array_values($selected['variants'] ?? []), 'sku_owners' => $owners,
+        ];
+    }
+
+    public function prepare(string $accountKey, array $draft, array $identity): array
+    {
+        $channel = $this->channel($accountKey);
+        $this->need(($identity['account_key'] ?? null) === $accountKey, 'Identitas akun Shopee tidak sesuai.');
+        $shop = $this->id($identity['shop_id'] ?? null);
+        $productId = $this->id($identity['product_id'] ?? null);
+        $action = $identity['action'] ?? null;
+        $this->need(in_array($action, ['add', 'edit'], true)
+            && ($accountKey !== self::AGNI || ($productId === $draft['source_product_id'] && $action === $draft['operation'])),
+            'Identitas produk Shopee tidak sesuai.');
+        $modelId = $action === 'edit' ? $this->id($identity['variant_id'] ?? null) : null;
+        $this->need($accountKey !== self::AGNI || $modelId === ($draft['source_variant_id'] ?? null), 'Identitas model Agni berubah.');
+        $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
+        $product = $this->product($read, $productId);
+        $this->need(! in_array($product['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Produk Shopee telah dihapus.');
+        if ($accountKey === self::GITA) {
+            $sourceId = $this->id($draft['source_product_id']);
+            $source = $this->product($this->sourceRead($shop), $sourceId);
+            $this->need($this->gitaRelated($sourceId, $source, $product, $this->gitaLinks($sourceId)), 'Relasi produk Gita berubah.');
+        }
+        $this->need($modelId === null || isset($product['models'][$modelId]), 'Model Shopee yang dipilih tidak ditemukan.');
+        $existing = $product['models'][$modelId] ?? [];
+        $sku = $draft['seller_sku'];
+        $this->need(is_string($sku) && $sku !== '' && mb_strlen($sku) <= 100, 'SKU Shopee harus berisi 1 sampai 100 karakter.');
+        foreach ($product['variants'] as $variant) {
+            $this->need($variant['id'] === $modelId || $variant['seller_sku'] !== $sku, 'SKU sudah digunakan model lain.');
+        }
+        $image = $draft['image_id'] ?? null;
+        $this->need($image === null || (is_string($image) && $image !== ''), 'ID gambar varian tidak valid.');
+        $tier = $this->planTiers($product, $draft['variation_values'], $modelId, $image);
+        $price = $draft['prices'][$channel] ?? $draft['prices']['agni'] ?? null;
+        $this->need(is_int($price) && $price > 0, 'Harga Shopee tidak valid.');
+        $stock = $draft['stock'] ?? ($action === 'add' ? ($draft['initial_stock'] ?? null) : null);
+        $this->need($stock === null || (is_int($stock) && $stock >= 0), 'Stok Shopee tidak valid.');
+        $metadata = $this->metadata($draft);
+        $body = ['item_id' => (int) $productId];
+        $mutations = [];
+        if ($tier['changed']) {
+            $mutations['update_tier_variation'] = $body + [
+                $product['tier_key'] => $tier['tiers'], 'model_list' => $tier['retained'],
+            ];
+        }
+        if ($action === 'add') {
+            $this->need($stock !== null, 'Stok awal Shopee tidak tersedia.');
+            $mutations['add_model'] = $body + ['model_list' => [[
+                'tier_index' => $tier['indexes'], 'model_sku' => $sku, 'original_price' => $price,
+                'seller_stock' => $this->stockPayload(reset($product['models']) ?: [], $stock),
+            ] + $metadata]];
+        } else {
+            $pin = ['model_id' => (int) $modelId];
+            if ($existing['model_sku'] !== $sku || ! $this->matchesMetadata($existing, $metadata)) {
+                $mutations['update_model'] = $body + ['model' => [$pin + ['model_sku' => $sku] + $metadata]];
+            }
+            if (! $this->matchesNumber(data_get($existing, 'price_info.0.original_price'), $price)) {
+                $mutations['update_price'] = $body + ['price_list' => [$pin + ['original_price' => $price]]];
+            }
+            if ($stock !== null && $this->stock($existing) !== $stock) {
+                $mutations['update_stock'] = $body + ['stock_list' => [$pin + ['seller_stock' => $this->stockPayload($existing, $stock)]]];
+            }
+        }
+
+        return [
+            'account_key' => $accountKey, 'shop_id' => $shop, 'product_id' => $productId, 'variant_id' => $modelId,
+            'seller_sku' => $sku, 'variation_values' => $tier['values'], 'image_id' => $image, 'image_tier' => $tier['image_tier'],
+            'price' => $price, 'stock' => $stock, 'metadata' => $metadata, 'mutations' => $mutations,
+            'tier_before' => $tier['changed'] ? $this->tierState($product) : null,
+        ];
+    }
+
+    public function upload(string $accountKey, array $asset): string
+    {
+        $this->channel($accountKey);
+        $this->need(is_string($asset['bytes'] ?? null) && $asset['bytes'] !== '', 'Data gambar varian tidak tersedia.');
+
+        return $this->transport->uploadShopeeVariantImage($accountKey, $asset['bytes']);
+    }
+
+    public function prepareSubmission(string $accountKey, array $plan): Closure
+    {
+        $this->channel($accountKey);
+        $kind = $plan['kind'] ?? null;
+        $this->need(is_string($kind), 'Jenis mutasi Shopee tidak valid.');
+        $body = $plan['mutations'][$kind] ?? null;
+        $productId = $this->id($plan['product_id'] ?? null);
+        $this->need(($plan['account_key'] ?? null) === $accountKey
+            && is_array($body) && (string) ($body['item_id'] ?? '') === $productId, 'Rencana mutasi Shopee tidak valid.');
+        $shop = $this->id($plan['shop_id'] ?? null);
+        $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
+        $product = $this->product($read, $productId);
+        $this->need(! in_array($product['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Produk Shopee telah dihapus.');
+        $modelId = $plan['variant_id'] ?? null;
+        $this->need($modelId === null || isset($product['models'][$modelId]), 'Model Shopee yang dipilih tidak ditemukan.');
+        foreach ($product['variants'] as $variant) {
+            $this->need($variant['id'] === $modelId || $variant['seller_sku'] !== $plan['seller_sku'], 'SKU sudah digunakan model lain.');
+        }
+        if ($kind === 'update_tier_variation') {
+            $this->need($this->tierState($product) === ($plan['tier_before'] ?? null), 'Tier Shopee berubah sebelum pengiriman.');
+            $expected = $this->planTiers($product, $plan['variation_values'], $modelId, $plan['image_id']);
+            $this->need(($body['model_list'] ?? null) === $expected['retained']
+                && ($body[$product['tier_key']] ?? null) === $expected['tiers'], 'Tier atau model Shopee pada rencana berubah.');
+        } elseif ($kind === 'add_model') {
+            $tier = $this->planTiers($product, $plan['variation_values'], null, $plan['image_id']);
+            $this->need(! $tier['changed'] && $tier['indexes'] === ($body['model_list'][0]['tier_index'] ?? null)
+                && count($body['model_list']) === 1 && ! isset($body['model_list'][0]['model_id']), 'Opsi model Shopee belum terlihat pada indeks yang direncanakan.');
+        } else {
+            $list = match ($kind) {
+                'update_model' => 'model',
+                'update_price' => 'price_list',
+                'update_stock' => 'stock_list',
+                default => throw new DomainException('Jenis mutasi Shopee tidak valid.'),
+            };
+            $rows = $body[$list] ?? null;
+            $this->need($modelId !== null && is_array($rows) && count($rows) === 1
+                && (string) ($rows[0]['model_id'] ?? '') === $modelId, 'ID model Shopee pada rencana berbeda.');
+        }
+        $send = $this->transport->prepareShopeeVariantMutation($accountKey, $shop, '/api/v2/product/'.$kind);
+
+        return function () use ($send, $body): array {
+            $response = $send($body);
+            if (! empty($response['failure_list']) || ! empty($response['failed_list'])) {
+                throw new \RuntimeException('Hasil mutasi model Shopee belum pasti.');
+            }
+
+            return $response;
+        };
+    }
+
+    public function submit(string $accountKey, array $plan): array
+    {
+        return ($this->prepareSubmission($accountKey, $plan))();
+    }
+
+    public function verify(string $accountKey, array $plan): array
+    {
+        $this->channel($accountKey);
+        $this->need(($plan['account_key'] ?? null) === $accountKey, 'Akun verifikasi Shopee tidak sesuai.');
+        $read = $this->transport->prepareShopeeVariantRead($accountKey, $this->id($plan['shop_id'] ?? null));
+        $id = $this->id($plan['product_id'] ?? null);
+        $product = $this->product($read, $id);
+        if (in_array($product['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true)) {
+            return ['verified' => false];
+        }
+        $matches = array_filter($product['variants'], fn (array $variant) => $variant['seller_sku'] === $plan['seller_sku']);
+        if (count($matches) !== 1) {
+            return ['verified' => false];
+        }
+        $variant = reset($matches);
+        $model = $product['models'][$variant['id']];
+        $image = $plan['image_tier'] === null ? null : $this->optionImage(
+            $product, $plan['image_tier'], $model['tier_index'][$plan['image_tier']] ?? -1
+        );
+        if (($plan['variant_id'] !== null && $variant['id'] !== $plan['variant_id'])
+            || $variant['variation_values'] !== $plan['variation_values']
+            || ($plan['image_id'] !== null && $image !== $plan['image_id'])
+            || ! $this->matchesNumber(data_get($model, 'price_info.0.original_price'), $plan['price'])
+            || ($plan['stock'] !== null && $this->stock($model) !== $plan['stock'])
+            || ! $this->matchesMetadata($model, $plan['metadata'])) {
+            return ['verified' => false];
+        }
+
+        return ['verified' => true, 'product_id' => $id, 'variant_id' => $variant['id'], 'seller_sku' => $variant['seller_sku']];
+    }
+
+    private function product(Closure $read, string $id): array
+    {
+        $base = $read('/api/v2/product/get_item_base_info', ['item_id_list' => $id])['item_list'] ?? null;
+        $this->need(is_array($base) && count($base) === 1 && $this->id($base[0]['item_id'] ?? null) === $id
+            && is_string($base[0]['item_name'] ?? null) && is_string($base[0]['item_sku'] ?? null), 'Data produk Shopee tidak lengkap.');
+        $base = $base[0];
+        $result = ['base' => $base, 'tier_key' => 'tier_variation', 'tiers' => [], 'variants' => [], 'models' => []];
+        if (($base['has_model'] ?? null) === false) {
+            return $result;
+        }
+        $detail = $read('/api/v2/product/get_model_list', ['item_id' => $id]);
+        $standard = ! empty($detail['standardise_tier_variation']);
+        $result['tier_key'] = $standard ? 'standardise_tier_variation' : 'tier_variation';
+        $tiers = $detail[$result['tier_key']] ?? [];
+        $models = $detail['model'] ?? null;
+        $this->need(is_array($tiers) && array_is_list($tiers) && count($tiers) <= 2
+            && is_array($models) && array_is_list($models) && ($models === [] || $tiers !== []), 'Variasi produk Shopee tidak lengkap.');
+        $result['tiers'] = $tiers;
+        $names = [];
+        foreach ($tiers as $tier) {
+            $name = $this->tierName($tier, $standard);
+            $options = $tier[$standard ? 'variation_option_list' : 'option_list'] ?? null;
+            $this->need($name !== '' && ! isset($names[$this->key($name)]) && is_array($options) && array_is_list($options),
+                'Definisi variasi Shopee tidak valid.');
+            $names[$this->key($name)] = true;
+            $seen = [];
+            foreach ($options as $option) {
+                $value = $this->optionName($option, $standard);
+                $this->need($value !== '' && ! isset($seen[$this->key($value)]), 'Opsi variasi Shopee ambigu.');
+                $seen[$this->key($value)] = true;
+            }
+        }
+        $combinations = [];
+        foreach ($models as $model) {
+            $modelId = $this->id($model['model_id'] ?? null);
+            $index = $model['tier_index'] ?? null;
+            $this->need(is_string($model['model_sku'] ?? null) && ! isset($result['models'][$modelId])
+                && is_array($index) && array_is_list($index) && count($index) === count($tiers), 'Identitas model Shopee ambigu.');
+            $values = [];
+            foreach ($tiers as $i => $tier) {
+                $this->need(is_int($index[$i]) && $index[$i] >= 0, 'Indeks model Shopee tidak valid.');
+                $options = $tier[$standard ? 'variation_option_list' : 'option_list'];
+                $this->need(isset($options[$index[$i]]), 'Opsi model Shopee tidak ditemukan.');
+                $values[] = ['name' => $this->tierName($tier, $standard), 'value' => $this->optionName($options[$index[$i]], $standard)];
+            }
+            $key = implode(',', $index);
+            $this->need(! isset($combinations[$key]), 'Kombinasi model Shopee ambigu.');
+            $combinations[$key] = true;
+            $result['models'][$modelId] = $model;
+            $result['variants'][$modelId] = ['id' => $modelId, 'seller_sku' => trim($model['model_sku']), 'variation_values' => $values];
+        }
+
+        return $result;
+    }
+
+    private function tierState(array $product): array
+    {
+        $indexes = array_map(fn (array $model) => $model['tier_index'], $product['models']);
+        ksort($indexes);
+
+        return ['tier_key' => $product['tier_key'], 'tiers' => $product['tiers'], 'indexes' => $indexes];
+    }
+
+    private function planTiers(array $product, array $requested, ?string $modelId, ?string $image): array
+    {
+        $tiers = $product['tiers'];
+        $this->need($tiers !== [] && count($requested) === count($tiers), 'Tier variasi Shopee tidak sesuai.');
+        $standard = $product['tier_key'] === 'standardise_tier_variation';
+        $list = $standard ? 'variation_option_list' : 'option_list';
+        $wanted = [];
+        foreach ($requested as $pair) {
+            $wanted[$this->key($pair['name'])] = trim($pair['value']);
+        }
+        $indexes = $values = [];
+        foreach ($tiers as $i => &$tier) {
+            $name = $this->tierName($tier, $standard);
+            $value = $wanted[$this->key($name)] ?? '';
+            $this->need($value !== '', 'Nama atau nilai variasi Shopee tidak sesuai.');
+            $index = null;
+            foreach ($tier[$list] as $iOption => $option) {
+                if ($this->key($this->optionName($option, $standard)) === $this->key($value)) {
+                    $index = $iOption;
+                    $this->need($this->optionName($option, $standard) === $value, 'Penulisan opsi Shopee berbeda dari opsi yang sudah ada.');
+                    break;
+                }
+            }
+            if ($index === null) {
+                $index = count($tier[$list]);
+                $tier[$list][] = $standard ? ['variation_option_id' => 0, 'variation_option_name' => $value] : ['option' => $value];
+            }
+            $indexes[] = $index;
+            $values[] = ['name' => $name, 'value' => $value];
+        }
+        unset($tier);
+        $retained = [];
+        $imageTier = $image === null ? null : 0;
+        foreach ($product['models'] as $model) {
+            $id = (string) $model['model_id'];
+            $used = $model['tier_index'];
+            if ($id !== $modelId) {
+                $this->need($used !== $indexes, 'Kombinasi variasi sudah digunakan model lain.');
+                if ($imageTier !== null && $used[$imageTier] === $indexes[$imageTier]) {
+                    $this->need($this->optionImage($product, $imageTier, $used[$imageTier]) === $image,
+                        'Opsi gambar dipakai model Shopee lain.');
+                }
+            }
+            $retained[] = ['model_id' => (int) $id, 'tier_index' => $id === $modelId ? $indexes : $used];
+        }
+        if ($imageTier !== null && $this->optionImage($product, $imageTier, $indexes[$imageTier]) !== $image) {
+            $option = &$tiers[$imageTier][$list][$indexes[$imageTier]];
+            if ($standard) {
+                $option['image_id'] = $image;
+            } else {
+                $option['image'] = ['image_id' => $image];
+            }
+        }
+        $changed = $tiers !== $product['tiers'] || ($modelId !== null && $product['models'][$modelId]['tier_index'] !== $indexes);
+
+        return compact('changed', 'tiers', 'retained', 'indexes', 'values') + ['image_tier' => $imageTier];
+    }
+
+    private function optionImage(array $product, int $tier, int $index): ?string
+    {
+        $row = $product['tiers'][$tier] ?? [];
+
+        return $product['tier_key'] === 'standardise_tier_variation'
+            ? ($row['variation_option_list'][$index]['image_id'] ?? null)
+            : ($row['option_list'][$index]['image']['image_id'] ?? null);
+    }
+
+    private function tierName(array $tier, bool $standard): string
+    {
+        return trim((string) ($standard ? ($tier['variation_name'] ?? $tier['name'] ?? '') : ($tier['name'] ?? '')));
+    }
+
+    private function optionName(array $option, bool $standard): string
+    {
+        return trim((string) ($option[$standard ? 'variation_option_name' : 'option'] ?? ''));
+    }
+
+    private function key(string $text): string
+    {
+        return mb_strtolower(trim($text));
+    }
+
+    private function metadata(array $draft): array
+    {
+        $metadata = [];
+        if (isset($draft['sku_weight'])) {
+            $weight = $draft['sku_weight'];
+            $this->need(is_numeric($weight['value'] ?? null) && (float) $weight['value'] > 0
+                && in_array($weight['unit'] ?? null, ['GRAM', 'KILOGRAM'], true), 'Berat model Shopee tidak valid.');
+            $metadata['weight'] = (float) $weight['value'] / ($weight['unit'] === 'GRAM' ? 1000 : 1);
+            $this->need(is_finite($metadata['weight']), 'Berat model Shopee tidak valid.');
+        }
+        if (isset($draft['sku_dimensions'])) {
+            $dimensions = $draft['sku_dimensions'];
+            $this->need(in_array($dimensions['unit'] ?? null, ['CENTIMETER', 'INCH'], true), 'Satuan dimensi Shopee tidak valid.');
+            foreach (['length', 'width', 'height'] as $side) {
+                $value = $dimensions[$side] ?? null;
+                $this->need(is_numeric($value) && (float) $value > 0, 'Dimensi model Shopee tidak valid.');
+                $cm = (float) $value * ($dimensions['unit'] === 'INCH' ? 2.54 : 1);
+                $this->need(is_finite($cm) && $cm < PHP_INT_MAX, 'Dimensi model Shopee tidak valid.');
+                $metadata['dimension']['package_'.$side] = (int) ceil($cm);
+            }
+        }
+
+        return $metadata;
+    }
+
+    private function matchesMetadata(array $model, array $metadata): bool
+    {
+        if (isset($metadata['weight']) && ! $this->matchesNumber($model['weight'] ?? null, $metadata['weight'])) {
+            return false;
+        }
+        foreach ($metadata['dimension'] ?? [] as $key => $value) {
+            if (! $this->matchesNumber($model['dimension'][$key] ?? null, $value)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function matchesNumber(mixed $actual, int|float $expected): bool
+    {
+        return is_numeric($actual) && (float) $actual === (float) $expected;
+    }
+
+    private function stock(array $model): ?int
+    {
+        $rows = data_get($model, 'stock_info_v2.seller_stock');
+        if (! is_array($rows) || $rows === []) {
+            return null;
+        }
+        $total = 0;
+        foreach ($rows as $row) {
+            $stock = $row['stock'] ?? null;
+            if ((! is_int($stock) && ! (is_string($stock) && ctype_digit($stock))) || (int) $stock < 0) {
+                return null;
+            }
+            $total += (int) $stock;
+        }
+
+        return $total;
+    }
+
+    private function stockPayload(array $model, int $stock): array
+    {
+        $rows = data_get($model, 'stock_info_v2.seller_stock', []);
+        $this->need(is_array($rows) && count($rows) <= 1, 'Lokasi stok Shopee perlu dipilih secara eksplisit.');
+        $location = $rows[0]['location_id'] ?? '';
+
+        return [($location === '' ? [] : ['location_id' => $location]) + ['stock' => $stock]];
+    }
+
+    private function catalog(Closure $read): array
+    {
+        $catalog = [];
+        foreach (self::STATUSES as $status) {
+            $offset = 0;
+            do {
+                $page = $read('/api/v2/product/get_item_list', ['item_status' => $status, 'offset' => $offset, 'page_size' => 100]);
+                $more = $page['has_next_page'] ?? null;
+                $rows = $page['item'] ?? null;
+                if (! array_key_exists('item', $page) && in_array($page['total_count'] ?? null, [0, '0'], true) && $more === false) {
+                    $rows = [];
+                }
+                $this->need(is_bool($more) && is_array($rows) && array_is_list($rows), 'Daftar produk Shopee tidak lengkap.');
+                foreach ($rows as $row) {
+                    $id = $this->id($row['item_id'] ?? null);
+                    $this->need(! isset($catalog[$id]), 'Identitas katalog Shopee ambigu.');
+                    $catalog[$id] = $status;
+                }
+                if ($more) {
+                    $next = $page['next_offset'] ?? null;
+                    $this->need(is_int($next) && $next > $offset && $rows !== [], 'Paginasi produk Shopee tidak lengkap.');
+                    $offset = $next;
+                }
+            } while ($more);
+        }
+
+        return $catalog;
+    }
+
+    private function gitaLinks(string $id): array
+    {
+        $owners = DB::table('marketplace_listings')->where('account_key', self::AGNI)->where('remote_product_id', $id)->pluck('stock_master_id');
+
+        return DB::table('marketplace_listings')->where('account_key', self::GITA)->whereIn('stock_master_id', $owners)
+            ->distinct()->pluck('remote_product_id')->map(fn ($product) => $this->id($product))->all();
+    }
+
+    private function gitaRelated(string $sourceId, array $source, array $target, array $links): bool
+    {
+        $sourceSku = trim($source['base']['item_sku']);
+        $targetSku = trim($target['base']['item_sku']);
+        $targetSkus = [$targetSku, ...array_column($target['variants'], 'seller_sku')];
+
+        return in_array((string) $target['base']['item_id'], $links, true)
+            || ($sourceSku !== '' && $sourceSku === $targetSku)
+            || preg_grep('/^INT-'.preg_quote($sourceId, '/').'(?:-|$)/iD', $targetSkus) !== [];
+    }
+
+    private function sourceRead(string $targetShop): Closure
+    {
+        $sourceShop = $this->shop(self::AGNI);
+        $this->need($sourceShop !== $targetShop, 'Toko Shopee sumber dan tujuan sama.');
+
+        return $this->transport->prepareShopeeVariantRead(self::AGNI, $sourceShop);
+    }
+
+    private function shop(string $account): string
+    {
+        return $this->id($this->transport->context($account, false, 8)['shop_id'] ?? null);
+    }
+
+    private function channel(string $account): string
+    {
+        return match ($account) {
+            self::AGNI => 'agni',
+            self::GITA => 'gita',
+            default => throw new DomainException('Akun Shopee tidak valid.'),
+        };
+    }
+
+    private function id(mixed $id): string
+    {
+        $this->need((is_int($id) || is_string($id)) && ctype_digit((string) $id)
+            && (int) $id > 0 && (string) (int) $id === (string) $id, 'ID Shopee tidak valid.');
+
+        return (string) $id;
+    }
+
+    private function need(bool $condition, string $message): void
+    {
+        if (! $condition) {
+            throw new DomainException($message);
+        }
+    }
+}

@@ -1,0 +1,260 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Services\MarketplaceStockMirrorTransport;
+use App\Services\MobileVariantShopeeGateway;
+use App\Services\StockHubAgniSkuRejected;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
+
+class MobileVariantShopeeGatewayTest extends TestCase
+{
+    private int $attempts = 0;
+
+    public function test_signed_mutation_keeps_selected_account_and_sends_once(): void
+    {
+        $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
+            ->disableOriginalConstructor()->onlyMethods(['context'])->getMock();
+        foreach (['agnishopbjm' => '11', 'gitacollectionbjm' => '22'] as $name => $id) {
+            $contexts['shopee-'.$name] = [
+                'shop_id' => $id, 'token' => 'token-'.$id,
+                'config' => ['host' => 'https://test.invalid', 'partner_key' => 'key', 'partner_id' => 1],
+            ];
+        }
+        $transport->method('context')->willReturnCallback(fn ($key) => $contexts[$key]);
+        Http::fake(function (Request $request) {
+            parse_str(parse_url($request->url(), PHP_URL_QUERY), $q);
+            $this->assertSame('token-'.$q['shop_id'], $q['access_token']);
+            $path = parse_url($request->url(), PHP_URL_PATH);
+            $this->assertSame(hash_hmac('sha256', '1'.$path.$q['timestamp'].$q['access_token'].$q['shop_id'], 'key'), $q['sign']);
+            $this->assertSame((int) $q['shop_id'], $request['item_id']);
+            return Http::response(['error' => '', 'response' => []]);
+        });
+        foreach ($contexts as $key => $ctx) {
+            foreach (['update_model','update_price','update_stock','add_model','update_tier_variation'] as $kind) {
+                $send = $transport->prepareShopeeVariantMutation($key, $ctx['shop_id'], '/api/v2/product/'.$kind);
+                $send(['item_id' => (int) $ctx['shop_id']]);
+            }
+        }
+        Http::assertSentCount(10);
+    }
+
+    public function test_add_appends_option_then_submits_only_selected_mutation(): void
+    {
+        $gateway = $this->gateway();
+        $plan = $gateway->prepare('shopee-agnishopbjm', $this->draft(), $this->identity());
+        $this->assertSame(['update_tier_variation', 'add_model'], array_keys($plan['mutations']));
+        $this->assertSame([['model_id' => 101, 'tier_index' => [0]]], $plan['mutations']['update_tier_variation']['model_list']);
+        $this->assertSame(['option' => 'Blue', 'image' => ['image_id' => 'uploaded']], $plan['mutations']['update_tier_variation']['tier_variation'][0]['option_list'][1]);
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_tier_variation']);
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'add_model']);
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), '/add_model')
+            && $request['model_list'][0]['tier_index'] === [1]);
+        $this->assertCount(2, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+        $this->assertFalse($gateway->verify('shopee-agnishopbjm', $plan)['verified']);
+    }
+
+    public function test_edit_pins_model_and_keeps_price_and_stock_independent(): void
+    {
+        $gateway = $this->gateway();
+        $draft = array_replace($this->draft(), [
+            'operation' => 'edit', 'source_variant_id' => '101', 'stock' => 7,
+            'sku_weight' => ['value' => '500', 'unit' => 'GRAM'],
+            'sku_dimensions' => ['length' => 20, 'width' => 12, 'height' => 8, 'unit' => 'CENTIMETER'],
+        ]);
+        $plan = $gateway->prepare('shopee-agnishopbjm', $draft, $this->identity('101'));
+        $this->assertSame(['update_tier_variation', 'update_model', 'update_price', 'update_stock'], array_keys($plan['mutations']));
+        $this->assertSame(['model_id' => 101, 'tier_index' => [1]], $plan['mutations']['update_tier_variation']['model_list'][0]);
+        $this->assertSame('NEW', $plan['mutations']['update_model']['model'][0]['model_sku']);
+        $this->assertSame(0.5, $plan['mutations']['update_model']['model'][0]['weight']);
+        $this->assertSame(20, $plan['mutations']['update_model']['model'][0]['dimension']['package_length']);
+        $this->assertSame([['model_id' => 101, 'original_price' => 70000]], $plan['mutations']['update_price']['price_list']);
+        $this->assertSame([['model_id' => 101, 'seller_stock' => [['stock' => 7]]]], $plan['mutations']['update_stock']['stock_list']);
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_price']);
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_stock']);
+        $this->assertCount(2, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
+    public function test_add_cannot_submit_before_option_is_observed(): void
+    {
+        $gateway = $this->gateway();
+        $plan = $gateway->prepare('shopee-agnishopbjm', $this->draft(), $this->identity());
+        try {
+            $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'add_model']);
+            $this->fail('A stale tier index could write the wrong combination.');
+        } catch (\DomainException $exception) {
+            $this->assertStringContainsString('Opsi', $exception->getMessage());
+        }
+        $this->assertCount(0, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
+    public function test_edit_shared_option_keeps_other_models_unchanged(): void
+    {
+        $gateway = $this->gateway('shared');
+        $draft = array_replace($this->draft(), [
+            'operation' => 'edit', 'source_variant_id' => '101',
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue'], ['name' => 'Size', 'value' => 'S']],
+        ]);
+        $plan = $gateway->prepare('shopee-agnishopbjm', $draft, $this->identity('101'));
+        $tier = $plan['mutations']['update_tier_variation'];
+        $this->assertSame(['option' => 'Red'], $tier['tier_variation'][0]['option_list'][0]);
+        $this->assertSame([['model_id' => 101, 'tier_index' => [1, 0]], ['model_id' => 102, 'tier_index' => [0, 1]]], $tier['model_list']);
+    }
+
+    public function test_submit_rejects_model_id_outside_the_pinned_plan(): void
+    {
+        $gateway = $this->gateway();
+        $draft = array_replace($this->draft(), ['operation' => 'edit', 'source_variant_id' => '101']);
+        $plan = $gateway->prepare('shopee-agnishopbjm', $draft, $this->identity('101'));
+        $plan['mutations']['update_price']['price_list'][0]['model_id'] = 301;
+        try {
+            $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_price']);
+            $this->fail('A foreign model ID was accepted.');
+        } catch (\DomainException $exception) {
+            $this->assertStringContainsString('model', $exception->getMessage());
+        }
+        $this->assertCount(0, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
+    public function test_add_verifies_exact_model_readback(): void
+    {
+        $gateway = $this->gateway('readback');
+        $plan = $gateway->prepare('shopee-agnishopbjm', $this->draft(), $this->identity());
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_tier_variation']);
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'add_model']);
+        $this->assertSame(['verified' => true, 'product_id' => '100', 'variant_id' => '303', 'seller_sku' => 'NEW'],
+            $gateway->verify('shopee-agnishopbjm', $plan));
+        $this->assertFalse($gateway->verify('shopee-agnishopbjm', array_replace($plan, ['price' => 1]))['verified']);
+    }
+
+    public function test_gita_discovers_inactive_parent_using_only_gita_catalog_requests(): void
+    {
+        Schema::create('marketplace_listings', function ($table) {
+            $table->unsignedBigInteger('stock_master_id');
+            $table->string('account_key');
+            $table->string('remote_product_id');
+        });
+        try {
+            DB::table('marketplace_listings')->insert([
+                ['stock_master_id' => 12, 'account_key' => 'shopee-agnishopbjm', 'remote_product_id' => '100'],
+                ['stock_master_id' => 12, 'account_key' => 'shopee-gitacollectionbjm', 'remote_product_id' => '201'],
+            ]);
+            $gateway = $this->gateway();
+            $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
+            $this->assertSame('22', $snapshot['shop_id']);
+            $this->assertSame('201', $snapshot['product_id']);
+            $this->assertSame([['product_id' => '201', 'variant_id' => '301', 'seller_sku' => 'OLD']], $snapshot['sku_owners']);
+            $this->assertCount(6, Http::recorded(fn (Request $request) => str_contains($request->url(), '/get_item_list')));
+        } finally {
+            Schema::drop('marketplace_listings');
+        }
+    }
+
+    public function test_explicit_rejection_sends_once(): void
+    {
+        $this->assertFailedMutationSendsOnce('reject');
+    }
+
+    public function test_connection_timeout_sends_once(): void
+    {
+        $this->assertFailedMutationSendsOnce('timeout');
+    }
+
+    private function assertFailedMutationSendsOnce(string $mode): void
+    {
+        $gateway = $this->gateway($mode);
+        $plan = $gateway->prepare('shopee-agnishopbjm', $this->draft(), $this->identity());
+        try {
+            $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_tier_variation']);
+            $this->fail('Expected mutation failure.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame($mode === 'reject', $exception instanceof StockHubAgniSkuRejected);
+            $this->assertStringNotContainsString('agni-token', $exception->getMessage());
+        }
+        $this->assertSame(1, $this->attempts);
+    }
+
+    private function gateway(string $mode = 'normal'): MobileVariantShopeeGateway
+    {
+        $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
+            ->disableOriginalConstructor()->onlyMethods(['context'])->getMock();
+        $transport->method('context')->willReturnCallback(fn ($key) => [
+            'shop_id' => $key === 'shopee-agnishopbjm' ? '11' : '22',
+            'token' => $key === 'shopee-agnishopbjm' ? 'agni-token' : 'gita-token',
+            'config' => ['host' => 'https://test.invalid', 'partner_key' => 'key', 'partner_id' => 1],
+        ]);
+        $blue = false;
+        $added = null;
+        Http::fake(function (Request $request) use (&$blue, &$added, $mode) {
+            parse_str(parse_url($request->url(), PHP_URL_QUERY), $query);
+            $gita = $query['shop_id'] === '22';
+            $this->assertSame($gita ? 'gita-token' : 'agni-token', $query['access_token']);
+            $kind = basename(parse_url($request->url(), PHP_URL_PATH));
+            if ($request->method() === 'POST') {
+                $this->attempts++;
+                if ($mode === 'reject') {
+                    return Http::response(['error' => 'product.invalid', 'response' => []], 400);
+                }
+                if ($mode === 'timeout') {
+                    return (Http::failedConnection('cURL error 28: timed out using agni-token'))($request);
+                }
+                if ($kind === 'update_tier_variation') {
+                    $blue = true;
+                }
+                if ($kind === 'add_model' && $mode === 'readback') {
+                    $model = $request['model_list'][0];
+                    $added = ['model_id' => 303, 'model_sku' => $model['model_sku'], 'tier_index' => $model['tier_index'],
+                        'price_info' => [['original_price' => $model['original_price']]],
+                        'stock_info_v2' => ['seller_stock' => $model['seller_stock']]];
+                }
+            }
+            $tiers = [['name' => 'Color', 'option_list' => $blue
+                ? [['option' => 'Red'], ['option' => 'Blue', 'image' => ['image_id' => 'uploaded']]]
+                : [['option' => 'Red']]]];
+            $models = [['model_id' => $gita ? 301 : 101, 'model_sku' => 'OLD', 'tier_index' => [0],
+                'price_info' => [['original_price' => 50000]], 'stock_info_v2' => ['seller_stock' => [['stock' => 5]]]]];
+            if ($mode === 'shared') {
+                $tiers[] = ['name' => 'Size', 'option_list' => [['option' => 'S'], ['option' => 'M']]];
+                $models[0]['tier_index'] = [0, 0];
+                $models[] = ['model_id' => 102, 'model_sku' => 'OTHER', 'tier_index' => [0, 1]];
+            }
+            if ($added !== null) {
+                $models[] = $added;
+            }
+
+            return Http::response(['error' => '', 'response' => match ($kind) {
+                'get_item_list' => $gita && $query['item_status'] === 'UNLIST'
+                    ? ['item' => [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false]
+                    : ['total_count' => 0, 'has_next_page' => false],
+                'get_item_base_info' => ['item_list' => [['item_id' => $gita ? 201 : 100,
+                    'item_name' => 'Catalog', 'item_sku' => '', 'has_model' => true]]],
+                'get_model_list' => ['tier_variation' => $tiers, 'model' => $models],
+                default => [],
+            }]);
+        });
+
+        return new MobileVariantShopeeGateway($transport);
+    }
+
+    private function draft(): array
+    {
+        return [
+            'operation' => 'add', 'source_product_id' => '100', 'seller_sku' => 'NEW',
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']], 'prices' => ['agni' => 70000],
+            'initial_stock' => 4, 'image_id' => 'uploaded',
+        ];
+    }
+
+    private function identity(?string $model = null): array
+    {
+        return [
+            'account_key' => 'shopee-agnishopbjm', 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => $model, 'action' => $model === null ? 'add' : 'edit',
+        ];
+    }
+}
