@@ -1,0 +1,190 @@
+<?php
+
+namespace App\Services;
+
+use Closure;
+use DomainException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+class MobileVariantTiktokGateway
+{
+    private const ACCOUNT = StockHubTiktokProductGateway::TARGET;
+
+    public function __construct(
+        private StockHubTiktokVariantGateway $variants,
+        private StockHubTiktokProductGateway $products,
+        private StockHubTiktokVariantPayload $payload,
+        private MarketplaceStockMirrorTransport $transport,
+    ) {}
+
+    public function snapshot(array $draft): array
+    {
+        $shop = $this->variants->targetShop();
+        $sourceId = $draft['source_product_id'];
+        $source = $this->variants->source($sourceId);
+        $linked = DB::table('marketplace_listings as s')->join('marketplace_listings as t', 's.stock_master_id', '=', 't.stock_master_id')
+            ->where('s.account_key', StockHubTiktokProductGateway::SOURCE)->where('s.remote_product_id', $sourceId)
+            ->where('t.account_key', self::ACCOUNT)->pluck('t.remote_product_id')->all();
+        if (Schema::hasColumn('sku_mappings', 'tiktok_product_id')) {
+            $linked = array_merge($linked, DB::table('sku_mappings')->where('shopee_item_id', $sourceId)
+                ->whereNotNull('tiktok_product_id')->where('tiktok_product_id', '<>', '')->pluck('tiktok_product_id')->all());
+        }
+        $owners = $seen = $cursors = $matches = $titles = [];
+        $cursor = $total = null;
+        do {
+            $page = $this->products->page($cursor);
+            if ($page['total'] !== null) {
+                $this->need(ctype_digit((string) $page['total']) && ($total === null || $total === (int) $page['total']), 'Jumlah katalog TikTok berubah.');
+                $total = (int) $page['total'];
+            }
+            foreach ($page['ids'] as $id) {
+                $this->need(! isset($seen[$id]), 'Produk TikTok berulang.');
+                $seen[$id] = true;
+                foreach ([false, true] as $review) {
+                    $p = $this->products->target($id, $review);
+                    foreach ($p['skus'] as $sku) {
+                        $owners[] = ['product_id' => $id, 'variant_id' => (string) $sku['id'], 'seller_sku' => $sku['seller_sku']];
+                    }
+                    $relation = $this->products->duplicate($source, $p);
+                    if ($relation === 'exists' || in_array($id, $linked)) {
+                        $matches[$id] = $id;
+                    } elseif ($relation === 'ambiguous') {
+                        $titles[$id] = true;
+                    }
+                }
+            }
+            $cursor = $page['next'];
+            $this->need($cursor === null || ! isset($cursors[$cursor]), 'Paginasi TikTok berulang.');
+            $cursors[$cursor] = true;
+        } while ($cursor !== null);
+        $this->need(($total === null || $total === count($seen)) && ! array_diff($linked, $matches)
+            && count($matches) <= 1 && ($matches || ! $titles), 'Relasi produk TikTok tidak pasti.');
+        $id = array_values($matches)[0] ?? null;
+        $rows = $id === null ? [] : $this->payload->retained($this->variants->target($id));
+        $this->variants->assertTargetShop($shop);
+        return ['shop_id' => $shop, 'product_id' => $id, 'sku_owners' => array_values(array_unique($owners, SORT_REGULAR)),
+            'variants' => array_map(fn ($r) => ['id' => $r['id'], 'seller_sku' => $r['seller_sku'],
+                'variation_values' => array_map(fn ($a) => ['name' => $a['name'], 'value' => $a['value_name']], $r['sales_attributes'])], $rows)];
+    }
+
+    public function prepare(array $draft, array $identity): array
+    {
+        $this->need(($identity['account_key'] ?? null) === self::ACCOUNT && ctype_digit($identity['product_id'] ?? '')
+            && in_array($identity['action'] ?? null, ['edit','add'], true), 'Identitas TikTok tidak sesuai.');
+        $this->variants->assertTargetShop($identity['shop_id']);
+        $snapshot = $this->snapshot($draft);
+        $this->need($snapshot['shop_id'] === $identity['shop_id'] && $snapshot['product_id'] === $identity['product_id'], 'Relasi produk TikTok berubah.');
+        foreach ($snapshot['sku_owners'] as $owner) {
+            $this->need($owner['seller_sku'] !== $draft['seller_sku'] || ($owner['product_id'] === $identity['product_id']
+                && $owner['variant_id'] === ($identity['variant_id'] ?? null)), 'SKU TikTok dimiliki varian lain.');
+        }
+        $target = $this->variants->target($identity['product_id']);
+        $before = $rows = $this->payload->retained($target);
+        $edit = $identity['action'] === 'edit';
+        $index = $edit ? array_search($identity['variant_id'], array_column($rows, 'id'), true) : count($rows);
+        $this->need($index !== false, 'ID varian TikTok berubah.');
+        $base = $rows[$index] ?? $rows[0];
+        $row = $base;
+        if (! $edit) { unset($row['id']); }
+        $row['seller_sku'] = $draft['seller_sku'];
+        $schema = array_map(fn ($a) => ['id' => $a['id'], 'name' => $a['name']], $base['sales_attributes']);
+        $attrs = $this->payload->mapAttributes(array_map(fn ($a) => ['name' => $a['name'], 'value_name' => $a['value']], $draft['variation_values']), $schema);
+        foreach ($attrs as $i => $attr) {
+            foreach ($rows as $old) {
+                $existing = $old['sales_attributes'][$i];
+                if ($existing['value_name'] === $attr['value_name']) {
+                    $attrs[$i] = $existing;
+                    break;
+                }
+            }
+        }
+        if (isset($draft['image_id'])) { $attrs[0]['sku_img'] = ['uri' => $draft['image_id']]; }
+        $row['sales_attributes'] = $attrs;
+        $price = $draft['prices']['tiktok'] ?? $draft['prices']['agni'] ?? null;
+        $this->need(is_int($price) && $price > 0, 'Harga IDR TikTok tidak valid.');
+        $row['price'] = ['amount' => (string) $price, 'currency' => 'IDR'];
+        $stock = $draft['stock'] ?? ($edit ? $base['inventory'][0]['quantity'] : ($draft['initial_stock'] ?? null));
+        $this->need(is_int($stock) && $stock >= 0, 'Stok TikTok tidak valid.');
+        $row['inventory'][0]['quantity'] = $stock;
+        foreach (['sku_weight', 'sku_dimensions'] as $field) {
+            $row[$field] = $draft[$field] ?? $row[$field];
+        }
+        $rows[$index] = $row;
+        // A temporary ID lets the shared validator check the complete writable SKU set before TikTok assigns its ID.
+        $validation = $rows;
+        if (! $edit) { $validation[$index]['id'] = str_repeat('0', max(array_map('strlen', array_column($before, 'id'))) + 1); }
+        $this->payload->retained(['skus' => $validation]);
+        return $identity + ['seller_sku' => $row['seller_sku'], 'before' => $before, 'body' => ['save_mode' => 'LISTING', 'skus' => $rows]];
+    }
+
+    public function upload(array $asset): string
+    {
+        $this->need(is_string($asset['bytes'] ?? null) && $asset['bytes'] !== '', 'Data gambar TikTok tidak tersedia.');
+        return $this->transport->uploadTiktokImage($asset['bytes'], 'ATTRIBUTE_IMAGE');
+    }
+
+    public function prepareSubmission(array $plan): Closure
+    {
+        $this->need($plan['account_key'] === self::ACCOUNT, 'Akun TikTok berbeda.');
+        $this->variants->assertTargetShop($plan['shop_id']);
+        $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
+        $send = $this->variants->prepareEdit($plan['product_id'], $plan['shop_id']);
+        return fn () => $send($plan['body']);
+    }
+
+    public function submit(array $plan): array
+    {
+        return ($this->prepareSubmission($plan))();
+    }
+
+    public function verify(array $plan): array
+    {
+        $result = ['product_id' => $plan['product_id'], 'variant_id' => null];
+        try {
+            $this->need($plan['account_key'] === self::ACCOUNT, 'Akun TikTok berbeda.');
+            $this->variants->assertTargetShop($plan['shop_id']);
+            $review = $this->products->target($plan['product_id'], true);
+            $live = $this->products->target($plan['product_id']);
+            $this->variants->assertTargetShop($plan['shop_id']);
+            $id = $this->provenId($review, $plan);
+            $status = $review['audit']['status'] ?? null;
+            if (in_array($status, ['REJECTED','FAILED'], true)) { return $result + ['status' => 'blocked']; }
+            if ($id !== null && in_array($status, ['PENDING','AUDITING'], true)) {
+                return ['status' => 'under_review', 'variant_id' => $id, 'product_id' => $plan['product_id']];
+            }
+            if ($id !== null && $status === 'APPROVED' && ($live['audit']['status'] ?? null) === 'APPROVED'
+                && in_array($live['status'] ?? null, ['ACTIVATE','ACTIVE',4], true) && $id === $this->provenId($live, $plan)) {
+                return ['status' => 'verified', 'variant_id' => $id, 'product_id' => $plan['product_id']];
+            }
+        } catch (DomainException|\RuntimeException $e) {
+            return $result + ['status' => 'unverified', 'reason' => $e->getMessage()];
+        }
+        return $result + ['status' => 'unverified'];
+    }
+
+    private function provenId(array $product, array $plan): ?string
+    {
+        $actual = array_column($this->payload->retained($product), null, 'seller_sku');
+        $expected = $plan['body']['skus'];
+        if (count($expected) !== count($actual)) { return null; }
+        foreach ($expected as $row) {
+            $got = $actual[$row['seller_sku']] ?? null;
+            if ($got === null || (isset($row['id']) && $got['id'] !== $row['id'])) { return null; }
+            foreach ($row['sales_attributes'] as $i => $attr) {
+                if (! isset($attr['value_id'])) { unset($got['sales_attributes'][$i]['value_id']); }
+            }
+            if ($got['sales_attributes'] !== $row['sales_attributes']) { return null; }
+            foreach (['inventory', 'sku_dimensions', 'sku_weight', 'pre_sale'] as $field) {
+                if (($got[$field] ?? null) != ($row[$field] ?? null)) { return null; }
+            }
+            if (($got['price']['sale_price'] ?? $got['price']['amount']) !== ($row['price']['sale_price'] ?? $row['price']['amount'])) { return null; }
+        }
+        return $actual[$plan['seller_sku']]['id'] ?? null;
+    }
+
+    private function need(bool $condition, string $reason): void
+    {
+        if (! $condition) { throw new DomainException($reason); }
+    }
+}
