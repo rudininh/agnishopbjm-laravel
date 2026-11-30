@@ -17,6 +17,24 @@ class MobileVariantShopeeGatewayTest extends TestCase
 
     private ?\Closure $changeReadback = null;
 
+    public function test_standardised_tier_readback_pins_variation_id(): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway('standard');
+        $plan = $gateway->prepare($account, $this->draft(), $this->identity());
+        $gateway->submit($account, $plan + ['kind' => 'update_tier_variation']);
+        foreach ([18, null, true, '17.0', '17'] as $observedId) {
+            $this->changeReadback = function (&$tiers) use ($observedId) {
+                if ($observedId === null) {
+                    unset($tiers[0]['variation_id']);
+                } else {
+                    $tiers[0]['variation_id'] = $observedId;
+                }
+            };
+            $this->assertSame($observedId === '17', $gateway->verifyMutation($account, $plan, 'update_tier_variation')['verified']);
+        }
+    }
+
     public function test_tier_readback_after_lost_response_requires_retained_model_identity(): void
     {
         $account = 'shopee-agnishopbjm';
@@ -348,6 +366,13 @@ class MobileVariantShopeeGatewayTest extends TestCase
             if ($added !== null) {
                 $models[] = $added;
             }
+            if ($mode === 'standard') {
+                $options = [['variation_option_name' => 'Red', 'variation_option_id' => 31]];
+                if ($blue) {
+                    $options[] = ['variation_option_name' => 'Blue', 'variation_option_id' => 32, 'image_id' => 'uploaded'];
+                }
+                $tiers = [['variation_id' => 17, 'variation_name' => 'Color', 'variation_option_list' => $options]];
+            }
             if ($kind === 'get_model_list' && $this->changeReadback !== null) {
                 ($this->changeReadback)($tiers, $models);
             }
@@ -366,7 +391,7 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 'get_item_base_info' => ['item_list' => [['item_id' => $gita ? (int) $query['item_id_list'] : 100,
                     'item_name' => $unrelated ? 'Unrelated' : 'Catalog', 'item_sku' => $unrelated ? 'PARENT-ONLY' : '',
                     'has_model' => ! $unrelated && ! ($gita && $mode === 'tierless')]]],
-                'get_model_list' => ['tier_variation' => $tiers, 'model' => $models],
+                'get_model_list' => [($mode === 'standard' ? 'standardise_tier_variation' : 'tier_variation') => $tiers, 'model' => $models],
                 default => [],
             }]);
         });

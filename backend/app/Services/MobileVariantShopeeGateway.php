@@ -271,6 +271,15 @@ class MobileVariantShopeeGateway
         $list = $standard ? 'variation_option_list' : 'option_list';
         foreach ($expected as $i => $tier) {
             $actual = $product['tiers'][$i];
+            if ($standard && isset($tier['variation_id'])) {
+                $plannedId = $tier['variation_id'];
+                $observedId = $actual['variation_id'] ?? null;
+                if ((! is_int($plannedId) && ! is_string($plannedId))
+                    || (! is_int($observedId) && ! is_string($observedId))
+                    || ! ctype_digit((string) $plannedId) || (string) $observedId !== (string) $plannedId) {
+                    return false;
+                }
+            }
             if ($this->tierName($tier, $standard) !== $this->tierName($actual, $standard)
                 || count($tier[$list]) !== count($actual[$list])) {
                 return false;
