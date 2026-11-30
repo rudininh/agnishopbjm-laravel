@@ -105,6 +105,7 @@ class MobileVariantRunService
             'source_product_id' => $run->source_product_id,
             'source_variant_id' => $run->source_variant_id,
             'operation' => $run->operation,
+            'stock_master_id' => isset($run->stock_master_id) ? (int) $run->stock_master_id : null,
             'required_fields' => [],
             'accounts' => (object) [],
             'message' => 'Draf varian tersimpan.',
