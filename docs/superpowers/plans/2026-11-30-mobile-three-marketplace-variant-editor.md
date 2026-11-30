@@ -4,7 +4,7 @@
 
 **Goal:** Tambahkan form mobile untuk membuat atau mengedit satu varian Agni sekaligus memproses Shopee Agni, Shopee Gita, dan TikTok Agni dengan hasil yang dapat dipulihkan per toko.
 
-**Architecture:** Form menyimpan gambar sementara dan input sebagai run idempoten. Orkestrator Laravel menyiapkan identitas segar, mengirim Agni lebih dulu, mencatat Stock Master, lalu memproses Gita dan TikTok melalui adapter terpisah. Setiap mutasi memiliki attempt marker sebelum HTTP dan diverifikasi lewat pembacaan ulang.
+**Architecture:** Form menyimpan gambar sementara dan input sebagai run idempoten. Orkestrator Laravel menyiapkan identitas segar, mencatat stok awal varian baru di Stock Master, mengirim Agni lebih dulu, lalu memproses Gita dan TikTok melalui adapter terpisah. Setiap mutasi memiliki attempt marker sebelum HTTP dan diverifikasi lewat pembacaan ulang.
 
 **Tech Stack:** Laravel 11, PHP 8.2, PostgreSQL/SQLite tests, Vue 3, Vite, PHPUnit 10, Node test runner.
 
@@ -13,7 +13,7 @@
 - Spesifikasi acuan: `docs/superpowers/specs/2026-11-30-mobile-three-marketplace-variant-editor-design.md`.
 - Produk induk tidak diedit; field berat/dimensi hanya pada tingkat SKU bila kontrak toko mewajibkannya.
 - SKU dan nilai pilihan varian sama di tiga toko; harga dan foto boleh berbeda dengan nilai awal dari Agni.
-- Stok awal varian baru menjadi saldo Stock Master; stok varian lama hanya berubah melalui alur penyesuaian Stock Master.
+- Stok awal varian baru dicatat tepat sekali di Stock Master sebelum mutasi marketplace; stok varian lama hanya berubah melalui alur penyesuaian Stock Master.
 - Produk induk tujuan yang tidak ada dilewati. Varian tujuan yang tidak ada ditambahkan. Identitas ambigu atau struktur tidak cocok berhenti pada toko terkait.
 - Jangan mengulang mutasi yang hasilnya belum pasti. GET status tidak boleh membuat panggilan mutasi marketplace.
 - Pengujian otomatis memakai HTTP tiruan dan tidak mengubah toko nyata.
@@ -73,11 +73,11 @@ if ($existing = DB::table('mobile_variant_runs')->where('request_key', $input['r
 
 **Files:** Create `MobileVariantIdentity.php`, `MobileVariantStockMaster.php`, `backend/tests/Feature/MobileVariantIdentityTest.php`, `backend/tests/Feature/MobileVariantStockMasterTest.php`; modify run service.
 
-**Interfaces:** `MobileVariantIdentity::prepare(array $draft): array` menghasilkan `source`, `accounts[account_key]` dengan `action` (`add`, `edit`, `skip`, `blocked`), remote product/variant IDs dan alasan; `MobileVariantStockMaster::assertReady(array $plan): void`; `recordVerifiedAgni(string $runId, array $plan, array $verified): int` menghasilkan stock_master_id.
+**Interfaces:** `MobileVariantIdentity::prepare(array $draft): array` menghasilkan `source`, `accounts[account_key]` dengan `action` (`add`, `edit`, `skip`, `blocked`), remote product/variant IDs dan alasan; `MobileVariantStockMaster::assertReady(array $plan): void`; `recordInitialStock(string $runId, array $plan): int` menghasilkan stock_master_id sebelum mutasi; `linkVerifiedAgni(string $runId, array $plan, array $verified): int` menautkan ID Agni setelah verifikasi.
 
-- [ ] **Step 1: Write failing tests.** Fixture Agni/Gita/TikTok dengan SKU sama tetapi ID berbeda harus menghasilkan edit berdasarkan ID; target tanpa varian menghasilkan add; target tanpa produk menghasilkan skip. Duplikasi SKU, relasi remote silang, dan SKU baru milik produk lain harus blocked. Varian baru membuat satu baris Stock Master dan saldo awal termasuk nol; pemanggilan ulang `recordVerifiedAgni` tidak membuat baris/adjustment kedua. Edit SKU mempertahankan ID dan `stock_adjustments`.
+- [ ] **Step 1: Write failing tests.** Fixture Agni/Gita/TikTok dengan SKU sama tetapi ID berbeda harus menghasilkan edit berdasarkan ID; target tanpa varian menghasilkan add; target tanpa produk menghasilkan skip. Duplikasi SKU, relasi remote silang, dan SKU baru milik produk lain harus blocked. Varian baru membuat satu baris Stock Master dan saldo awal termasuk nol sebelum marketplace dipanggil; pemanggilan ulang `recordInitialStock` tidak membuat baris/adjustment kedua. Penolakan Agni meninggalkan baris tanpa mapping. Edit SKU mempertahankan ID dan `stock_adjustments`.
 - [ ] **Step 2: Run RED.** `cd backend; php vendor/bin/phpunit tests/Feature/MobileVariantIdentityTest.php tests/Feature/MobileVariantStockMasterTest.php`.
-- [ ] **Step 3: Implement.** Gunakan `marketplace_listings` dan remote ID yang dibaca segar, dengan aturan akun tepat seperti `MobileAgniCatalogService`; jangan menyimpulkan identitas dari judul atau SKU yang ambigu. Kunci baris Stock Master pada transaksi. Untuk stok awal, simpan referensi run pada tabel run dan periksa `stock_master_id` sebelum insert kedua; catat `stock_adjustments` reason `receiving` hanya bila saldo awal positif. Perubahan SKU mengubah `internal_sku` pada baris yang sama setelah verifikasi Agni.
+- [ ] **Step 3: Implement.** Gunakan `marketplace_listings` dan remote ID yang dibaca segar, dengan aturan akun tepat seperti `MobileAgniCatalogService`; jangan menyimpulkan identitas dari judul atau SKU yang ambigu. Kunci baris Stock Master pada transaksi. Untuk stok awal, simpan referensi run pada tabel run dan periksa `stock_master_id` sebelum insert kedua; catat `stock_adjustments` reason `receiving` hanya bila saldo awal positif. Biarkan baris baru tanpa mapping sampai hasil Agni terbukti. Perubahan SKU lama mengubah `internal_sku` pada baris yang sama setelah verifikasi Agni.
 
 ```php
 $row = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->first();
@@ -87,15 +87,13 @@ $id = DB::table('stock_master')->insertGetId([
     'product_name' => $plan['product_name'],
     'variant_name' => $plan['variant_name'],
     'stock_qty' => $plan['initial_stock'],
-    'shopee_product_id' => $verified['product_id'],
-    'shopee_seller_sku' => $plan['seller_sku'],
     'created_at' => now(), 'updated_at' => now(),
 ]);
 DB::table('mobile_variant_runs')->where('id', $runId)->update(['stock_master_id' => $id]);
 return $id;
 ```
 
-  Tambahkan adjustment awal bernilai positif dalam transaksi yang sama; saldo nol cukup diwakili baris Stock Master. Pada edit, update `internal_sku` dan `shopee_seller_sku` pada ID lama tanpa mengganti saldo atau riwayat.
+  Tambahkan adjustment awal bernilai positif dalam transaksi yang sama; saldo nol cukup diwakili baris Stock Master. `linkVerifiedAgni` mengisi relasi Agni setelah pembacaan ulang sukses. Pada edit, update `internal_sku` dan `shopee_seller_sku` pada ID lama tanpa mengganti saldo atau riwayat.
 - [ ] **Step 4: Run GREEN.** Jalankan dua test file dan regresi `MobileStockMasterApiTest.php`.
 - [ ] **Step 5: Commit.** `git add backend/app/Services/MobileVariantIdentity.php backend/app/Services/MobileVariantStockMaster.php backend/app/Services/MobileVariantRunService.php backend/database/migrations backend/tests/Feature/MobileVariantIdentityTest.php backend/tests/Feature/MobileVariantStockMasterTest.php` lalu commit `feat: resolve mobile variant identity and stock owner`.
 
@@ -164,9 +162,9 @@ return ['save_mode' => 'LISTING', 'skus' => $plan['action'] === 'add' ? [...$ret
 
 **Interfaces:** `step(string $runId): array`, `correct(string $runId, array $input): array`; rute `POST /api/mobile/variant-runs/{runId}/step` dan `POST /api/mobile/variant-runs/{runId}/correct`. Snapshot memuat `run_id`, `status`, `phase`, `required_fields`, `accounts`, `message`. Tidak ada step yang melakukan lebih dari satu mutasi marketplace.
 
-- [ ] **Step 1: Write failing tests.** Uji Agni → Stock Master → Gita → TikTok, parent target hilang, target SKU hilang, kegagalan satu target dan keberhasilan lainnya, request sama setelah reload, timeout tepat sesudah attempt, koreksi sebelum attempt, mutasi katalog lain aktif, serta sanitasi pesan. GET dan koreksi tidak boleh mengirim mutasi.
+- [ ] **Step 1: Write failing tests.** Uji Stock Master → Agni → Gita → TikTok, parent target hilang, target SKU hilang, penolakan Agni dengan stok tetap tercatat tanpa mapping, kegagalan satu target dan keberhasilan lainnya, request sama setelah reload, timeout tepat sesudah attempt, koreksi sebelum attempt, mutasi katalog lain aktif, serta sanitasi pesan. GET dan koreksi tidak boleh mengirim mutasi.
 - [ ] **Step 2: Run RED.** `cd backend; php vendor/bin/phpunit tests/Feature/MobileVariantRunTest.php`.
-- [ ] **Step 3: Implement.** Buat state machine langkah terukur. Ambil guard produk dan `MarketplaceStockMirrorLease` sebelum pekerjaan yang membaca/menulis marketplace. Simpan snapshot/fingerprint, phase, dan hasil toko; siapkan closure transport dengan akun terverifikasi, lalu insert attempt permanen dalam transaksi tepat sebelum HTTP. Jika request timeout atau respons tak diketahui, status menjadi `submitted_unverified` dan step berikutnya hanya readback. Setelah Agni terverifikasi, panggil `recordVerifiedAgni`; bila gagal, berhenti tanpa mengulang Shopee. Penyimpanan mapping ke `marketplace_listings` hanya setelah ID tepat terbukti. Guard dilepas hanya saat seluruh hasil terminal dan tidak ada percobaan yang hasilnya belum pasti; status review/tidak pasti tetap memegang guard sampai rekonsiliasi eksplisit.
+- [ ] **Step 3: Implement.** Buat state machine langkah terukur. Ambil guard produk dan `MarketplaceStockMirrorLease` sebelum pekerjaan yang membaca/menulis marketplace. Simpan snapshot/fingerprint, phase, dan hasil toko; setelah preflight berhasil, panggil `recordInitialStock` untuk varian baru sebelum mutasi Agni. Siapkan closure transport dengan akun terverifikasi, lalu insert attempt permanen dalam transaksi tepat sebelum HTTP. Jika request timeout atau respons tak diketahui, status menjadi `submitted_unverified` dan step berikutnya hanya readback. Setelah Agni terverifikasi, panggil `linkVerifiedAgni`; bila gagal, berhenti tanpa mengulang Shopee. Penyimpanan mapping ke `marketplace_listings` hanya setelah ID tepat terbukti. Guard dilepas hanya saat seluruh hasil terminal dan tidak ada percobaan yang hasilnya belum pasti; status review/tidak pasti tetap memegang guard sampai rekonsiliasi eksplisit.
 
 ```php
 DB::transaction(function () use ($runId, $accountKey, $kind, $sequence): void {
