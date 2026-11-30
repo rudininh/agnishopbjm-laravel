@@ -4,8 +4,10 @@ namespace Tests\Feature;
 
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 
@@ -47,10 +49,16 @@ class MobileVariantDraftTest extends TestCase
     public function test_omitted_destination_values_default_to_agni_before_hashing(): void
     {
         $this->actingAs(User::factory()->create());
-        $agniImage = (string) Str::uuid();
-        $gitaImage = (string) Str::uuid();
+        Storage::fake('local');
+        $draft = $this->input();
+        $stage = fn (string $name): string => $this->post('/api/mobile/variant-assets', [
+            'request_key' => $draft['request_key'],
+            'image' => UploadedFile::fake()->image($name, 400, 500),
+        ], ['Accept' => 'application/json'])->assertCreated()->json('data.asset_id');
+        $agniImage = $stage('agni.png');
+        $gitaImage = $stage('gita.png');
         $input = [
-            ...$this->input(),
+            ...$draft,
             'prices' => ['agni' => 10000, 'gita' => 11000],
             'images' => ['agni' => $agniImage, 'gita' => $gitaImage],
         ];

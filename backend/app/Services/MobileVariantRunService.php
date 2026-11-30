@@ -11,7 +11,7 @@ class MobileVariantRunService
 {
     public const ACCOUNT_KEYS = ['shopee-agnishopbjm', 'shopee-gitacollectionbjm', 'tiktok-agnishopbjm'];
 
-    public function __construct(private MobileVariantInput $input) {}
+    public function __construct(private MobileVariantInput $input, private MobileVariantImages $images) {}
 
     public function start(array $input): array
     {
@@ -36,6 +36,7 @@ class MobileVariantRunService
 
                 abort_if($lockedGuard->run_id !== null, 409, 'Produk ini masih memiliki proses varian aktif.');
 
+                $this->images->validateForDraft($input['images'] ?? [], $requestKey);
                 $runId = (string) Str::uuid();
                 $timestamp = now();
                 $row = [

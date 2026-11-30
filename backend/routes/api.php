@@ -254,6 +254,7 @@ Route::prefix('mobile')->group(function () {
     Route::get('products/profit-calculation', [MobileProductController::class, 'profitCalculation']);
 });
 Route::middleware('auth:sanctum')->prefix('mobile')->group(function () {
+    Route::post('variant-assets', [MobileVariantController::class, 'uploadAsset']);
     Route::post('variant-runs', [MobileVariantController::class, 'start']);
     Route::get('variant-runs/source/{productId}', [MobileVariantController::class, 'source'])->whereNumber('productId');
     Route::get('variant-runs/{runId}', [MobileVariantController::class, 'show'])->whereUuid('runId');

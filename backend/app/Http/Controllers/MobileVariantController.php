@@ -2,9 +2,11 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\MobileVariantImages;
 use App\Services\MobileVariantRunService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
 class MobileVariantController extends Controller
@@ -21,6 +23,24 @@ class MobileVariantController extends Controller
                 'errors' => $exception->errors(),
             ], 422);
         }
+    }
+
+    public function uploadAsset(Request $request, MobileVariantImages $images): JsonResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'request_key' => ['required', 'uuid'],
+            'image' => ['required', 'file'],
+        ]);
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => 'Unggahan gambar varian tidak valid.',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $input = $validator->validated();
+
+        return response()->json(['data' => $images->store($input['image'], $input['request_key'])], 201);
     }
 
     public function show(string $runId): JsonResponse
