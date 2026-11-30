@@ -58,6 +58,7 @@ class MobileVariantShopeeGateway
 
         $this->need(count($candidates) <= 1 && ! array_diff($links, $candidates)
             && ($candidates !== [] || $titleMatches === []), 'Relasi produk Gita tidak pasti.');
+        $this->need($selected === null || $selected['tiers'] !== [], 'Tier variasi Shopee tidak sesuai.');
         $id = $accountKey === self::AGNI ? $sourceId : ($candidates[0] ?? null);
 
         return [
@@ -218,6 +219,7 @@ class MobileVariantShopeeGateway
             $product, $plan['image_tier'], $model['tier_index'][$plan['image_tier']] ?? -1
         );
         if (($plan['variant_id'] !== null && $variant['id'] !== $plan['variant_id'])
+            || $model['model_sku'] !== $plan['seller_sku']
             || $variant['variation_values'] !== $plan['variation_values']
             || ($plan['image_id'] !== null && $image !== $plan['image_id'])
             || ! $this->matchesNumber(data_get($model, 'price_info.0.original_price'), $plan['price'])
@@ -450,19 +452,27 @@ class MobileVariantShopeeGateway
         $catalog = [];
         foreach (self::STATUSES as $status) {
             $offset = 0;
+            $total = null;
+            $count = 0;
             do {
                 $page = $read('/api/v2/product/get_item_list', ['item_status' => $status, 'offset' => $offset, 'page_size' => 100]);
                 $more = $page['has_next_page'] ?? null;
                 $rows = $page['item'] ?? null;
-                if (! array_key_exists('item', $page) && in_array($page['total_count'] ?? null, [0, '0'], true) && $more === false) {
+                $reported = $page['total_count'] ?? null;
+                $this->need((is_int($reported) || (is_string($reported) && (string) (int) $reported === $reported))
+                    && (int) $reported >= 0, 'Daftar produk Shopee tidak lengkap.');
+                $total ??= (int) $reported;
+                if (! array_key_exists('item', $page) && $total === 0 && $more === false) {
                     $rows = [];
                 }
-                $this->need(is_bool($more) && is_array($rows) && array_is_list($rows), 'Daftar produk Shopee tidak lengkap.');
+                $this->need($total === (int) $reported && is_bool($more) && is_array($rows) && array_is_list($rows), 'Daftar produk Shopee tidak lengkap.');
                 foreach ($rows as $row) {
                     $id = $this->id($row['item_id'] ?? null);
                     $this->need(! isset($catalog[$id]), 'Identitas katalog Shopee ambigu.');
                     $catalog[$id] = $status;
                 }
+                $count += count($rows);
+                $this->need($more ? $count < $total : $count === $total, 'Daftar produk Shopee tidak lengkap.');
                 if ($more) {
                     $next = $page['next_offset'] ?? null;
                     $this->need(is_int($next) && $next > $offset && $rows !== [], 'Paginasi produk Shopee tidak lengkap.');

@@ -132,7 +132,58 @@ class MobileVariantShopeeGatewayTest extends TestCase
         $this->assertFalse($gateway->verify('shopee-agnishopbjm', array_replace($plan, ['price' => 1]))['verified']);
     }
 
+    public function test_verify_rejects_trailing_whitespace_in_remote_sku(): void
+    {
+        $gateway = $this->gateway('whitespace');
+        $plan = $gateway->prepare('shopee-agnishopbjm', $this->draft(), $this->identity());
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_tier_variation']);
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'add_model']);
+        $this->assertFalse($gateway->verify('shopee-agnishopbjm', $plan)['verified']);
+    }
+
+    public function test_short_gita_catalog_cannot_establish_missing_parent(): void
+    {
+        $this->withGitaListings(function () {
+            $gateway = $this->gateway('short');
+            $this->expectException(\DomainException::class);
+            $this->expectExceptionMessage('Daftar produk Shopee tidak lengkap.');
+            $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
+        }, link: false);
+    }
+
+    public function test_snapshot_rejects_selected_tierless_gita_parent(): void
+    {
+        $this->withGitaListings(function () {
+            $gateway = $this->gateway('tierless');
+            $this->expectException(\DomainException::class);
+            $this->expectExceptionMessage('Tier variasi Shopee tidak sesuai.');
+            $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
+        });
+    }
+
     public function test_gita_discovers_inactive_parent_using_only_gita_catalog_requests(): void
+    {
+        $this->withGitaListings(function () {
+            $gateway = $this->gateway();
+            $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
+            $this->assertSame('22', $snapshot['shop_id']);
+            $this->assertSame('201', $snapshot['product_id']);
+            $this->assertSame([['product_id' => '201', 'variant_id' => '301', 'seller_sku' => 'OLD']], $snapshot['sku_owners']);
+            $this->assertCount(6, Http::recorded(fn (Request $request) => str_contains($request->url(), '/get_item_list')));
+        });
+    }
+
+    public function test_catalog_counts_all_pages_and_keeps_unrelated_tierless_sku_owner(): void
+    {
+        $this->withGitaListings(function () {
+            $gateway = $this->gateway('paged');
+            $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
+            $this->assertSame('201', $snapshot['product_id']);
+            $this->assertContains(['product_id' => '202', 'variant_id' => '0', 'seller_sku' => 'PARENT-ONLY'], $snapshot['sku_owners']);
+        });
+    }
+
+    private function withGitaListings(callable $check, bool $link = true): void
     {
         Schema::create('marketplace_listings', function ($table) {
             $table->unsignedBigInteger('stock_master_id');
@@ -140,16 +191,13 @@ class MobileVariantShopeeGatewayTest extends TestCase
             $table->string('remote_product_id');
         });
         try {
-            DB::table('marketplace_listings')->insert([
-                ['stock_master_id' => 12, 'account_key' => 'shopee-agnishopbjm', 'remote_product_id' => '100'],
-                ['stock_master_id' => 12, 'account_key' => 'shopee-gitacollectionbjm', 'remote_product_id' => '201'],
-            ]);
-            $gateway = $this->gateway();
-            $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
-            $this->assertSame('22', $snapshot['shop_id']);
-            $this->assertSame('201', $snapshot['product_id']);
-            $this->assertSame([['product_id' => '201', 'variant_id' => '301', 'seller_sku' => 'OLD']], $snapshot['sku_owners']);
-            $this->assertCount(6, Http::recorded(fn (Request $request) => str_contains($request->url(), '/get_item_list')));
+            if ($link) {
+                DB::table('marketplace_listings')->insert([
+                    ['stock_master_id' => 12, 'account_key' => 'shopee-agnishopbjm', 'remote_product_id' => '100'],
+                    ['stock_master_id' => 12, 'account_key' => 'shopee-gitacollectionbjm', 'remote_product_id' => '201'],
+                ]);
+            }
+            $check();
         } finally {
             Schema::drop('marketplace_listings');
         }
@@ -206,9 +254,9 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 if ($kind === 'update_tier_variation') {
                     $blue = true;
                 }
-                if ($kind === 'add_model' && $mode === 'readback') {
+                if ($kind === 'add_model' && in_array($mode, ['readback', 'whitespace'], true)) {
                     $model = $request['model_list'][0];
-                    $added = ['model_id' => 303, 'model_sku' => $model['model_sku'], 'tier_index' => $model['tier_index'],
+                    $added = ['model_id' => 303, 'model_sku' => $model['model_sku'].($mode === 'whitespace' ? ' ' : ''), 'tier_index' => $model['tier_index'],
                         'price_info' => [['original_price' => $model['original_price']]],
                         'stock_info_v2' => ['seller_stock' => $model['seller_stock']]];
                 }
@@ -226,13 +274,21 @@ class MobileVariantShopeeGatewayTest extends TestCase
             if ($added !== null) {
                 $models[] = $added;
             }
+            $catalog = ['item' => $mode === 'short' ? [] : [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false];
+            if ($mode === 'paged' && $kind === 'get_item_list') {
+                $catalog = $query['offset'] === '0'
+                    ? ['item' => [['item_id' => 201]], 'total_count' => 2, 'has_next_page' => true, 'next_offset' => 1]
+                    : ['item' => [['item_id' => 202]], 'total_count' => 2, 'has_next_page' => false];
+            }
+            $unrelated = $gita && ($query['item_id_list'] ?? null) === '202';
 
             return Http::response(['error' => '', 'response' => match ($kind) {
                 'get_item_list' => $gita && $query['item_status'] === 'UNLIST'
-                    ? ['item' => [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false]
+                    ? $catalog
                     : ['total_count' => 0, 'has_next_page' => false],
-                'get_item_base_info' => ['item_list' => [['item_id' => $gita ? 201 : 100,
-                    'item_name' => 'Catalog', 'item_sku' => '', 'has_model' => true]]],
+                'get_item_base_info' => ['item_list' => [['item_id' => $gita ? (int) $query['item_id_list'] : 100,
+                    'item_name' => $unrelated ? 'Unrelated' : 'Catalog', 'item_sku' => $unrelated ? 'PARENT-ONLY' : '',
+                    'has_model' => ! $unrelated && ! ($gita && $mode === 'tierless')]]],
                 'get_model_list' => ['tier_variation' => $tiers, 'model' => $models],
                 default => [],
             }]);
