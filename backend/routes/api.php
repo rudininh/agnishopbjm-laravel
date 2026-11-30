@@ -11,6 +11,7 @@ use App\Http\Controllers\MarketplaceImportController;
 use App\Http\Controllers\MarketplaceProductPublicationController;
 use App\Http\Controllers\MarketplaceWebhookController;
 use App\Http\Controllers\MobileProductController;
+use App\Http\Controllers\MobileVariantController;
 use App\Http\Controllers\OrderController;
 use App\Http\Controllers\OmnichannelController;
 use App\Http\Controllers\PosController;
@@ -253,6 +254,9 @@ Route::prefix('mobile')->group(function () {
     Route::get('products/profit-calculation', [MobileProductController::class, 'profitCalculation']);
 });
 Route::middleware('auth:sanctum')->prefix('mobile')->group(function () {
+    Route::post('variant-runs', [MobileVariantController::class, 'start']);
+    Route::get('variant-runs/source/{productId}', [MobileVariantController::class, 'source'])->whereNumber('productId');
+    Route::get('variant-runs/{runId}', [MobileVariantController::class, 'show'])->whereUuid('runId');
     Route::post('products/update-stock-price', [MobileProductController::class, 'updateStockPrice']);
     Route::post('products/update-cost-price', [MobileProductController::class, 'updateCostPrice']);
 });

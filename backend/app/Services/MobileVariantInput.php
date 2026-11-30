@@ -1,0 +1,75 @@
+<?php
+
+namespace App\Services;
+
+use Illuminate\Support\Facades\Validator;
+
+class MobileVariantInput
+{
+    public function normalize(array $input): array
+    {
+        $decimalId = ['string', 'max:64', 'regex:/^[0-9]+$/D'];
+        $integer = static function (string $attribute, mixed $value, \Closure $fail): void {
+            if (! is_int($value) && (! is_string($value) || ! ctype_digit($value))) {
+                $fail('Nilai harus berupa bilangan bulat.');
+            }
+        };
+
+        $input = Validator::make($this->canonicalize($input), [
+            'request_key' => ['required', 'uuid'],
+            'operation' => ['required', 'in:add,edit'],
+            'source_product_id' => ['required', ...$decimalId],
+            'source_variant_id' => ['required_if:operation,edit', 'missing_if:operation,add', ...$decimalId],
+            'seller_sku' => ['required', 'string', 'max:255'],
+            'variation_values' => ['required', 'array', 'list', 'min:1', 'max:2'],
+            'variation_values.*' => ['required', 'array:name,value'],
+            'variation_values.*.name' => ['required', 'string'],
+            'variation_values.*.value' => ['required', 'string'],
+            'prices' => ['required', 'array:agni,gita,tiktok'],
+            'prices.agni' => ['required', $integer, 'integer', 'min:1'],
+            'prices.gita' => ['required', $integer, 'integer', 'min:1'],
+            'prices.tiktok' => ['required', $integer, 'integer', 'min:1'],
+            'initial_stock' => ['required_if:operation,add', 'missing_if:operation,edit', $integer, 'integer', 'min:0'],
+            'images' => ['sometimes', 'array:agni,gita,tiktok'],
+            'images.*' => ['nullable', 'uuid'],
+            'sku_weight' => ['sometimes', 'array'],
+            'sku_dimensions' => ['sometimes', 'array'],
+            'account_key' => ['missing'],
+            'source_account' => ['missing'],
+            'target_account' => ['missing'],
+            'target_product_id' => ['missing'],
+            'shop_id' => ['missing'],
+        ])->validate();
+
+        $input['request_key'] = strtolower($input['request_key']);
+        $input['prices'] = array_map(static fn (int|string $price): int => (int) $price, $input['prices']);
+        if (isset($input['initial_stock'])) {
+            $input['initial_stock'] = (int) $input['initial_stock'];
+        }
+        if (isset($input['images'])) {
+            $input['images'] = array_map(
+                static fn (?string $assetId): ?string => $assetId === null ? null : strtolower($assetId),
+                $input['images'],
+            );
+        }
+
+        return $this->canonicalize($input);
+    }
+
+    private function canonicalize(array $values): array
+    {
+        if (! array_is_list($values)) {
+            ksort($values, SORT_STRING);
+        }
+
+        foreach ($values as &$value) {
+            if (is_array($value)) {
+                $value = $this->canonicalize($value);
+            } elseif (is_string($value)) {
+                $value = trim($value);
+            }
+        }
+
+        return $values;
+    }
+}
