@@ -108,7 +108,9 @@ class MobileVariantIdentity
         foreach ($values as $value) {
             $pairs[] = [mb_strtolower(trim($value['name'])), mb_strtolower(trim($value['value']))];
         }
-        sort($pairs);
+        usort($pairs, static fn (array $left, array $right): int =>
+            strcmp($left[0], $right[0]) ?: strcmp($left[1], $right[1])
+        );
 
         return $pairs;
     }

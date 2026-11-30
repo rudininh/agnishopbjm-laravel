@@ -51,10 +51,18 @@ class MobileVariantIdentityTest extends TestCase
         $this->assertSame('blocked', $prepare()->prepare($draft, $snapshots)['accounts'][$gita]['action']);
     }
 
-    public function test_add_and_edit_detect_dimension_aware_collisions(): void
+    public static function dimensionCombinations(): array
+    {
+        return [
+            'text' => [[['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'L']]],
+            'numeric strings' => [[['name' => '01', 'value' => '02'], ['name' => '1', 'value' => '2']]],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('dimensionCombinations')]
+    public function test_add_and_edit_detect_dimension_aware_collisions(array $values): void
     {
         $account = MobileVariantRunService::ACCOUNT_KEYS[0];
-        $values = [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'L']];
         $draft = ['operation' => 'add', 'source_product_id' => '11', 'seller_sku' => 'NEW', 'variation_values' => $values];
         $snapshot = ['shop_id' => '1', 'product_id' => '11', 'sku_owners' => [], 'variants' => [
             ['id' => '13', 'seller_sku' => 'OTHER', 'variation_values' => array_reverse($values)],
@@ -69,7 +77,7 @@ class MobileVariantIdentityTest extends TestCase
         $draft['source_variant_id'] = '12';
         $snapshot['variants'][] = ['id' => '12', 'seller_sku' => 'OLD', 'variation_values' => $values];
         $this->assertSame('blocked', $identity->prepare($draft, [$account => $snapshot])['source']['action']);
-        $snapshot['variants'][0]['variation_values'] = [['name' => 'Size', 'value' => 'Red'], ['name' => 'Color', 'value' => 'L']];
+        $snapshot['variants'][0]['variation_values'] = [['name' => $values[1]['name'], 'value' => $values[0]['value']], ['name' => $values[0]['name'], 'value' => $values[1]['value']]];
         $this->assertSame('edit', $identity->prepare($draft, [$account => $snapshot])['source']['action']);
     }
 }
