@@ -167,9 +167,9 @@ class MobileVariantTiktokGatewayTest extends TestCase
     public function test_foreign_ownership_acquired_after_preparation_blocks_write(): void
     {
         $gateway = app(MobileVariantTiktokGateway::class);
-        $send = $gateway->prepareSubmission($this->plan());
+        $plan = $this->plan();
         $this->foreign = true;
-        try { $send(); $this->fail('Late ownership change accepted'); }
+        try { $gateway->prepareSubmission($plan); $this->fail('Late ownership change accepted'); }
         catch (\DomainException $e) { $this->assertSame(0, $this->edits); }
     }
 

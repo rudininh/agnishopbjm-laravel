@@ -134,12 +134,11 @@ class MobileVariantTiktokGateway
         $this->need($plan['account_key'] === self::ACCOUNT, 'Akun TikTok berbeda.');
         $this->variants->assertTargetShop($plan['shop_id']);
         $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
+        $this->assertOwnership($plan, $plan);
+        $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
         $send = $this->variants->prepareEdit($plan['product_id'], $plan['shop_id']);
-        return function () use ($send, $plan): array {
-            $this->assertOwnership($plan, $plan);
-            $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
-            return $send($plan['body']);
-        };
+
+        return fn (): array => $send($plan['body']);
     }
 
     public function submit(array $plan): array
