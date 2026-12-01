@@ -341,66 +341,126 @@ class MobileVariantShopeeGateway
 
     private function product(Closure $read, string $id): array
     {
-        $base = $read('/api/v2/product/get_item_base_info', ['item_id_list' => $id])['item_list'] ?? null;
-        $this->requireReadFields(is_array($base) && isset($base[0]['item_id'], $base[0]['item_name'], $base[0]['item_sku']));
-        $this->need(count($base) === 1 && $this->id($base[0]['item_id']) === $id
-            && is_string($base[0]['item_name']) && is_string($base[0]['item_sku']), 'Identitas produk Shopee tidak sesuai.');
-        $base = $base[0];
+        $response = $read('/api/v2/product/get_item_base_info', ['item_id_list' => $id]);
+        $items = $this->readList($response, 'item_list');
+        $this->requireReadFields($items !== null && $items !== []);
+        $this->need(count($items) === 1, 'Identitas produk Shopee tidak sesuai.');
+        $base = $this->readRow($items[0]);
+        $this->need(! array_key_exists('item_id', $base) || $this->id($base['item_id']) === $id, 'Identitas produk Shopee tidak sesuai.');
+        foreach (['item_name', 'item_sku'] as $field) {
+            $this->need(! array_key_exists($field, $base) || is_string($base[$field]), 'Identitas produk Shopee tidak sesuai.');
+        }
+        $this->need(! array_key_exists('has_model', $base) || is_bool($base['has_model']), 'Definisi model Shopee tidak valid.');
+        $this->requireReadFields(isset($base['item_id'], $base['item_name'], $base['item_sku']));
         $result = ['base' => $base, 'tier_key' => 'tier_variation', 'tiers' => [], 'variants' => [], 'models' => []];
         if (($base['has_model'] ?? null) === false) {
             return $result;
         }
+
         $detail = $read('/api/v2/product/get_model_list', ['item_id' => $id]);
-        $standard = ! empty($detail['standardise_tier_variation']);
-        $result['tier_key'] = $standard ? 'standardise_tier_variation' : 'tier_variation';
-        $tiers = $detail[$result['tier_key']] ?? [];
-        $models = $detail['model'] ?? null;
-        $this->requireReadFields(array_key_exists('model', $detail)
-            && ($models === [] || array_key_exists($result['tier_key'], $detail)));
-        $this->need(is_array($tiers) && array_is_list($tiers) && count($tiers) <= 2
-            && is_array($models) && array_is_list($models) && ($models === [] || $tiers !== []), 'Variasi produk Shopee tidak lengkap.');
-        $result['tiers'] = $tiers;
+        $standardTiers = $this->readList($detail, 'standardise_tier_variation');
+        $legacyTiers = $this->readList($detail, 'tier_variation');
+        $standard = $standardTiers !== null && $standardTiers !== [];
+        $tiers = $standard ? $standardTiers : ($legacyTiers ?? $standardTiers);
+        $models = $this->readList($detail, 'model');
+        $complete = $models !== null && ($models === [] || $tiers !== null);
+        $list = $standard ? 'variation_option_list' : 'option_list';
+        $this->need(count($tiers ?? []) <= 2 && ($tiers !== [] || empty($models)), 'Variasi produk Shopee tidak lengkap.');
+
+        // Defer the incomplete-read decision until every supplied row has been checked.
         $names = [];
-        foreach ($tiers as $tier) {
-            $this->need(is_array($tier), 'Definisi variasi Shopee tidak valid.');
-            $this->requireReadFields((array_key_exists('name', $tier) || ($standard && array_key_exists('variation_name', $tier)))
-                && array_key_exists($standard ? 'variation_option_list' : 'option_list', $tier));
-            $name = $this->tierName($tier, $standard);
-            $options = $tier[$standard ? 'variation_option_list' : 'option_list'] ?? null;
-            $this->need($name !== '' && ! isset($names[$this->key($name)]) && is_array($options) && array_is_list($options),
-                'Definisi variasi Shopee tidak valid.');
-            $names[$this->key($name)] = true;
+        foreach ($tiers ?? [] as $tier) {
+            $tier = $this->readRow($tier);
+            $label = $standard && array_key_exists('variation_name', $tier) ? 'variation_name' : 'name';
+            $this->readLabel($tier, $label, $names, $complete);
+            $options = $this->readList($tier, $list);
+            if ($options === null) {
+                $complete = false;
+                continue;
+            }
             $seen = [];
             foreach ($options as $option) {
-                $this->need(is_array($option), 'Opsi variasi Shopee tidak valid.');
-                $this->requireReadFields(array_key_exists($standard ? 'variation_option_name' : 'option', $option));
-                $value = $this->optionName($option, $standard);
-                $this->need($value !== '' && ! isset($seen[$this->key($value)]), 'Opsi variasi Shopee ambigu.');
-                $seen[$this->key($value)] = true;
+                $this->readLabel($this->readRow($option), $standard ? 'variation_option_name' : 'option', $seen, $complete);
             }
         }
+
         $combinations = [];
-        foreach ($models as $model) {
-            $this->requireReadFields(isset($model['model_id'], $model['model_sku'], $model['tier_index']));
-            $modelId = $this->id($model['model_id']);
-            $index = $model['tier_index'] ?? null;
-            $this->need(is_string($model['model_sku'] ?? null) && ! isset($result['models'][$modelId])
-                && is_array($index) && array_is_list($index) && count($index) === count($tiers), 'Identitas model Shopee ambigu.');
-            $values = [];
-            foreach ($tiers as $i => $tier) {
-                $this->need(is_int($index[$i]) && $index[$i] >= 0, 'Indeks model Shopee tidak valid.');
-                $options = $tier[$standard ? 'variation_option_list' : 'option_list'];
-                $this->need(isset($options[$index[$i]]), 'Opsi model Shopee tidak ditemukan.');
-                $values[] = ['name' => $this->tierName($tier, $standard), 'value' => $this->optionName($options[$index[$i]], $standard)];
+        foreach ($models ?? [] as $model) {
+            $model = $this->readRow($model);
+            if (array_key_exists('model_id', $model)) {
+                $modelId = $this->id($model['model_id']);
+                $this->need(! isset($result['models'][$modelId]), 'Identitas model Shopee ambigu.');
+                $result['models'][$modelId] = $model;
+            } else {
+                $complete = false;
+            }
+            if (array_key_exists('model_sku', $model)) {
+                $this->need(is_string($model['model_sku']), 'Identitas model Shopee ambigu.');
+            } else {
+                $complete = false;
+            }
+            $index = $this->readList($model, 'tier_index');
+            if ($index === null) {
+                $complete = false;
+                continue;
+            }
+            $this->need(count($index) >= 1 && count($index) <= 2 && ($tiers === null || count($index) === count($tiers)),
+                'Indeks model Shopee tidak valid.');
+            foreach ($index as $i => $position) {
+                $this->need(is_int($position) && $position >= 0, 'Indeks model Shopee tidak valid.');
+                if (isset($tiers[$i][$list])) {
+                    $this->need(array_key_exists($position, $tiers[$i][$list]), 'Opsi model Shopee tidak ditemukan.');
+                }
             }
             $key = implode(',', $index);
             $this->need(! isset($combinations[$key]), 'Kombinasi model Shopee ambigu.');
             $combinations[$key] = true;
-            $result['models'][$modelId] = $model;
+        }
+        $this->requireReadFields($complete);
+
+        $result['tiers'] = $tiers ?? [];
+        $result['tier_key'] = $standard ? 'standardise_tier_variation' : 'tier_variation';
+        foreach ($result['models'] as $model) {
+            $modelId = (string) $model['model_id'];
+            $values = [];
+            foreach ($model['tier_index'] as $i => $position) {
+                $tier = $tiers[$i];
+                $values[] = ['name' => $this->tierName($tier, $standard), 'value' => $this->optionName($tier[$list][$position], $standard)];
+            }
             $result['variants'][$modelId] = ['id' => $modelId, 'seller_sku' => trim($model['model_sku']), 'variation_values' => $values];
         }
 
         return $result;
+    }
+
+    private function readList(array $row, string $key): ?array
+    {
+        if (! array_key_exists($key, $row)) {
+            return null;
+        }
+        $this->need(is_array($row[$key]) && array_is_list($row[$key]), 'Daftar produk atau variasi Shopee tidak valid.');
+
+        return $row[$key];
+    }
+
+    private function readRow(mixed $row): array
+    {
+        $this->need(is_array($row) && ($row === [] || ! array_is_list($row)), 'Data produk atau variasi Shopee tidak valid.');
+
+        return $row;
+    }
+
+    private function readLabel(array $row, string $key, array &$seen, bool &$complete): void
+    {
+        if (! array_key_exists($key, $row)) {
+            $complete = false;
+            return;
+        }
+        $label = $row[$key];
+        $this->need(is_string($label) && trim($label) !== '', 'Nama variasi Shopee tidak valid.');
+        $normalized = $this->key($label);
+        $this->need(! isset($seen[$normalized]), 'Nama variasi Shopee ambigu.');
+        $seen[$normalized] = true;
     }
 
     private function tierState(array $product): array

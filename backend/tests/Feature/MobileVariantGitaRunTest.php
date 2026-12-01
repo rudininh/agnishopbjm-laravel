@@ -22,7 +22,20 @@ class MobileVariantGitaRunTest extends TestCase
     public static function malformedReadbacks(): array
     {
         return [
-            'product identity' => [null],
+            'product identity' => [null, ['item_list' => [['item_id' => 999, 'item_name' => 'Catalog', 'item_sku' => '']]]],
+            'product identity with absent name and SKU' => [null, ['item_list' => [['item_id' => 999]]]],
+            'item row type' => [null, ['item_list' => [false]]],
+            'item list type' => [null, ['item_list' => 'invalid']],
+            'null SKU with absent item ID' => [null, ['item_list' => [['item_sku' => null]]]],
+            'model list type with absent tiers' => [['model' => 'invalid']],
+            'null standard tier list with absent models' => [['standardise_tier_variation' => null]],
+            'blank tier label with absent options' => [['tier_variation' => [['name' => '  ']], 'model' => []]],
+            'option row after incomplete tier' => [['tier_variation' => [[], ['name' => 'Color', 'option_list' => [false]]]]],
+            'option label type after absent option label' => [['tier_variation' => [['name' => 'Color', 'option_list' => [[], ['option' => 4]]]]]],
+            'model row type' => [['tier_variation' => [['name' => 'Size', 'option_list' => []]], 'model' => [false]]],
+            'invalid model ID after incomplete model' => [['model' => [[], ['model_id' => 0]]]],
+            'invalid model index with absent SKU' => [['model' => [['tier_index' => [-1]]]]],
+            'invalid model index in incomplete tier' => [['tier_variation' => [['option_list' => []]], 'model' => [['tier_index' => [1]]]]],
             'model list type' => [['tier_variation' => [], 'model' => 'invalid']],
             'blank tier label' => [['tier_variation' => [['name' => '  ', 'option_list' => []]], 'model' => []]],
             'blank option label' => [['tier_variation' => [['name' => 'Color', 'option_list' => [['option' => '  ']]]], 'model' => []]],
@@ -30,7 +43,7 @@ class MobileVariantGitaRunTest extends TestCase
     }
 
     #[DataProvider('malformedReadbacks')]
-    public function test_incomplete_full_reads_retry_until_a_definitive_contract_failure(?array $malformed): void
+    public function test_incomplete_full_reads_retry_until_a_definitive_contract_failure(?array $malformed, ?array $baseResponse = null): void
     {
         $this->artisan('migrate')->assertExitCode(0);
         Http::preventStrayRequests();
@@ -55,7 +68,7 @@ class MobileVariantGitaRunTest extends TestCase
         $payloads = [[], ['item_list' => [['item_id' => 400]]], ['item_list' => [$base]],
             ['tier_variation' => []], ['item_list' => [$base]], ['tier_variation' => [['option_list' => []]], 'model' => []],
             ['item_list' => [$base]], ['tier_variation' => [['name' => 'Color', 'option_list' => [[]]]], 'model' => []]];
-        $payloads[] = ['item_list' => [$malformed === null ? array_replace($base, ['item_id' => 999]) : $base]];
+        $payloads[] = $baseResponse ?? ['item_list' => [$base]];
         if ($malformed !== null) {
             $payloads[] = $malformed;
         }
