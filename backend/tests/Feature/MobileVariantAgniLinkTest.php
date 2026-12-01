@@ -121,7 +121,7 @@ class MobileVariantAgniLinkTest extends TestCase
         $this->assertSame('verified', $linked['accounts'][self::AGNI]['status']);
         $this->assertSame('202', $linked['accounts'][self::AGNI]['variant_id']);
         $this->assertSame('verified', $this->state()['plan']['source']['status']);
-        $this->assertSame($linked, $this->step());
+        $this->assertSame('tiktok_preparing', $this->step()['phase']);
         $this->assertSame(['get_item_base_info', 'get_item_base_info', 'get_model_list'], $this->requests);
         $this->assertDatabaseCount('stock_master', 1);
         $this->assertDatabaseCount('marketplace_listings', 1);

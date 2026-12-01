@@ -99,7 +99,7 @@ class MobileVariantRunService
     {
         $current = $this->show($runId);
         $runId = $current['run_id'];
-        if (! in_array($current['phase'], ['prepare', 'stock_recording', 'agni_submitting', 'agni_planning', 'agni_mutating'], true)) {
+        if (! in_array($current['phase'], ['prepare', 'stock_recording', 'agni_submitting', 'agni_planning', 'agni_mutating', 'gita_preparing', 'gita_planning', 'gita_mutating'], true)) {
             return $current;
         }
         $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
@@ -119,8 +119,11 @@ class MobileVariantRunService
                     return $this->snapshot($run);
                 }
                 $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
-                if ($run->phase === 'agni_mutating') {
-                    return $this->advanceAgniMutation($run, $state, $lease, $claim);
+                if (in_array($run->phase, ['gita_preparing', 'gita_planning'], true)) {
+                    return $this->prepareGita($run, $state, $lease, $claim);
+                }
+                if (in_array($run->phase, ['agni_mutating', 'gita_mutating'], true)) {
+                    return $this->advanceShopeeMutation($run, $state, $lease, $claim);
                 }
                 if (in_array($run->phase, ['agni_submitting', 'agni_planning'], true)) {
                     return $this->advanceAgniPlan($run, $state, $lease, $claim);
@@ -171,22 +174,155 @@ class MobileVariantRunService
         }
     }
 
-    private function advanceAgniMutation(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
+    private function prepareGita(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
     {
-        $cursor = $state['agni_cursor'];
-        $kind = $state['agni_kinds'][$cursor] ?? null;
+        [$agni, $account] = self::ACCOUNT_KEYS;
+        $target = $state['plan']['accounts'][$account] ?? [];
+        $source = $state['plan']['source'];
+        $draft = $state['input'];
+        $gateway = app(MobileVariantShopeeGateway::class);
+        try {
+            abort_unless(($source['status'] ?? null) === 'verified' && $source['product_id'] === $draft['source_product_id']
+                && $state['source_pin']['product_id'] === $source['product_id']
+                && hash('sha256', json_encode($state['source_pin'], JSON_THROW_ON_ERROR)) === $state['source_fingerprint']
+                && DB::table('marketplace_listings')->where(['stock_master_id' => $run->stock_master_id,
+                    'account_key' => $agni, 'remote_product_id' => $source['product_id'], 'remote_variant_id' => $source['variant_id'],
+                    'seller_sku' => $draft['seller_sku'], 'is_active' => true])->exists(), 409, 'Relasi sumber Agni berubah.');
+            abort_if(($target['action'] ?? 'blocked') === 'blocked', 409, $target['reason'] ?? 'Identitas Gita tidak sesuai.');
+            $budget = new MobileVariantScanBudget();
+            $snapshot = $gateway->snapshot($account, $draft, $budget);
+            $budget->check();
+            // After Agni is linked, use its proven model to resolve the stock owner even for an original add.
+            $identityDraft = array_replace($draft, ['operation' => 'edit', 'source_variant_id' => $source['variant_id']]);
+            $identity = app(MobileVariantIdentity::class)->prepare($identityDraft, [
+                $agni => ['variants' => [['id' => $source['variant_id'], 'seller_sku' => $state['source_pin']['variant']['seller_sku'] ?? $draft['seller_sku']]]],
+                $account => $snapshot,
+            ])['accounts'][$account];
+            foreach (['action', 'shop_id', 'product_id', 'variant_id'] as $field) {
+                abort_unless($identity[$field] === $target[$field], 409, 'Identitas produk atau varian Gita berubah.');
+            }
+            if ($identity['action'] === 'skip') {
+                $lease->renew();
+                return $this->finishGita($run, $state, $claim, 'skipped', $identity['reason']);
+            }
+            $quantity = DB::transaction(fn () => $this->lockedStockQuantity((int) $run->stock_master_id));
+            $asset = $draft['images']['gita'] ?? null;
+            if ($asset !== null && ! isset($state['gita_image_id'])) {
+                abort_if(isset($state['gita_image_attempted_at']), 409, 'Hasil unggah gambar Gita belum terkonfirmasi.');
+                $bytes = $this->images->readForUpload($asset, $run->request_key);
+                $state['gita_image_attempted_at'] = now()->toISOString();
+                $lease->renew();
+                if (! $this->claimImageUpload($run, $state, $claim, 'gita') || ! $claim->isOwnedByCurrentProcess()) {
+                    return $this->show($run->id);
+                }
+                $state['gita_image_id'] = $gateway->upload($account, ['bytes' => $bytes]);
+                $phase = 'gita_planning';
+            } else {
+                $plan = $gateway->prepare($account, $draft + ['stock' => $quantity, 'image_id' => $state['gita_image_id'] ?? null], $identity);
+                $state['gita_plan'] = $plan;
+                $state['gita_kinds'] = array_keys($plan['mutations']);
+                $state['gita_cursor'] = 0;
+                $state['gita_fingerprint'] = hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR));
+                $phase = 'gita_mutating';
+            }
+        } catch (DomainException|\RuntimeException|HttpClientException $e) {
+            if ($e instanceof QueryException || $e instanceof MarketplaceOperationBusy) {
+                throw $e;
+            }
+            $lease->renew();
+            return $this->finishGita($run, $state, $claim, 'blocked', 'Data atau gambar varian Gita tidak dapat dipastikan.');
+        }
+        $lease->renew();
+        return $this->saveGita($run, $state, $claim, $phase);
+    }
+
+    private function saveGita(stdClass $run, array $state, Lock $claim, string $phase): array
+    {
+        return DB::transaction(function () use ($run, $state, $claim, $phase) {
+            $query = DB::table('mobile_variant_runs')->where('id', $run->id);
+            $locked = $query->lockForUpdate()->firstOrFail();
+            if ($locked->phase === $run->phase && $claim->isOwnedByCurrentProcess()) {
+                $query->update(['phase' => $phase, 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+            }
+            return $this->show($run->id);
+        }, 3);
+    }
+
+    private function finishGita(stdClass $run, array $state, Lock $claim, string $status, string $message): array
+    {
+        $account = self::ACCOUNT_KEYS[1];
+        $state['plan']['accounts'][$account] = array_replace($state['plan']['accounts'][$account] ?? ['action' => 'blocked'],
+            ['status' => $status, 'message' => $message]);
+        return $this->saveGita($run, $state, $claim, 'tiktok_preparing');
+    }
+
+    private function verifyAndLinkGita(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
+    {
+        $account = self::ACCOUNT_KEYS[1];
+        $plan = $state['gita_plan'];
+        $variant = $state['gita_verified_variant_id'] ?? $plan['variant_id'];
+        if ($variant === null || $state['gita_fingerprint'] !== hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR))) {
+            return $this->snapshot($run);
+        }
+        try {
+            $verified = app(MobileVariantShopeeGateway::class)->verify($account, $plan);
+        } catch (DomainException|\RuntimeException|HttpClientException $e) {
+            if ($e instanceof QueryException) {
+                throw $e;
+            }
+            return $this->snapshot($run);
+        }
+        if (($verified['verified'] ?? false) !== true || $verified['product_id'] !== $plan['product_id']
+            || $verified['variant_id'] !== $variant || $verified['seller_sku'] !== $plan['seller_sku']) {
+            return $this->snapshot($run);
+        }
+        $lease->renew();
+        try {
+            return DB::transaction(function () use ($run, $state, $claim, $account, $plan, $variant) {
+                $locked = DB::table('mobile_variant_runs')->where('id', $run->id)->lockForUpdate()->firstOrFail();
+                if ($locked->phase !== $run->phase || $locked->state !== $run->state || ! $claim->isOwnedByCurrentProcess()) {
+                    return $this->snapshot($locked);
+                }
+                $this->assertStockUnchanged($this->lockedStockQuantity((int) $locked->stock_master_id), $plan['stock']);
+                $listing = DB::table('marketplace_listings')->where(['stock_master_id' => $locked->stock_master_id, 'account_key' => $account]);
+                $existing = $listing->lockForUpdate()->first();
+                if ($plan['variant_id'] !== null) {
+                    abort_unless($existing && $existing->is_active && (string) $existing->remote_product_id === $plan['product_id']
+                        && (string) $existing->remote_variant_id === $variant, 409);
+                    $listing->update(['seller_sku' => $plan['seller_sku'], 'updated_at' => now()]);
+                } else {
+                    abort_if($existing, 409);
+                    DB::table('marketplace_listings')->insert(['stock_master_id' => $locked->stock_master_id, 'account_key' => $account,
+                        'remote_product_id' => $plan['product_id'], 'remote_variant_id' => $variant, 'channel' => 'shopee',
+                        'remote_identity_hash' => hash('sha256', json_encode(['shopee', $plan['product_id'], $variant], JSON_THROW_ON_ERROR)),
+                        'seller_sku' => $plan['seller_sku'], 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+                }
+                $state['plan']['accounts'][$account]['variant_id'] = $variant;
+                return $this->finishGita($run, $state, $claim, 'verified', 'Varian Gita telah diverifikasi.');
+            }, 3);
+        } catch (UniqueConstraintViolationException|HttpExceptionInterface $e) {
+            return $this->finishGita($run, $state, $claim, 'blocked', 'Relasi atau stok varian Gita berubah.');
+        }
+    }
+
+    private function advanceShopeeMutation(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
+    {
+        $gita = $run->phase === 'gita_mutating';
+        $channel = $gita ? 'gita' : 'agni';
+        $cursor = $state[$channel.'_cursor'];
+        $kind = $state[$channel.'_kinds'][$cursor] ?? null;
         if (DB::transactionLevel() > 0 || ! $claim->isOwnedByCurrentProcess()) {
             return $this->snapshot($run);
         }
-        if ($cursor === count($state['agni_kinds'])) {
-            return $this->verifyAndLinkAgni($run, $state, $lease, $claim);
+        if ($cursor === count($state[$channel.'_kinds'])) {
+            return $gita ? $this->verifyAndLinkGita($run, $state, $lease, $claim) : $this->verifyAndLinkAgni($run, $state, $lease, $claim);
         }
         if ($kind === null) {
             return $this->snapshot($run);
         }
 
-        $account = self::ACCOUNT_KEYS[0];
-        $plan = $state['agni_plan'];
+        $account = self::ACCOUNT_KEYS[$gita ? 1 : 0];
+        $plan = $state[$channel.'_plan'];
         $gateway = app(MobileVariantShopeeGateway::class);
         $attempts = app(MobileVariantAttemptService::class);
         $sequence = 1;
@@ -217,25 +353,35 @@ class MobileVariantRunService
                     return $send;
                 }, $verify);
 
+        if ($gita && $result['outcome'] === 'submitted_unverified') {
+            $state['plan']['accounts'][$account]['status'] = 'submitted_unverified';
+            $state['plan']['accounts'][$account]['message'] = 'Menunggu verifikasi perubahan varian Gita.';
+            $lease->renew();
+            return $this->saveGita($run, $state, $claim, $run->phase);
+        }
         if ($result['outcome'] === 'submitted_unverified' || ($result['outcome'] === 'not_sent' && $coordinationLost)) {
             return $this->show($run->id);
         }
         $lease->renew();
 
-        return DB::transaction(function () use ($run, $cursor, $claim, $account, $result) {
+        return DB::transaction(function () use ($run, $cursor, $claim, $account, $result, $gita, $channel) {
             $query = DB::table('mobile_variant_runs')->where('id', $run->id);
             $locked = $query->lockForUpdate()->firstOrFail();
             $state = json_decode($locked->state, true, flags: JSON_THROW_ON_ERROR);
-            if ($locked->phase !== $run->phase || $state['agni_cursor'] !== $cursor
+            if ($locked->phase !== $run->phase || $state[$channel.'_cursor'] !== $cursor
                 || ! $claim->isOwnedByCurrentProcess()) {
                 return $this->snapshot($locked);
             }
 
             $updates = ['updated_at' => now()];
             if ($result['outcome'] === 'verified') {
-                $state['agni_cursor']++;
+                $state[$channel.'_cursor']++;
+                if ($gita) {
+                    $state['plan']['accounts'][$account]['status'] = 'running';
+                    $state['plan']['accounts'][$account]['message'] = 'Perubahan varian Gita sedang diverifikasi.';
+                }
                 if (isset($result['result']['variant_id'])) {
-                    $state['agni_verified_variant_id'] = $result['result']['variant_id'];
+                    $state[$channel.'_verified_variant_id'] = $result['result']['variant_id'];
                 }
             } else {
                 $message = match (true) {
@@ -243,6 +389,9 @@ class MobileVariantRunService
                     ($result['result']['reason'] ?? null) === self::AGNI_STOCK_CHANGED => self::AGNI_STOCK_CHANGED,
                     default => 'Perubahan varian Agni tidak dapat dikirim. Periksa kembali produk dan varian.',
                 };
+                if ($gita) {
+                    return $this->finishGita($locked, $state, $claim, 'blocked', str_replace('Agni', 'Gita', $message));
+                }
                 $state['message'] = $message;
                 $state['plan']['accounts'][$account]['status'] = 'blocked';
                 $state['plan']['accounts'][$account]['reason'] = $message;
@@ -345,7 +494,7 @@ class MobileVariantRunService
                     abort(409, 'Gambar varian Agni tidak tersedia. Pilih kembali gambar varian.');
                 }
                 $state['agni_image_attempted_at'] = now()->toISOString();
-                if (! $this->claimAgniImageUpload($run, $state, $claim) || ! $claim->isOwnedByCurrentProcess()) {
+                if (! $this->claimImageUpload($run, $state, $claim) || ! $claim->isOwnedByCurrentProcess()) {
                     return $this->show($run->id);
                 }
                 $next['agni_image_id'] = $gateway->upload(self::ACCOUNT_KEYS[0], ['bytes' => $bytes]);
@@ -404,13 +553,13 @@ class MobileVariantRunService
         }, 3);
     }
 
-    private function claimAgniImageUpload(stdClass $run, array $state, Lock $claim): bool
+    private function claimImageUpload(stdClass $run, array $state, Lock $claim, string $channel = 'agni'): bool
     {
-        return DB::transaction(function () use ($run, $state, $claim) {
+        return DB::transaction(function () use ($run, $state, $claim, $channel) {
             $query = DB::table('mobile_variant_runs')->where('id', $run->id);
             $locked = $query->lockForUpdate()->firstOrFail();
             $current = json_decode($locked->state, true, flags: JSON_THROW_ON_ERROR);
-            if ($locked->phase !== $run->phase || isset($current['agni_image_attempted_at'])
+            if ($locked->phase !== $run->phase || isset($current[$channel.'_image_attempted_at'])
                 || ! $claim->isOwnedByCurrentProcess()) {
                 return false;
             }
