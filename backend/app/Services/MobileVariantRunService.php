@@ -175,7 +175,13 @@ class MobileVariantRunService
     {
         $cursor = $state['agni_cursor'];
         $kind = $state['agni_kinds'][$cursor] ?? null;
-        if ($kind === null || DB::transactionLevel() > 0 || ! $claim->isOwnedByCurrentProcess()) {
+        if (DB::transactionLevel() > 0 || ! $claim->isOwnedByCurrentProcess()) {
+            return $this->snapshot($run);
+        }
+        if ($cursor === count($state['agni_kinds'])) {
+            return $this->verifyAndLinkAgni($run, $state, $lease, $claim);
+        }
+        if ($kind === null) {
             return $this->snapshot($run);
         }
 
@@ -248,6 +254,71 @@ class MobileVariantRunService
 
             return $this->show($run->id);
         }, 3);
+    }
+
+    private function verifyAndLinkAgni(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
+    {
+        $account = self::ACCOUNT_KEYS[0];
+        $plan = $state['agni_plan'];
+        $source = $state['plan']['source'] ?? [];
+        $pin = $source + ['variant' => $state['plan']['source_variant'] ?? null];
+        $variantId = $state['agni_verified_variant_id'] ?? $plan['variant_id'];
+        if ($pin !== ($state['source_pin'] ?? null)
+            || hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR)) !== ($state['source_fingerprint'] ?? null)
+            || hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR)) !== ($state['agni_fingerprint'] ?? null)
+            || $state['agni_kinds'] !== array_keys($plan['mutations'])
+            || $plan['shop_id'] !== $source['shop_id'] || $plan['product_id'] !== $source['product_id']
+            || $plan['variant_id'] !== $source['variant_id'] || $variantId === null) {
+            return $this->snapshot($run);
+        }
+
+        try {
+            $verified = app(MobileVariantShopeeGateway::class)->verify($account, $plan);
+        } catch (DomainException|\RuntimeException|HttpClientException $e) {
+            if ($e instanceof QueryException) {
+                throw $e;
+            }
+
+            return $this->show($run->id);
+        }
+        if (($verified['verified'] ?? false) !== true || $verified['variant_id'] !== $variantId) {
+            return $this->show($run->id);
+        }
+        $lease->renew();
+
+        try {
+            return DB::transaction(function () use ($run, $state, $claim, $account, $plan, $verified) {
+                $query = DB::table('mobile_variant_runs')->where('id', $run->id);
+                $locked = $query->lockForUpdate()->firstOrFail();
+                if ($locked->phase !== $run->phase || $locked->state !== $run->state
+                    || $locked->stock_master_id !== $run->stock_master_id || ! $claim->isOwnedByCurrentProcess()) {
+                    return $this->snapshot($locked);
+                }
+
+                $this->assertStockUnchanged($this->lockedStockQuantity((int) $locked->stock_master_id), $plan['stock']);
+                app(MobileVariantStockMaster::class)->linkVerifiedAgni($run->id, $state['plan'], $verified);
+                $source = array_replace($state['plan']['source'], [
+                    'status' => 'verified', 'product_id' => $verified['product_id'],
+                    'variant_id' => $verified['variant_id'], 'seller_sku' => $verified['seller_sku'],
+                ]);
+                $state['plan']['source'] = $state['plan']['accounts'][$account] = $source;
+                $state['agni_verified_variant_id'] = $verified['variant_id'];
+                $query->update([
+                    'phase' => 'gita_preparing', 'state' => json_encode($state, JSON_THROW_ON_ERROR),
+                    'updated_at' => now(),
+                ]);
+
+                return $this->show($run->id);
+            }, 3);
+        } catch (UniqueConstraintViolationException) {
+            return $this->show($run->id);
+        } catch (HttpExceptionInterface $e) {
+            if ($e->getStatusCode() !== 409) {
+                throw $e;
+            }
+
+            return $this->show($run->id);
+        }
     }
 
     private function advanceAgniPlan(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
@@ -447,6 +518,7 @@ class MobileVariantRunService
                 'agni_submitting' => isset($state['agni_image_attempted_at']) ? self::AGNI_IMAGE_UNCONFIRMED : 'Stok varian siap.',
                 'agni_planning' => 'Gambar varian Agni telah diunggah.',
                 'agni_mutating' => 'Rencana perubahan varian Agni siap.',
+                'gita_preparing' => 'Varian Agni telah diverifikasi dan stok terhubung.',
                 default => 'Draf varian tersimpan.',
             },
         ];
