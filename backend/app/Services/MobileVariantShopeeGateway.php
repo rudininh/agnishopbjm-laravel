@@ -361,28 +361,15 @@ class MobileVariantShopeeGateway
         $standardTiers = $this->readList($detail, 'standardise_tier_variation');
         $legacyTiers = $this->readList($detail, 'tier_variation');
         $standard = $standardTiers !== null && $standardTiers !== [];
-        $tiers = $standard ? $standardTiers : ($legacyTiers ?? $standardTiers);
+        $tiers = $standard ? $standardTiers : $legacyTiers;
         $models = $this->readList($detail, 'model');
-        $complete = $models !== null && ($models === [] || $tiers !== null);
         $list = $standard ? 'variation_option_list' : 'option_list';
-        $this->need(count($tiers ?? []) <= 2 && ($tiers !== [] || empty($models)), 'Variasi produk Shopee tidak lengkap.');
+        $this->need($tiers !== [] || empty($models), 'Variasi produk Shopee tidak lengkap.');
 
-        // Defer the incomplete-read decision until every supplied row has been checked.
-        $names = [];
-        foreach ($tiers ?? [] as $tier) {
-            $tier = $this->readRow($tier);
-            $label = $standard && array_key_exists('variation_name', $tier) ? 'variation_name' : 'name';
-            $this->readLabel($tier, $label, $names, $complete);
-            $options = $this->readList($tier, $list);
-            if ($options === null) {
-                $complete = false;
-                continue;
-            }
-            $seen = [];
-            foreach ($options as $option) {
-                $this->readLabel($this->readRow($option), $standard ? 'variation_option_name' : 'option', $seen, $complete);
-            }
-        }
+        // Validate both formats. Only missing fields in the selected format require a retry.
+        $standardComplete = $this->validateReadTiers($standardTiers ?? [], true);
+        $legacyComplete = $this->validateReadTiers($legacyTiers ?? [], false);
+        $complete = $models !== null && ($models === [] || $tiers !== null) && ($standard ? $standardComplete : $legacyComplete);
 
         $combinations = [];
         foreach ($models ?? [] as $model) {
@@ -431,6 +418,29 @@ class MobileVariantShopeeGateway
         }
 
         return $result;
+    }
+
+    private function validateReadTiers(array $tiers, bool $standard): bool
+    {
+        $this->need(count($tiers) <= 2, 'Variasi produk Shopee tidak lengkap.');
+        $complete = true;
+        $names = [];
+        foreach ($tiers as $tier) {
+            $tier = $this->readRow($tier);
+            $label = $standard && array_key_exists('variation_name', $tier) ? 'variation_name' : 'name';
+            $this->readLabel($tier, $label, $names, $complete);
+            $options = $this->readList($tier, $standard ? 'variation_option_list' : 'option_list');
+            if ($options === null) {
+                $complete = false;
+                continue;
+            }
+            $seen = [];
+            foreach ($options as $option) {
+                $this->readLabel($this->readRow($option), $standard ? 'variation_option_name' : 'option', $seen, $complete);
+            }
+        }
+
+        return $complete;
     }
 
     private function readList(array $row, string $key): ?array
