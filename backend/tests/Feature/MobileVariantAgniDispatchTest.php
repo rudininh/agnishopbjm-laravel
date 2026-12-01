@@ -190,6 +190,7 @@ class MobileVariantAgniDispatchTest extends TestCase
             'outcome' => 'attempted', 'owner_token' => Str::uuid(), 'lease_until' => now()->subMinute(),
         ]);
         $this->showNewModel();
+        DB::table('stock_master')->where('id', 1)->update(['stock_qty' => 8]);
         $this->step();
         $this->assertSame(1, $this->state()['agni_cursor']);
         $this->assertSame('202', $this->state()['agni_verified_variant_id']);
@@ -208,10 +209,84 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->assertDatabaseCount('mobile_variant_attempts', 0);
     }
 
-    private function fakeShopee(callable $post): void
+    public function test_opening_stock_drift_blocks_a_new_add_model_attempt(): void
     {
-        Http::fake(function (Request $request) use ($post) {
+        $this->options[] = ['option' => 'Blue'];
+        $this->fakeShopee(function (): mixed {
+            $this->showNewModel();
+
+            return Http::response(['error' => '', 'response' => []]);
+        });
+        $this->startPlannedRun();
+        $frozen = $this->state()['agni_plan'];
+        DB::table('stock_master')->where('id', 1)->update(['stock_qty' => 8]);
+
+        $this->assertSame('blocked', $this->step()['phase']);
+        $this->assertSame(0, $this->state()['agni_cursor']);
+        $this->assertSame($frozen, $this->state()['agni_plan']);
+        $this->assertSame([], $this->posts);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
+    public function test_edit_stock_drift_blocks_update_stock_after_other_kinds_verify(): void
+    {
+        $this->fakeShopee(function (string $kind): mixed {
+            match ($kind) {
+                'update_model' => $this->models[0]['model_sku'] = 'NEW',
+                'update_price' => $this->models[0]['price_info'][0]['original_price'] = 70000,
+                'update_stock' => $this->models[0]['stock_info_v2']['seller_stock'][0]['stock'] = 4,
+            };
+
+            return Http::response(['error' => '', 'response' => []]);
+        });
+        $this->startPlannedRun('edit');
+        $this->step();
+        $this->step();
+        DB::table('stock_master')->where('id', 1)->update(['stock_qty' => 8]);
+
+        $this->assertSame('blocked', $this->step()['phase']);
+        $this->assertSame(2, $this->state()['agni_cursor']);
+        $this->assertSame(['update_model', 'update_price'], $this->posts);
+        $this->assertDatabaseCount('mobile_variant_attempts', 2);
+    }
+
+    public function test_transient_coordination_renewal_failure_keeps_the_run_resumable(): void
+    {
+        config(['shopee_mass_upload.stb_control_url' => 'https://stb.invalid',
+            'shopee_mass_upload.stb_control_token' => 'fake-stb-control']);
+        $renewals = 0;
+        $this->options[] = ['option' => 'Blue'];
+        $this->fakeShopee(function (): mixed {
+            $this->showNewModel();
+
+            return Http::response(['error' => '', 'response' => []]);
+        }, function (string $action) use (&$renewals): mixed {
+            return match ($action) {
+                'acquire' => Http::response(['data' => ['acquired' => true, 'token' => 'fake-stb-lease']]),
+                'renew' => Http::response(['data' => ['renewed' => ++$renewals > 1]]),
+                'release' => Http::response(['data' => ['released' => true]]),
+            };
+        });
+        $this->startPlannedRun();
+
+        $this->assertSame('agni_mutating', $this->step()['phase']);
+        $this->assertSame(0, $this->state()['agni_cursor']);
+        $this->assertSame([], $this->posts);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->assertDatabaseHas('mobile_variant_guards', ['source_product_id' => '100', 'run_id' => $this->runId]);
+
+        $this->step();
+        $this->assertSame(1, $this->state()['agni_cursor']);
+        $this->assertSame(['add_model'], $this->posts);
+    }
+
+    private function fakeShopee(callable $post, ?callable $coordinate = null): void
+    {
+        Http::fake(function (Request $request) use ($post, $coordinate) {
             $kind = basename(parse_url($request->url(), PHP_URL_PATH));
+            if (parse_url($request->url(), PHP_URL_HOST) === 'stb.invalid') {
+                return $coordinate($kind);
+            }
             if ($request->method() === 'POST') {
                 $this->posts[] = $kind;
                 return $post($kind);

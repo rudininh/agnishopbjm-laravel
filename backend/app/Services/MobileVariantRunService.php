@@ -19,6 +19,8 @@ class MobileVariantRunService
 
     private const AGNI_IMAGE_UNCONFIRMED = 'Hasil unggah gambar varian Agni belum terkonfirmasi. Periksa status unggahan sebelum melanjutkan.';
 
+    private const AGNI_STOCK_CHANGED = 'Jumlah stok Stock Master berubah. Periksa kembali stok varian.';
+
     public function __construct(private MobileVariantInput $input, private MobileVariantImages $images) {}
 
     public function start(array $input): array
@@ -186,18 +188,30 @@ class MobileVariantRunService
         $exists = DB::table('mobile_variant_attempts')->where([
             'run_id' => $run->id, 'account_key' => $account, 'mutation_kind' => $kind, 'sequence' => $sequence,
         ])->exists();
+        $coordinationLost = false;
         $result = $exists
             ? $attempts->reconcile($run->id, $account, $kind, $sequence, $verify)
             : $attempts->dispatch($run->id, $account, $kind, $sequence,
-                function () use ($gateway, $account, $plan, $kind, $lease, $claim) {
+                function () use ($gateway, $account, $plan, $kind, $lease, $claim, $run, &$coordinationLost) {
                     $send = $gateway->prepareSubmission($account, [...$plan, 'kind' => $kind]);
-                    $lease->renew();
-                    abort_unless($claim->isOwnedByCurrentProcess(), 409);
+                    try {
+                        $lease->renew();
+                        abort_unless($claim->isOwnedByCurrentProcess(), 409);
+                    } catch (\Throwable $exception) {
+                        $coordinationLost = true;
+                        throw $exception;
+                    }
+                    if (in_array($kind, ['add_model', 'update_stock'], true)) {
+                        DB::transaction(fn () => $this->assertStockUnchanged(
+                            $this->lockedStockQuantity((int) $run->stock_master_id),
+                            $plan['stock'],
+                        ));
+                    }
 
                     return $send;
                 }, $verify);
 
-        if ($result['outcome'] === 'submitted_unverified') {
+        if ($result['outcome'] === 'submitted_unverified' || ($result['outcome'] === 'not_sent' && $coordinationLost)) {
             return $this->show($run->id);
         }
         $lease->renew();
@@ -218,9 +232,11 @@ class MobileVariantRunService
                     $state['agni_verified_variant_id'] = $result['result']['variant_id'];
                 }
             } else {
-                $message = $result['outcome'] === 'rejected'
-                    ? 'Shopee menolak perubahan varian Agni.'
-                    : 'Perubahan varian Agni tidak dapat dikirim. Periksa kembali produk dan varian.';
+                $message = match (true) {
+                    $result['outcome'] === 'rejected' => 'Shopee menolak perubahan varian Agni.',
+                    ($result['result']['reason'] ?? null) === self::AGNI_STOCK_CHANGED => self::AGNI_STOCK_CHANGED,
+                    default => 'Perubahan varian Agni tidak dapat dikirim. Periksa kembali produk dan varian.',
+                };
                 $state['message'] = $message;
                 $state['plan']['accounts'][$account]['status'] = 'blocked';
                 $state['plan']['accounts'][$account]['reason'] = $message;
@@ -363,7 +379,7 @@ class MobileVariantRunService
 
     private function assertStockUnchanged(int $quantity, int $expected): void
     {
-        abort_unless($quantity === $expected, 409, 'Jumlah stok Stock Master berubah. Periksa kembali stok varian.');
+        abort_unless($quantity === $expected, 409, self::AGNI_STOCK_CHANGED);
     }
 
     private function preparePlan(array $draft): array
