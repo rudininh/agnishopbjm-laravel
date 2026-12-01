@@ -17,6 +17,8 @@ class MobileVariantRunService
 {
     public const ACCOUNT_KEYS = ['shopee-agnishopbjm', 'shopee-gitacollectionbjm', 'tiktok-agnishopbjm'];
 
+    private const AGNI_IMAGE_UNCONFIRMED = 'Hasil unggah gambar varian Agni belum terkonfirmasi. Periksa status unggahan sebelum melanjutkan.';
+
     public function __construct(private MobileVariantInput $input, private MobileVariantImages $images) {}
 
     public function start(array $input): array
@@ -172,6 +174,7 @@ class MobileVariantRunService
         $message = null;
         $next = [];
         try {
+            abort_if($isUploadStep && isset($state['agni_image_attempted_at']), 409, self::AGNI_IMAGE_UNCONFIRMED);
             $quantity = DB::transaction(fn () => $this->lockedStockQuantity((int) $run->stock_master_id));
             $state['agni_stock_qty'] ??= $draft['initial_stock'] ?? $quantity;
             $this->assertStockUnchanged($quantity, $state['agni_stock_qty']);
@@ -179,12 +182,16 @@ class MobileVariantRunService
             $gateway = app(MobileVariantShopeeGateway::class);
             if ($isUploadStep) {
                 try {
-                    $bytes = $this->images->read($assetId, $run->request_key);
+                    $bytes = $this->images->readForUpload($assetId, $run->request_key);
                 } catch (HttpExceptionInterface $e) {
                     if ($e->getStatusCode() !== 404) {
                         throw $e;
                     }
                     abort(409, 'Gambar varian Agni tidak tersedia. Pilih kembali gambar varian.');
+                }
+                $state['agni_image_attempted_at'] = now()->toISOString();
+                if (! $this->claimAgniImageUpload($run, $state, $claim) || ! $claim->isOwnedByCurrentProcess()) {
+                    return $this->show($run->id);
                 }
                 $next['agni_image_id'] = $gateway->upload(self::ACCOUNT_KEYS[0], ['bytes' => $bytes]);
             } else {
@@ -207,7 +214,7 @@ class MobileVariantRunService
                 throw $e;
             }
             $message = $isUploadStep
-                ? 'Gambar varian Agni gagal diunggah. Periksa gambar sebelum melanjutkan.'
+                ? self::AGNI_IMAGE_UNCONFIRMED
                 : 'Data varian Agni tidak dapat dipastikan. Periksa kembali produk dan varian.';
         }
 
@@ -239,6 +246,23 @@ class MobileVariantRunService
                 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
 
             return $this->show($run->id);
+        }, 3);
+    }
+
+    private function claimAgniImageUpload(stdClass $run, array $state, Lock $claim): bool
+    {
+        return DB::transaction(function () use ($run, $state, $claim) {
+            $query = DB::table('mobile_variant_runs')->where('id', $run->id);
+            $locked = $query->lockForUpdate()->firstOrFail();
+            $current = json_decode($locked->state, true, flags: JSON_THROW_ON_ERROR);
+            if ($locked->phase !== $run->phase || isset($current['agni_image_attempted_at'])
+                || ! $claim->isOwnedByCurrentProcess()) {
+                return false;
+            }
+
+            $query->update(['state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+
+            return true;
         }, 3);
     }
 
@@ -336,7 +360,7 @@ class MobileVariantRunService
             'accounts' => $state['plan']['accounts'] ?? (object) [],
             'message' => $state['message'] ?? match ($run->phase) {
                 'stock_recording' => 'Identitas varian telah diperiksa.',
-                'agni_submitting' => 'Stok varian siap.',
+                'agni_submitting' => isset($state['agni_image_attempted_at']) ? self::AGNI_IMAGE_UNCONFIRMED : 'Stok varian siap.',
                 'agni_planning' => 'Gambar varian Agni telah diunggah.',
                 'agni_mutating' => 'Rencana perubahan varian Agni siap.',
                 default => 'Draf varian tersimpan.',

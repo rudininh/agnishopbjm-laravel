@@ -73,13 +73,23 @@ class MobileVariantImages
 
     public function read(string $assetId, string $requestKey): string
     {
+        return $this->readAsset($assetId, $requestKey, allowActiveRecovery: true);
+    }
+
+    public function readForUpload(string $assetId, string $requestKey): string
+    {
+        return $this->readAsset($assetId, $requestKey, allowActiveRecovery: false);
+    }
+
+    private function readAsset(string $assetId, string $requestKey, bool $allowActiveRecovery): string
+    {
         abort_unless(Str::isUuid($assetId) && Str::isUuid($requestKey), 404);
         $asset = DB::table('mobile_variant_assets')
             ->where('request_key', strtolower($requestKey))
             ->find(strtolower($assetId));
 
         abort_if($asset === null, 404);
-        abort_unless(now()->lt($asset->expires_at) || $this->isReferencedByActiveRun($asset), 404);
+        abort_unless(now()->lt($asset->expires_at) || ($allowActiveRecovery && $this->isReferencedByActiveRun($asset)), 404);
         $bytes = Storage::disk(self::DISK)->get($asset->disk_path);
         abort_if($bytes === null, 404);
 

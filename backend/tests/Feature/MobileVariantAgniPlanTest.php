@@ -32,6 +32,8 @@ class MobileVariantAgniPlanTest extends TestCase
 
     private int $modelReads = 0;
 
+    private bool $loseUploadLease = false;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -63,6 +65,11 @@ class MobileVariantAgniPlanTest extends TestCase
             if ($request->method() === 'POST') {
                 $this->assertSame('https://'.self::AGNI.'.invalid', substr($request->url(), 0, strpos($request->url(), $path)));
                 $this->assertSame('/api/v2/media_space/upload_image', $path);
+                if ($this->loseUploadLease) {
+                    DB::table('sync_runtime_statuses')->where('runtime_key', 'stb_sync_worker')
+                        ->update(['marketplace_operation' => null, 'marketplace_operation_token' => null,
+                            'marketplace_operation_locked_until_at' => null]);
+                }
             }
 
             if (basename($path) === 'get_model_list' && ++$this->modelReads === $this->driftAtModelRead) {
@@ -182,6 +189,51 @@ class MobileVariantAgniPlanTest extends TestCase
         $this->assertSame($this->driftAtModelRead, $this->modelReads);
         $this->assertArrayNotHasKey('agni_plan', $this->state($id));
         $this->assertNoWritesOrPlanAttempts();
+    }
+
+    public function test_expired_image_cannot_authorize_an_upload_even_when_recovery_can_read_it(): void
+    {
+        $requestKey = (string) Str::uuid();
+        $images = app(MobileVariantImages::class);
+        $asset = $images->store(UploadedFile::fake()->image('variant.png', 300, 300), $requestKey);
+        $id = $this->recordStock(['request_key' => $requestKey, 'images' => ['agni' => $asset['asset_id']]]);
+        $this->travel(25)->hours();
+
+        $this->assertNotSame('', $images->read($asset['asset_id'], $requestKey));
+        $run = app(MobileVariantRunService::class)->step($id);
+        $this->assertSame('blocked', $run['phase']);
+        $this->assertStringContainsString('gambar', $run['message']);
+        $this->assertDatabaseHas('stock_master', ['id' => $run['stock_master_id'], 'stock_qty' => 4]);
+        $this->assertDatabaseHas('stock_adjustments', ['stock_master_id' => $run['stock_master_id'], 'delta' => 4]);
+        $this->assertNoWritesOrPlanAttempts();
+    }
+
+    public function test_accepted_upload_with_lost_lease_is_not_replayed_after_reload(): void
+    {
+        $requestKey = (string) Str::uuid();
+        $asset = app(MobileVariantImages::class)->store(
+            UploadedFile::fake()->image('variant.png', 300, 300), $requestKey,
+        );
+        $id = $this->recordStock(['request_key' => $requestKey, 'images' => ['agni' => $asset['asset_id']]]);
+        $this->loseUploadLease = true;
+        try {
+            app(MobileVariantRunService::class)->step($id);
+            $this->fail('Expected lease renewal to fail after the upload.');
+        } catch (\RuntimeException $exception) {
+            $this->assertStringContainsString('kedaluwarsa', $exception->getMessage());
+        }
+        $this->loseUploadLease = false;
+
+        $service = app(MobileVariantRunService::class);
+        $this->assertArrayNotHasKey('agni_image_id', $this->state($id));
+        $run = $service->step($id);
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+        $this->assertSame('blocked', $run['phase']);
+        $this->assertStringContainsString('status unggahan', $run['message']);
+        $this->assertSame($run, $service->show($id));
+        $this->assertSame($run, $service->step($id));
+        $this->assertArrayNotHasKey('agni_plan', $this->state($id));
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
     }
 
     private function recordEdit(): string
