@@ -120,8 +120,6 @@ class MobileVariantAgniPlanTest extends TestCase
         ], data_get($state, 'agni_plan.mutations.add_model.model_list.0'));
         $this->assertSame(hash('sha256', json_encode($state['agni_plan'], JSON_THROW_ON_ERROR)), $state['agni_fingerprint']);
 
-        $service->step($id);
-        $this->assertSame($state, $this->state($id));
         $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
         Http::assertSent(fn (Request $request) => $request->hasFile('image', $bytes, 'variant.png'));
         $this->assertDatabaseCount('mobile_variant_attempts', 0);

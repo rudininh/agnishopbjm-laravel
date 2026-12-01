@@ -97,7 +97,7 @@ class MobileVariantRunService
     {
         $current = $this->show($runId);
         $runId = $current['run_id'];
-        if (! in_array($current['phase'], ['prepare', 'stock_recording', 'agni_submitting', 'agni_planning'], true)) {
+        if (! in_array($current['phase'], ['prepare', 'stock_recording', 'agni_submitting', 'agni_planning', 'agni_mutating'], true)) {
             return $current;
         }
         $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
@@ -117,6 +117,9 @@ class MobileVariantRunService
                     return $this->snapshot($run);
                 }
                 $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                if ($run->phase === 'agni_mutating') {
+                    return $this->advanceAgniMutation($run, $state, $lease, $claim);
+                }
                 if (in_array($run->phase, ['agni_submitting', 'agni_planning'], true)) {
                     return $this->advanceAgniPlan($run, $state, $lease, $claim);
                 }
@@ -164,6 +167,71 @@ class MobileVariantRunService
         } finally {
             $claim->release();
         }
+    }
+
+    private function advanceAgniMutation(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
+    {
+        $cursor = $state['agni_cursor'];
+        $kind = $state['agni_kinds'][$cursor] ?? null;
+        if ($kind === null || DB::transactionLevel() > 0 || ! $claim->isOwnedByCurrentProcess()) {
+            return $this->snapshot($run);
+        }
+
+        $account = self::ACCOUNT_KEYS[0];
+        $plan = $state['agni_plan'];
+        $gateway = app(MobileVariantShopeeGateway::class);
+        $attempts = app(MobileVariantAttemptService::class);
+        $sequence = 1;
+        $verify = fn () => $gateway->verifyMutation($account, $plan, $kind);
+        $exists = DB::table('mobile_variant_attempts')->where([
+            'run_id' => $run->id, 'account_key' => $account, 'mutation_kind' => $kind, 'sequence' => $sequence,
+        ])->exists();
+        $result = $exists
+            ? $attempts->reconcile($run->id, $account, $kind, $sequence, $verify)
+            : $attempts->dispatch($run->id, $account, $kind, $sequence,
+                function () use ($gateway, $account, $plan, $kind, $lease, $claim) {
+                    $send = $gateway->prepareSubmission($account, [...$plan, 'kind' => $kind]);
+                    $lease->renew();
+                    abort_unless($claim->isOwnedByCurrentProcess(), 409);
+
+                    return $send;
+                }, $verify);
+
+        if ($result['outcome'] === 'submitted_unverified') {
+            return $this->show($run->id);
+        }
+        $lease->renew();
+
+        return DB::transaction(function () use ($run, $cursor, $claim, $account, $result) {
+            $query = DB::table('mobile_variant_runs')->where('id', $run->id);
+            $locked = $query->lockForUpdate()->firstOrFail();
+            $state = json_decode($locked->state, true, flags: JSON_THROW_ON_ERROR);
+            if ($locked->phase !== $run->phase || $state['agni_cursor'] !== $cursor
+                || ! $claim->isOwnedByCurrentProcess()) {
+                return $this->snapshot($locked);
+            }
+
+            $updates = ['updated_at' => now()];
+            if ($result['outcome'] === 'verified') {
+                $state['agni_cursor']++;
+                if (isset($result['result']['variant_id'])) {
+                    $state['agni_verified_variant_id'] = $result['result']['variant_id'];
+                }
+            } else {
+                $message = $result['outcome'] === 'rejected'
+                    ? 'Shopee menolak perubahan varian Agni.'
+                    : 'Perubahan varian Agni tidak dapat dikirim. Periksa kembali produk dan varian.';
+                $state['message'] = $message;
+                $state['plan']['accounts'][$account]['status'] = 'blocked';
+                $state['plan']['accounts'][$account]['reason'] = $message;
+                $updates += ['phase' => 'blocked', 'status' => 'blocked'];
+                DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
+            }
+
+            $query->update($updates + ['state' => json_encode($state, JSON_THROW_ON_ERROR)]);
+
+            return $this->show($run->id);
+        }, 3);
     }
 
     private function advanceAgniPlan(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array

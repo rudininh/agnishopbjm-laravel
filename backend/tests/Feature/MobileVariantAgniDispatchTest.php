@@ -1,0 +1,277 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Services\MarketplaceStockMirrorTransport;
+use App\Services\MobileVariantRunService;
+use App\Services\MobileVariantShopeeGateway;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+class MobileVariantAgniDispatchTest extends TestCase
+{
+    private const AGNI = 'shopee-agnishopbjm';
+
+    private string $databaseFile;
+
+    private string $runId;
+
+    private string $shop = '11';
+
+    private array $posts = [];
+
+    private array $options = [['option' => 'Red']];
+
+    private array $models = [[
+        'model_id' => 101, 'tier_index' => [0], 'model_sku' => 'OLD',
+        'price_info' => [['original_price' => 50000]],
+        'stock_info_v2' => ['seller_stock' => [['stock' => 5]]],
+    ]];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->databaseFile = tempnam(sys_get_temp_dir(), 'agni-dispatch-');
+        foreach (['dispatcher', 'observer'] as $connection) {
+            config(["database.connections.$connection" => [
+                'driver' => 'sqlite', 'database' => $this->databaseFile, 'foreign_key_constraints' => true,
+            ]]);
+        }
+        config(['shopee_mass_upload.stb_control_url' => '']);
+        DB::setDefaultConnection('dispatcher');
+        $this->artisan('migrate')->assertExitCode(0);
+        Schema::create('stock_master', function (Blueprint $table) {
+            $table->id();
+            $table->string('internal_sku');
+            $table->integer('stock_qty');
+        });
+
+        $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
+            ->disableOriginalConstructor()->onlyMethods(['context'])->getMock();
+        $transport->method('context')->willReturnCallback(function (string $account): array {
+            $this->assertSame(self::AGNI, $account);
+
+            return ['shop_id' => $this->shop, 'token' => 'fake-token', 'config' => [
+                'host' => 'https://agni.invalid', 'partner_key' => 'fake-key', 'partner_id' => 1,
+            ]];
+        });
+        $this->app->instance(MarketplaceStockMirrorTransport::class, $transport);
+        Http::preventStrayRequests();
+    }
+
+    protected function tearDown(): void
+    {
+        DB::purge('dispatcher');
+        DB::purge('observer');
+        parent::tearDown();
+        unlink($this->databaseFile);
+    }
+
+    public function test_stale_tier_readback_stays_at_same_kind_until_get_proves_it(): void
+    {
+        $this->fakeShopee(fn () => Http::response(['error' => '', 'response' => []]));
+        $this->startPlannedRun();
+        $this->step();
+        $this->assertSame(0, $this->state()['agni_cursor']);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['mutation_kind' => 'update_tier_variation', 'outcome' => 'submitted_unverified']);
+
+        $this->options[] = ['option' => 'Blue'];
+        $this->step();
+        $this->assertSame(1, $this->state()['agni_cursor']);
+        $this->assertSame(['update_tier_variation'], $this->posts);
+    }
+
+    public function test_add_model_uses_verified_remote_id_and_keeps_opening_stock_unlinked(): void
+    {
+        $this->options[] = ['option' => 'Blue'];
+        $this->fakeShopee(function (): mixed {
+            $this->showNewModel();
+
+            return Http::response(['error' => '', 'response' => ['model_id' => 999]]);
+        });
+        $this->startPlannedRun();
+        $this->step();
+
+        $state = $this->state();
+        $this->assertSame(1, $state['agni_cursor']);
+        $this->assertSame('202', $state['agni_verified_variant_id']);
+        $this->assertNull($state['agni_plan']['variant_id']);
+        $this->assertSame(['add_model'], $this->posts);
+        $this->step();
+        $this->assertSame(['add_model'], $this->posts);
+        $this->assertDatabaseCount('marketplace_listings', 0);
+    }
+
+    public function test_edit_verifies_each_kind_independently(): void
+    {
+        $this->fakeShopee(function (string $kind): mixed {
+            match ($kind) {
+                'update_model' => $this->models[0]['model_sku'] = 'NEW',
+                'update_price' => $this->models[0]['price_info'][0]['original_price'] = 70000,
+                'update_stock' => $this->models[0]['stock_info_v2']['seller_stock'][0]['stock'] = 4,
+            };
+
+            return Http::response(['error' => '', 'response' => []]);
+        });
+        $this->startPlannedRun('edit');
+        $kinds = ['update_model', 'update_price', 'update_stock'];
+        foreach ($kinds as $cursor => $kind) {
+            $this->step();
+            $this->assertSame($cursor + 1, $this->state()['agni_cursor']);
+            $this->assertSame(array_slice($kinds, 0, $cursor + 1), $this->posts);
+            $this->assertDatabaseHas('mobile_variant_attempts', [
+                'run_id' => $this->runId, 'account_key' => self::AGNI, 'mutation_kind' => $kind,
+                'outcome' => 'verified',
+            ]);
+        }
+        $this->assertSame('101', $this->state()['agni_verified_variant_id']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 3);
+    }
+
+    public function test_explicit_rejection_blocks_the_source_without_linking_stock(): void
+    {
+        $this->fakeShopee(fn () => Http::response(['error' => 'product.error', 'message' => 'Rejected']));
+        $this->startPlannedRun();
+        $this->assertSame('blocked', $this->step()['phase']);
+        $this->assertSame('blocked', $this->step()['status']);
+        $this->assertSame(0, $this->state()['agni_cursor']);
+        $this->assertSame(['update_tier_variation'], $this->posts);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['outcome' => 'rejected']);
+        $this->assertDatabaseHas('stock_master', ['id' => 1, 'stock_qty' => 4]);
+        $this->assertDatabaseCount('marketplace_listings', 0);
+    }
+
+    public function test_timeout_recovers_by_get_and_overlap_sees_committed_attempt_without_posting(): void
+    {
+        $transactionLevel = null;
+        $visibleOutcome = null;
+        $overlap = null;
+        $this->options[] = ['option' => 'Blue'];
+        $this->fakeShopee(function () use (&$transactionLevel, &$visibleOutcome, &$overlap): never {
+            $transactionLevel = DB::transactionLevel();
+            $visibleOutcome = DB::connection('observer')->table('mobile_variant_attempts')->value('outcome');
+            DB::setDefaultConnection('observer');
+            try {
+                $overlap = $this->step();
+            } finally {
+                DB::setDefaultConnection('dispatcher');
+            }
+
+            throw new ConnectionException('Timeout');
+        });
+        $this->startPlannedRun();
+        $this->step();
+        $this->assertSame(0, $transactionLevel);
+        $this->assertSame('attempted', $visibleOutcome);
+        $this->assertSame('agni_mutating', $overlap['phase']);
+        $this->assertSame(0, $this->state()['agni_cursor']);
+
+        $this->showNewModel();
+        $this->step();
+        $this->assertSame(1, $this->state()['agni_cursor']);
+        $this->assertSame('202', $this->state()['agni_verified_variant_id']);
+        $this->assertSame(['add_model'], $this->posts);
+    }
+
+    public function test_expired_attempt_marker_recovers_after_crash_without_posting(): void
+    {
+        $this->options[] = ['option' => 'Blue'];
+        $this->fakeShopee(fn () => Http::response(['error' => 'unexpected_post']));
+        $this->startPlannedRun();
+        DB::table('mobile_variant_attempts')->insert([
+            'id' => Str::uuid(), 'run_id' => $this->runId, 'account_key' => self::AGNI,
+            'mutation_kind' => 'add_model', 'sequence' => 1, 'attempted_at' => now()->subMinutes(3),
+            'outcome' => 'attempted', 'owner_token' => Str::uuid(), 'lease_until' => now()->subMinute(),
+        ]);
+        $this->showNewModel();
+        $this->step();
+        $this->assertSame(1, $this->state()['agni_cursor']);
+        $this->assertSame('202', $this->state()['agni_verified_variant_id']);
+        $this->assertSame([], $this->posts);
+    }
+
+    public function test_changed_shop_blocks_preflight_without_an_attempt(): void
+    {
+        $this->fakeShopee(fn () => Http::response(['error' => 'unexpected_post']));
+        $this->startPlannedRun();
+        $this->shop = '22';
+
+        $this->assertSame('blocked', $this->step()['phase']);
+        $this->assertSame(0, $this->state()['agni_cursor']);
+        $this->assertSame([], $this->posts);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
+    private function fakeShopee(callable $post): void
+    {
+        Http::fake(function (Request $request) use ($post) {
+            $kind = basename(parse_url($request->url(), PHP_URL_PATH));
+            if ($request->method() === 'POST') {
+                $this->posts[] = $kind;
+                return $post($kind);
+            }
+
+            return Http::response(['error' => '', 'response' => match ($kind) {
+                'get_item_base_info' => ['item_list' => [[
+                    'item_id' => 100, 'item_name' => 'Catalog', 'item_sku' => '', 'has_model' => true,
+                ]]],
+                'get_model_list' => [
+                    'tier_variation' => [['name' => 'Color', 'option_list' => $this->options]],
+                    'model' => $this->models,
+                ],
+            }]);
+        });
+    }
+
+    private function showNewModel(): void
+    {
+        $this->models[] = [
+            'model_id' => 202, 'tier_index' => [1], 'model_sku' => 'NEW',
+            'price_info' => [['original_price' => 70000]],
+            'stock_info_v2' => ['seller_stock' => [['stock' => 4]]],
+        ];
+    }
+
+    private function startPlannedRun(string $operation = 'add'): void
+    {
+        $this->runId = (string) Str::uuid();
+        $variantId = $operation === 'edit' ? '101' : null;
+        $identity = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => $variantId, 'action' => $operation, 'status' => 'ready'];
+        $draft = [
+            'operation' => $operation, 'source_product_id' => '100', 'source_variant_id' => $variantId,
+            'seller_sku' => 'NEW', 'stock' => 4, 'prices' => ['agni' => 70000],
+            'variation_values' => [['name' => 'Color', 'value' => $operation === 'edit' ? 'Red' : 'Blue']],
+        ];
+        $plan = app(MobileVariantShopeeGateway::class)->prepare(self::AGNI, $draft, $identity);
+        DB::table('stock_master')->insert(['id' => 1, 'internal_sku' => 'NEW', 'stock_qty' => 4]);
+        DB::table('mobile_variant_runs')->insert([
+            'id' => $this->runId, 'request_key' => Str::uuid(), 'request_hash' => 'hash',
+            'source_product_id' => '100', 'source_variant_id' => $variantId, 'stock_master_id' => 1,
+            'operation' => $operation, 'status' => 'running', 'phase' => 'agni_mutating',
+            'state' => json_encode([
+                'input' => $draft, 'plan' => ['accounts' => [self::AGNI => $identity]],
+                'agni_plan' => $plan, 'agni_kinds' => array_keys($plan['mutations']), 'agni_cursor' => 0,
+                'agni_stock_qty' => 4,
+                'agni_fingerprint' => hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR)),
+            ], JSON_THROW_ON_ERROR),
+        ]);
+        DB::table('mobile_variant_guards')->insert(['source_product_id' => '100', 'run_id' => $this->runId]);
+    }
+
+    private function step(): array
+    {
+        return app(MobileVariantRunService::class)->step($this->runId);
+    }
+
+    private function state(): array
+    {
+        return json_decode(DB::table('mobile_variant_runs')->where('id', $this->runId)->value('state'), true, flags: JSON_THROW_ON_ERROR);
+    }
+}
