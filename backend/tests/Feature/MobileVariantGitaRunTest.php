@@ -3,6 +3,8 @@
 namespace Tests\Feature;
 
 use App\Services\MobileVariantRunService;
+use App\Services\MarketplaceStockMirrorTransport;
+use Illuminate\Http\Client\Request;
 use App\Services\MobileVariantImages;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -17,7 +19,7 @@ use Tests\TestCase;
 
 class MobileVariantGitaRunTest extends TestCase
 {
-    public function test_final_contract_failure_hands_off_without_a_listing(): void
+    public function test_incomplete_full_reads_retry_until_a_definitive_contract_failure(): void
     {
         $this->artisan('migrate')->assertExitCode(0);
         Http::preventStrayRequests();
@@ -27,16 +29,33 @@ class MobileVariantGitaRunTest extends TestCase
             'variation_values' => [['name' => 'Color', 'value' => 'Blue']]];
         $id = $runner->start($draft)['run_id'];
         [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
-        $plan = ['variant_id' => '402', 'product_id' => '400', 'seller_sku' => 'NEW'];
+        $plan = ['account_key' => $gita, 'shop_id' => '12', 'variant_id' => '402', 'product_id' => '400', 'seller_sku' => 'NEW'];
         $state = ['plan' => ['accounts' => [$agni => ['status' => 'verified'], $gita => ['action' => 'edit']]],
             'gita_plan' => $plan, 'gita_kinds' => [], 'gita_cursor' => 0,
             'gita_fingerprint' => hash('sha256', json_encode($plan))];
         DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'gita_mutating', 'state' => json_encode($state)]);
-        $gateway = $this->createMock(MobileVariantShopeeGateway::class);
-        $gateway->expects($this->once())->method('verify')->willThrowException(new \DomainException('Invalid model identity'));
-        $this->app->instance(MobileVariantShopeeGateway::class, $gateway);
+        $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
+            ->disableOriginalConstructor()->onlyMethods(['context'])->getMock();
+        $transport->method('context')->willReturn(['shop_id' => '12', 'token' => 'fake', 'config' => [
+            'host' => 'https://gita.invalid', 'partner_key' => 'fake', 'partner_id' => 1,
+        ]]);
+        $this->app->instance(MarketplaceStockMirrorTransport::class, $transport);
+        $base = ['item_id' => 400, 'item_name' => 'Catalog', 'item_sku' => '', 'has_model' => true];
+        $payloads = [[], ['item_list' => [['item_id' => 400]]], ['item_list' => [$base]],
+            ['tier_variation' => []], ['item_list' => [array_replace($base, ['item_id' => 999])]]];
+        $paths = [];
+        Http::fake(['https://gita.invalid/*' => function (Request $request) use (&$payloads, &$paths) {
+            $this->assertSame('GET', $request->method());
+            $paths[] = basename(parse_url($request->url(), PHP_URL_PATH));
+            return Http::response(['error' => '', 'response' => array_shift($payloads)]);
+        }]);
+        for ($i = 0; $i < 3; $i++) {
+            $this->assertSame('gita_mutating', $runner->step($id)['phase']);
+            $this->assertDatabaseCount('marketplace_listings', 0);
+        }
         $result = $runner->step($id);
         $this->assertSame('tiktok_preparing', $result['phase']);
+        $this->assertSame(['get_item_base_info', 'get_item_base_info', 'get_item_base_info', 'get_model_list', 'get_item_base_info'], $paths);
         $this->assertSame('blocked', $result['accounts'][$gita]['status']);
         $this->assertSame('verified', $result['accounts'][$agni]['status']);
         $this->assertDatabaseCount('marketplace_listings', 0);

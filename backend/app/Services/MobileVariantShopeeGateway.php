@@ -342,8 +342,9 @@ class MobileVariantShopeeGateway
     private function product(Closure $read, string $id): array
     {
         $base = $read('/api/v2/product/get_item_base_info', ['item_id_list' => $id])['item_list'] ?? null;
-        $this->need(is_array($base) && count($base) === 1 && $this->id($base[0]['item_id'] ?? null) === $id
-            && is_string($base[0]['item_name'] ?? null) && is_string($base[0]['item_sku'] ?? null), 'Data produk Shopee tidak lengkap.');
+        $this->requireReadFields(is_array($base) && isset($base[0]['item_id'], $base[0]['item_name'], $base[0]['item_sku']));
+        $this->need(count($base) === 1 && $this->id($base[0]['item_id']) === $id
+            && is_string($base[0]['item_name']) && is_string($base[0]['item_sku']), 'Identitas produk Shopee tidak sesuai.');
         $base = $base[0];
         $result = ['base' => $base, 'tier_key' => 'tier_variation', 'tiers' => [], 'variants' => [], 'models' => []];
         if (($base['has_model'] ?? null) === false) {
@@ -354,11 +355,14 @@ class MobileVariantShopeeGateway
         $result['tier_key'] = $standard ? 'standardise_tier_variation' : 'tier_variation';
         $tiers = $detail[$result['tier_key']] ?? [];
         $models = $detail['model'] ?? null;
+        $this->requireReadFields(is_array($models) && ($models === [] || $tiers !== []));
         $this->need(is_array($tiers) && array_is_list($tiers) && count($tiers) <= 2
             && is_array($models) && array_is_list($models) && ($models === [] || $tiers !== []), 'Variasi produk Shopee tidak lengkap.');
         $result['tiers'] = $tiers;
         $names = [];
         foreach ($tiers as $tier) {
+            $this->requireReadFields(is_array($tier) && $this->tierName($tier, $standard) !== ''
+                && isset($tier[$standard ? 'variation_option_list' : 'option_list']));
             $name = $this->tierName($tier, $standard);
             $options = $tier[$standard ? 'variation_option_list' : 'option_list'] ?? null;
             $this->need($name !== '' && ! isset($names[$this->key($name)]) && is_array($options) && array_is_list($options),
@@ -366,6 +370,7 @@ class MobileVariantShopeeGateway
             $names[$this->key($name)] = true;
             $seen = [];
             foreach ($options as $option) {
+                $this->requireReadFields(is_array($option) && $this->optionName($option, $standard) !== '');
                 $value = $this->optionName($option, $standard);
                 $this->need($value !== '' && ! isset($seen[$this->key($value)]), 'Opsi variasi Shopee ambigu.');
                 $seen[$this->key($value)] = true;
@@ -373,7 +378,8 @@ class MobileVariantShopeeGateway
         }
         $combinations = [];
         foreach ($models as $model) {
-            $modelId = $this->id($model['model_id'] ?? null);
+            $this->requireReadFields(isset($model['model_id'], $model['model_sku'], $model['tier_index']));
+            $modelId = $this->id($model['model_id']);
             $index = $model['tier_index'] ?? null;
             $this->need(is_string($model['model_sku'] ?? null) && ! isset($result['models'][$modelId])
                 && is_array($index) && array_is_list($index) && count($index) === count($tiers), 'Identitas model Shopee ambigu.');
@@ -640,6 +646,13 @@ class MobileVariantShopeeGateway
             && (int) $id > 0 && (string) (int) $id === (string) $id, 'ID Shopee tidak valid.');
 
         return (string) $id;
+    }
+
+    private function requireReadFields(bool $present): void
+    {
+        if (! $present) {
+            throw new MobileVariantIncompleteRead('Data produk atau variasi Shopee tidak lengkap.');
+        }
     }
 
     private function need(bool $condition, string $message): void

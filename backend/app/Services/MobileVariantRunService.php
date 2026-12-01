@@ -277,6 +277,8 @@ class MobileVariantRunService
         }
         try {
             $verified = app(MobileVariantShopeeGateway::class)->verify($account, $plan);
+        } catch (MobileVariantIncompleteRead) {
+            return $this->snapshot($run);
         } catch (DomainException) {
             $lease->renew();
             return $this->finishGita($run, $state, $claim, 'blocked', 'Identitas atau kontrak varian Gita tidak sesuai.');
