@@ -15,6 +15,7 @@ class MobileVariantTiktokGatewayTest extends TestCase
     use RefreshDatabase;
 
     private bool $foreign = false;
+    private bool $slowSearch = false;
     private array $live;
     private array $review;
     private array $models;
@@ -45,6 +46,9 @@ class MobileVariantTiktokGatewayTest extends TestCase
         $this->tiers = [['name' => 'Color', 'option_list' => [['option' => 'Red'], ['option' => 'Blue', 'image' => ['image_url' => 'https://img.test/blue.jpg']], ['option' => 'Green']]]];
         Http::fake(function ($r) {
             $path = parse_url($r->url(), PHP_URL_PATH);
+            if ($this->slowSearch && $path === '/product/202502/products/search') {
+                $this->travel(181)->seconds();
+            }
             parse_str(parse_url($r->url(), PHP_URL_QUERY) ?? '', $q);
             if ($path === '/product/202502/products/search') { return Http::response(['code' => 0, 'data' => ['products' => $this->foreign ? [['id'=>'90'],['id'=>'91']] : [['id'=>'90']], 'next_page_token' => '']]); }
             if ($path === '/api/v2/product/get_item_base_info') { return Http::response(['error' => '', 'response' => ['item_list' => [['item_id' => 10, 'shop_id' => 11, 'item_status' => $this->sourceStatus, 'item_name' => 'Colors', 'description' => 'Original', 'image' => ['image_url_list' => ['https://img.test/main.jpg']]]]]]); }
@@ -84,6 +88,17 @@ class MobileVariantTiktokGatewayTest extends TestCase
     private function plan(bool $edit = false): array
     {
         return app(MobileVariantTiktokGateway::class)->prepare($this->draft(), ['account_key' => 'tiktok-agnishopbjm', 'shop_id' => '33', 'product_id' => '90', 'action' => $edit ? 'edit' : 'add', 'variant_id' => $edit ? '901' : null]);
+    }
+
+    public function test_expired_search_cannot_prove_a_missing_tiktok_parent(): void
+    {
+        $this->slowSearch = true;
+        $this->expectExceptionMessage(\App\Services\MobileVariantScanBudget::EXHAUSTED);
+        try {
+            app(MobileVariantTiktokGateway::class)->snapshot($this->draft(), new \App\Services\MobileVariantScanBudget());
+        } finally {
+            Http::assertNotSent(fn ($r) => str_contains($r->url(), '/product/202309/products/90'));
+        }
     }
 
     public function test_snapshot_proves_owner_and_existing_product(): void

@@ -53,7 +53,7 @@ class MobileVariantSourcePrepareTest extends TestCase
     {
         [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
         $gateway = $this->mock(MobileVariantShopeeGateway::class);
-        $gateway->shouldReceive('snapshot')->once()->with($agni, \Mockery::type('array'))
+        $gateway->shouldReceive('snapshot')->once()->with($agni, \Mockery::type('array'), \Mockery::type(\App\Services\MobileVariantScanBudget::class))
             ->andReturnUsing(function () use ($variants, $duringRead) {
                 if ($duringRead) {
                     $duringRead();
@@ -61,7 +61,7 @@ class MobileVariantSourcePrepareTest extends TestCase
                 return ['shop_id' => '1', 'product_id' => '11', 'product_name' => 'Fresh',
                     'variants' => $variants, 'sku_owners' => []];
             });
-        $gateway->shouldReceive('snapshot')->once()->with($gita, \Mockery::type('array'))
+        $gateway->shouldReceive('snapshot')->once()->with($gita, \Mockery::type('array'), \Mockery::type(\App\Services\MobileVariantScanBudget::class))
             ->andThrow($targetFailure ?? new DomainException('Ambiguous target'));
         $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->once()
             ->andReturn(['shop_id' => '3', 'product_id' => null, 'variants' => [], 'sku_owners' => []]);
@@ -99,6 +99,19 @@ class MobileVariantSourcePrepareTest extends TestCase
         $this->assertSame('blocked', $service->step($id)['status']);
         $this->assertSame('blocked', $service->step($id)['status']);
         $this->assertDatabaseCount('stock_master', 0);
+    }
+
+    public function test_expired_source_scan_is_persisted_and_cannot_open_stock_on_reload(): void
+    {
+        $id = $this->runDraft(['initial_stock' => 5]);
+        $this->snapshots([], fn () => $this->travel(181)->seconds());
+        $first = app(MobileVariantRunService::class)->step($id);
+        $this->assertSame('blocked', $first['phase']);
+        $this->assertStringContainsString('waktu', $first['accounts'][MobileVariantRunService::ACCOUNT_KEYS[0]]['reason']);
+        $this->assertSame($first, app(MobileVariantRunService::class)->show($id));
+        $this->assertSame($first, app(MobileVariantRunService::class)->step($id));
+        $this->assertDatabaseCount('stock_master', 0);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
     }
 
     public function test_edit_retains_mapped_stock_and_ledger(): void

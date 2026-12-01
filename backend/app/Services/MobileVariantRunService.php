@@ -158,20 +158,30 @@ class MobileVariantRunService
     private function preparePlan(array $draft): array
     {
         $snapshots = [];
+        $expired = [];
         foreach (self::ACCOUNT_KEYS as $key) {
+            $budget = new MobileVariantScanBudget();
             try {
                 $snapshots[$key] = $key === self::ACCOUNT_KEYS[2]
-                    ? app(MobileVariantTiktokGateway::class)->snapshot($draft)
-                    : app(MobileVariantShopeeGateway::class)->snapshot($key, $draft);
+                    ? app(MobileVariantTiktokGateway::class)->snapshot($draft, $budget)
+                    : app(MobileVariantShopeeGateway::class)->snapshot($key, $draft, $budget);
+                $budget->check();
             } catch (\DomainException|\RuntimeException|\Illuminate\Http\Client\HttpClientException $e) {
                 if ($e instanceof \Illuminate\Database\QueryException) {
                     throw $e;
                 }
                 $snapshots[$key] = [];
+                if ($budget->expired()) {
+                    $expired[] = $key;
+                }
             }
         }
 
         $plan = app(MobileVariantIdentity::class)->prepare($draft, $snapshots);
+        foreach ($expired as $key) {
+            $plan['accounts'][$key]['reason'] = MobileVariantScanBudget::EXHAUSTED;
+        }
+        $plan['source'] = $plan['accounts'][self::ACCOUNT_KEYS[0]];
         $plan['source_variant'] = $draft['operation'] === 'edit'
             ? collect($snapshots[self::ACCOUNT_KEYS[0]]['variants'] ?? [])
                 ->first(fn (array $variant) => (string) $variant['id'] === $draft['source_variant_id'])

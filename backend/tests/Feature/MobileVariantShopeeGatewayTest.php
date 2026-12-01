@@ -240,6 +240,17 @@ class MobileVariantShopeeGatewayTest extends TestCase
         }, link: false);
     }
 
+    public function test_expired_catalog_stops_before_requesting_another_status(): void
+    {
+        $gateway = $this->gateway('slow-page');
+        $this->expectExceptionMessage(\App\Services\MobileVariantScanBudget::EXHAUSTED);
+        try {
+            $gateway->snapshot('shopee-agnishopbjm', $this->draft(), new \App\Services\MobileVariantScanBudget());
+        } finally {
+            $this->assertCount(1, Http::recorded(fn (Request $r) => str_contains($r->url(), '/get_item_list')));
+        }
+    }
+
     public function test_snapshot_rejects_selected_tierless_gita_parent(): void
     {
         $this->withGitaListings(function () {
@@ -377,6 +388,9 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 ($this->changeReadback)($tiers, $models);
             }
             $catalog = ['item' => $mode === 'short' ? [] : [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false];
+            if ($mode === 'slow-page' && $kind === 'get_item_list') {
+                $this->travel(181)->seconds();
+            }
             if ($mode === 'paged' && $kind === 'get_item_list') {
                 $catalog = $query['offset'] === '0'
                     ? ['item' => [['item_id' => 201]], 'total_count' => 2, 'has_next_page' => true, 'next_offset' => 1]

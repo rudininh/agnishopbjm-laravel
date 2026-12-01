@@ -18,7 +18,7 @@ class MobileVariantTiktokGateway
         private MarketplaceStockMirrorTransport $transport,
     ) {}
 
-    public function snapshot(array $draft): array
+    public function snapshot(array $draft, ?MobileVariantScanBudget $budget = null): array
     {
         $shop = $this->variants->targetShop();
         $sourceId = $draft['source_product_id'];
@@ -33,6 +33,7 @@ class MobileVariantTiktokGateway
         $owners = $seen = $cursors = $matches = $titles = [];
         $cursor = $total = null;
         do {
+            $budget?->check();
             $page = $this->products->page($cursor);
             if ($page['total'] !== null) {
                 $this->need(ctype_digit((string) $page['total']) && ($total === null || $total === (int) $page['total']), 'Jumlah katalog TikTok berubah.');
@@ -42,6 +43,7 @@ class MobileVariantTiktokGateway
                 $this->need(! isset($seen[$id]), 'Produk TikTok berulang.');
                 $seen[$id] = true;
                 foreach ([false, true] as $review) {
+                    $budget?->check();
                     $p = $this->products->target($id, $review);
                     foreach ($p['skus'] as $sku) {
                         $owners[] = ['product_id' => $id, 'variant_id' => (string) $sku['id'], 'seller_sku' => $sku['seller_sku']];
@@ -61,6 +63,7 @@ class MobileVariantTiktokGateway
         $this->need(($total === null || $total === count($seen)) && ! array_diff($linked, $matches)
             && count($matches) <= 1 && ($matches || ! $titles), 'Relasi produk TikTok tidak pasti.');
         $id = array_values($matches)[0] ?? null;
+        $budget?->check();
         $rows = $id === null ? [] : $this->payload->retained($this->variants->target($id));
         $this->variants->assertTargetShop($shop);
         return ['shop_id' => $shop, 'product_id' => $id, 'sku_owners' => array_values(array_unique($owners, SORT_REGULAR)),

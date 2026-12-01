@@ -16,7 +16,7 @@ class MobileVariantShopeeGateway
 
     public function __construct(private MarketplaceStockMirrorTransport $transport) {}
 
-    public function snapshot(string $accountKey, array $draft): array
+    public function snapshot(string $accountKey, array $draft, ?MobileVariantScanBudget $budget = null): array
     {
         $this->channel($accountKey);
         $sourceId = $this->id($draft['source_product_id']);
@@ -24,7 +24,7 @@ class MobileVariantShopeeGateway
         $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
         $sourceRead = $accountKey === self::AGNI ? $read : $this->sourceRead($shop);
         $source = $this->product($sourceRead, $sourceId);
-        $catalog = $this->catalog($read);
+        $catalog = $this->catalog($read, $budget);
         $owners = [];
         $candidates = [];
         $selected = $accountKey === self::AGNI ? $source : null;
@@ -36,6 +36,7 @@ class MobileVariantShopeeGateway
         }
 
         foreach ($catalog as $rawId => $status) {
+            $budget?->check();
             $id = (string) $rawId;
             $product = $accountKey === self::AGNI && $id === $sourceId ? $source : $this->product($read, $id);
             $parentSku = trim($product['base']['item_sku']);
@@ -551,7 +552,7 @@ class MobileVariantShopeeGateway
         return [($location === '' ? [] : ['location_id' => $location]) + ['stock' => $stock]];
     }
 
-    private function catalog(Closure $read): array
+    private function catalog(Closure $read, ?MobileVariantScanBudget $budget): array
     {
         $catalog = [];
         foreach (self::STATUSES as $status) {
@@ -559,6 +560,7 @@ class MobileVariantShopeeGateway
             $total = null;
             $count = 0;
             do {
+                $budget?->check();
                 $page = $read('/api/v2/product/get_item_list', ['item_status' => $status, 'offset' => $offset, 'page_size' => 100]);
                 $more = $page['has_next_page'] ?? null;
                 $rows = $page['item'] ?? null;
