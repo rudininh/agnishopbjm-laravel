@@ -89,6 +89,9 @@ class MobileVariantShopeeGateway
             $this->need($this->gitaRelated($sourceId, $source, $product, $this->gitaLinks($sourceId)), 'Relasi produk Gita berubah.');
         }
         $this->need($modelId === null || isset($product['models'][$modelId]), 'Model Shopee yang dipilih tidak ditemukan.');
+        if ($accountKey === self::AGNI && $modelId !== null && array_key_exists('variant', $identity)) {
+            $this->need($product['variants'][$modelId] === $identity['variant'], 'Identitas model Agni berubah.');
+        }
         $existing = $product['models'][$modelId] ?? [];
         $sku = $draft['seller_sku'];
         $this->need(is_string($sku) && $sku !== '' && mb_strlen($sku) <= 100, 'SKU Shopee harus berisi 1 sampai 100 karakter.');

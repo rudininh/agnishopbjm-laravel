@@ -2,11 +2,16 @@
 
 namespace App\Services;
 
+use DomainException;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Http\Client\HttpClientException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use stdClass;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 class MobileVariantRunService
 {
@@ -90,7 +95,7 @@ class MobileVariantRunService
     {
         $current = $this->show($runId);
         $runId = $current['run_id'];
-        if (! in_array($current['phase'], ['prepare', 'stock_recording'], true)) {
+        if (! in_array($current['phase'], ['prepare', 'stock_recording', 'agni_submitting', 'agni_planning'], true)) {
             return $current;
         }
         $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
@@ -110,6 +115,9 @@ class MobileVariantRunService
                     return $this->snapshot($run);
                 }
                 $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                if (in_array($run->phase, ['agni_submitting', 'agni_planning'], true)) {
+                    return $this->advanceAgniPlan($run, $state, $lease, $claim);
+                }
                 if ($run->phase === 'prepare') {
                     $state['plan'] = $this->preparePlan($state['input']);
                 }
@@ -131,10 +139,11 @@ class MobileVariantRunService
                             $state['source_fingerprint'] = hash('sha256', json_encode($state['source_pin'], JSON_THROW_ON_ERROR));
                             $phase = 'stock_recording';
                         } else {
-                            $stocks->recordInitialStock($run->id, $plan);
+                            $stockId = $stocks->recordInitialStock($run->id, $plan);
+                            $state['agni_stock_qty'] = $this->lockedStockQuantity($stockId);
                             $phase = 'agni_submitting';
                         }
-                    } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+                    } catch (HttpExceptionInterface $e) {
                         if ($e->getStatusCode() !== 409) {
                             throw $e;
                         }
@@ -153,6 +162,116 @@ class MobileVariantRunService
         } finally {
             $claim->release();
         }
+    }
+
+    private function advanceAgniPlan(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
+    {
+        $draft = $state['input'];
+        $assetId = $draft['images']['agni'] ?? null;
+        $isUploadStep = $run->phase === 'agni_submitting' && $assetId !== null;
+        $message = null;
+        $next = [];
+        try {
+            $quantity = DB::transaction(fn () => $this->lockedStockQuantity((int) $run->stock_master_id));
+            $state['agni_stock_qty'] ??= $draft['initial_stock'] ?? $quantity;
+            $this->assertStockUnchanged($quantity, $state['agni_stock_qty']);
+
+            $gateway = app(MobileVariantShopeeGateway::class);
+            if ($isUploadStep) {
+                try {
+                    $bytes = $this->images->read($assetId, $run->request_key);
+                } catch (HttpExceptionInterface $e) {
+                    if ($e->getStatusCode() !== 404) {
+                        throw $e;
+                    }
+                    abort(409, 'Gambar varian Agni tidak tersedia. Pilih kembali gambar varian.');
+                }
+                $next['agni_image_id'] = $gateway->upload(self::ACCOUNT_KEYS[0], ['bytes' => $bytes]);
+            } else {
+                $identity = $this->revalidateAgniSource($gateway, $run, $state);
+                $plan = $gateway->prepare(self::ACCOUNT_KEYS[0], $draft + [
+                    'stock' => $quantity, 'image_id' => $state['agni_image_id'] ?? null,
+                ], $identity);
+                $next = [
+                    'agni_plan' => $plan, 'agni_kinds' => array_keys($plan['mutations']), 'agni_cursor' => 0,
+                    'agni_fingerprint' => hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR)),
+                ];
+            }
+        } catch (HttpExceptionInterface $e) {
+            if ($e->getStatusCode() !== 409) {
+                throw $e;
+            }
+            $message = $e->getMessage();
+        } catch (DomainException|\RuntimeException|HttpClientException $e) {
+            if ($e instanceof QueryException) {
+                throw $e;
+            }
+            $message = $isUploadStep
+                ? 'Gambar varian Agni gagal diunggah. Periksa gambar sebelum melanjutkan.'
+                : 'Data varian Agni tidak dapat dipastikan. Periksa kembali produk dan varian.';
+        }
+
+        $lease->renew();
+
+        return DB::transaction(function () use ($run, $state, $claim, $next, $isUploadStep, $message) {
+            $query = DB::table('mobile_variant_runs')->where('id', $run->id);
+            $locked = $query->lockForUpdate()->firstOrFail();
+            if ($locked->phase !== $run->phase || ! $claim->isOwnedByCurrentProcess()) {
+                return $this->snapshot($locked);
+            }
+            if ($message === null && ! $isUploadStep) {
+                try {
+                    $this->assertStockUnchanged($this->lockedStockQuantity((int) $locked->stock_master_id), $state['agni_stock_qty']);
+                } catch (HttpExceptionInterface $e) {
+                    $message = $e->getMessage();
+                }
+            }
+            if ($message === null) {
+                $state = array_replace($state, $next);
+                $phase = $isUploadStep ? 'agni_planning' : 'agni_mutating';
+            } else {
+                $phase = 'blocked';
+                $state['message'] = $message;
+                $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason'] = $message;
+                DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
+            }
+            $query->update(['phase' => $phase, 'status' => $message === null ? 'running' : 'blocked',
+                'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+
+            return $this->show($run->id);
+        }, 3);
+    }
+
+    private function revalidateAgniSource(MobileVariantShopeeGateway $gateway, stdClass $run, array $state): array
+    {
+        $key = self::ACCOUNT_KEYS[0];
+        $draft = $state['input'];
+        $budget = new MobileVariantScanBudget();
+        $snapshot = $gateway->snapshot($key, $draft, $budget);
+        $budget->check();
+        $fresh = app(MobileVariantIdentity::class)->prepare($draft, [$key => $snapshot]);
+        $variant = $draft['operation'] === 'edit'
+            ? collect($snapshot['variants'])->firstWhere('id', $draft['source_variant_id'])
+            : null;
+        $pin = $fresh['source'] + ['variant' => $variant];
+        abort_unless($pin === $state['source_pin']
+            && ($draft['operation'] === 'add' || $fresh['stock_master_id'] === (int) $run->stock_master_id),
+            409, 'Identitas sumber Agni berubah. Periksa kembali SKU dan pilihan variasi.');
+
+        return $pin;
+    }
+
+    private function lockedStockQuantity(int $stockId): int
+    {
+        $quantity = DB::table('stock_master')->where('id', $stockId)->lockForUpdate()->value('stock_qty');
+        abort_unless($quantity !== null && (int) $quantity >= 0, 409, 'Jumlah stok Stock Master tidak tersedia.');
+
+        return (int) $quantity;
+    }
+
+    private function assertStockUnchanged(int $quantity, int $expected): void
+    {
+        abort_unless($quantity === $expected, 409, 'Jumlah stok Stock Master berubah. Periksa kembali stok varian.');
     }
 
     private function preparePlan(array $draft): array
@@ -218,6 +337,8 @@ class MobileVariantRunService
             'message' => $state['message'] ?? match ($run->phase) {
                 'stock_recording' => 'Identitas varian telah diperiksa.',
                 'agni_submitting' => 'Stok varian siap.',
+                'agni_planning' => 'Gambar varian Agni telah diunggah.',
+                'agni_mutating' => 'Rencana perubahan varian Agni siap.',
                 default => 'Draf varian tersimpan.',
             },
         ];

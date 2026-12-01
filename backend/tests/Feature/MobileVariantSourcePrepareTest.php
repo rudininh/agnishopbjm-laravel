@@ -84,7 +84,7 @@ class MobileVariantSourcePrepareTest extends TestCase
         $this->assertDatabaseCount('stock_master', 0);
         $ready = $service->step($id);
         $this->assertSame('agni_submitting', $ready['phase']);
-        $this->assertSame($ready, $service->step($id));
+        $this->assertSame($ready, $service->show($id));
         $this->assertDatabaseHas('stock_master', ['id' => $ready['stock_master_id'], 'stock_qty' => $qty, 'product_name' => 'Fresh']);
         $this->assertDatabaseCount('stock_adjustments', $qty ? 1 : 0);
         $this->assertDatabaseCount('mobile_variant_attempts', 0);
