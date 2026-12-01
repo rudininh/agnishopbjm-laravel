@@ -181,6 +181,10 @@ class MobileVariantRunService
         $source = $state['plan']['source'];
         $draft = $state['input'];
         $gateway = app(MobileVariantShopeeGateway::class);
+        if (isset($state['gita_image_attempted_at']) && ! isset($state['gita_image_id'])) {
+            $lease->renew();
+            return $this->finishGita($run, $state, $claim, 'submitted_unverified', 'Hasil unggah gambar Gita belum terkonfirmasi.');
+        }
         try {
             abort_unless(($source['status'] ?? null) === 'verified' && $source['product_id'] === $draft['source_product_id']
                 && $state['source_pin']['product_id'] === $source['product_id']
@@ -208,14 +212,21 @@ class MobileVariantRunService
             $quantity = DB::transaction(fn () => $this->lockedStockQuantity((int) $run->stock_master_id));
             $asset = $draft['images']['gita'] ?? null;
             if ($asset !== null && ! isset($state['gita_image_id'])) {
-                abort_if(isset($state['gita_image_attempted_at']), 409, 'Hasil unggah gambar Gita belum terkonfirmasi.');
                 $bytes = $this->images->readForUpload($asset, $run->request_key);
                 $state['gita_image_attempted_at'] = now()->toISOString();
                 $lease->renew();
                 if (! $this->claimImageUpload($run, $state, $claim, 'gita') || ! $claim->isOwnedByCurrentProcess()) {
                     return $this->show($run->id);
                 }
-                $state['gita_image_id'] = $gateway->upload($account, ['bytes' => $bytes]);
+                try {
+                    $state['gita_image_id'] = $gateway->upload($account, ['bytes' => $bytes]);
+                } catch (DomainException|\RuntimeException|HttpClientException $e) {
+                    if ($e instanceof QueryException) {
+                        throw $e;
+                    }
+                    $lease->renew();
+                    return $this->finishGita($run, $state, $claim, 'submitted_unverified', 'Hasil unggah gambar Gita belum terkonfirmasi.');
+                }
                 $phase = 'gita_planning';
             } else {
                 $plan = $gateway->prepare($account, $draft + ['stock' => $quantity, 'image_id' => $state['gita_image_id'] ?? null], $identity);
@@ -266,7 +277,10 @@ class MobileVariantRunService
         }
         try {
             $verified = app(MobileVariantShopeeGateway::class)->verify($account, $plan);
-        } catch (DomainException|\RuntimeException|HttpClientException $e) {
+        } catch (DomainException) {
+            $lease->renew();
+            return $this->finishGita($run, $state, $claim, 'blocked', 'Identitas atau kontrak varian Gita tidak sesuai.');
+        } catch (\RuntimeException|HttpClientException $e) {
             if ($e instanceof QueryException) {
                 throw $e;
             }

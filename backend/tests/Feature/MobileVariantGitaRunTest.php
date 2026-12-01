@@ -17,9 +17,34 @@ use Tests\TestCase;
 
 class MobileVariantGitaRunTest extends TestCase
 {
+    public function test_final_contract_failure_hands_off_without_a_listing(): void
+    {
+        $this->artisan('migrate')->assertExitCode(0);
+        Http::preventStrayRequests();
+        $runner = app(MobileVariantRunService::class);
+        $draft = ['request_key' => (string) Str::uuid(), 'operation' => 'add', 'source_product_id' => '100',
+            'seller_sku' => 'NEW', 'prices' => ['agni' => 50], 'initial_stock' => 4,
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']]];
+        $id = $runner->start($draft)['run_id'];
+        [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
+        $plan = ['variant_id' => '402', 'product_id' => '400', 'seller_sku' => 'NEW'];
+        $state = ['plan' => ['accounts' => [$agni => ['status' => 'verified'], $gita => ['action' => 'edit']]],
+            'gita_plan' => $plan, 'gita_kinds' => [], 'gita_cursor' => 0,
+            'gita_fingerprint' => hash('sha256', json_encode($plan))];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'gita_mutating', 'state' => json_encode($state)]);
+        $gateway = $this->createMock(MobileVariantShopeeGateway::class);
+        $gateway->expects($this->once())->method('verify')->willThrowException(new \DomainException('Invalid model identity'));
+        $this->app->instance(MobileVariantShopeeGateway::class, $gateway);
+        $result = $runner->step($id);
+        $this->assertSame('tiktok_preparing', $result['phase']);
+        $this->assertSame('blocked', $result['accounts'][$gita]['status']);
+        $this->assertSame('verified', $result['accounts'][$agni]['status']);
+        $this->assertDatabaseCount('marketplace_listings', 0);
+    }
+
     public static function cases(): array
     {
-        return [['skip'], ['blocked'], ['add'], ['edit']];
+        return [['skip'], ['blocked'], ['add'], ['edit'], ['upload_timeout'], ['upload_interrupted']];
     }
 
     #[DataProvider('cases')]
@@ -34,13 +59,14 @@ class MobileVariantGitaRunTest extends TestCase
         $stock = DB::table('stock_master')->insertGetId(['stock_qty' => 7]);
         [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
         $variant = $action === 'edit' ? '402' : null;
+        $imageCase = in_array($action, ['upload_timeout', 'upload_interrupted'], true);
         $product = $action === 'skip' ? null : '400';
         $values = [['name' => 'Color', 'value' => 'Blue']];
         $draft = ['request_key' => (string) Str::uuid(), 'operation' => 'edit', 'source_product_id' => '100',
             'source_variant_id' => '202', 'seller_sku' => 'NEW', 'prices' => ['agni' => 50, 'gita' => 80],
             'variation_values' => $values];
         $runner = app(MobileVariantRunService::class);
-        if ($action === 'add') {
+        if ($action === 'add' || $imageCase) {
             Storage::fake('local');
             $image = UploadedFile::fake()->image('gita.png', 300, 300);
             $bytes = file_get_contents($image->getRealPath());
@@ -50,7 +76,7 @@ class MobileVariantGitaRunTest extends TestCase
         $source = ['account_key' => $agni, 'shop_id' => '11', 'product_id' => '100', 'variant_id' => '202',
             'action' => 'edit', 'status' => 'verified', 'seller_sku' => 'NEW'];
         $target = ['account_key' => $gita, 'shop_id' => '12', 'product_id' => $product, 'variant_id' => $variant,
-            'action' => $action === 'blocked' ? 'add' : $action, 'reason' => null];
+            'action' => ($action === 'blocked' || $imageCase) ? 'add' : $action, 'reason' => null];
         $pin = array_diff_key($source, ['status' => null, 'seller_sku' => null]) + ['variant' => ['seller_sku' => 'OLD']];
         foreach ([$source, ...($variant ? [$target] : [])] as $row) {
             DB::table('marketplace_listings')->insert(['account_key' => $row['account_key'], 'stock_master_id' => $stock,
@@ -59,12 +85,19 @@ class MobileVariantGitaRunTest extends TestCase
         }
         $state = ['input' => $draft, 'source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
             'plan' => ['source' => $source, 'source_variant' => $pin['variant'], 'accounts' => [$agni => $source, $gita => $target]]];
+        if ($action === 'upload_interrupted') {
+            $state['gita_image_attempted_at'] = now()->toISOString();
+        }
         DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'gita_preparing', 'stock_master_id' => $stock,
             'state' => json_encode($state)]);
         $gateway = $this->createMock(MobileVariantShopeeGateway::class);
         $this->app->instance(MobileVariantShopeeGateway::class, $gateway);
         $gateway->method('snapshot')->willReturn(['shop_id' => '12', 'product_id' => $action === 'blocked' ? '401' : $product,
             'sku_owners' => [], 'variants' => $variant ? [['id' => $variant, 'seller_sku' => 'OLD', 'variation_values' => $values]] : []]);
+        if ($imageCase) {
+            $gateway->expects($action === 'upload_timeout' ? $this->once() : $this->never())->method('upload')
+                ->willThrowException(new \Illuminate\Http\Client\ConnectionException('Timed out'));
+        }
         if (in_array($action, ['edit', 'add'], true)) {
             if ($action === 'add') {
                 $gateway->expects($this->once())->method('upload')->with($gita, ['bytes' => $bytes])->willReturn('gita-image');
@@ -98,8 +131,11 @@ class MobileVariantGitaRunTest extends TestCase
             }
         }
         $this->assertSame('tiktok_preparing', $result['phase']);
-        $this->assertSame(match ($action) {'skip' => 'skipped', 'blocked' => 'blocked', default => 'verified'}, $result['accounts'][$gita]['status']);
-        $this->assertSame(isset($kind), $sawUnknown);
+        $this->assertSame(match ($action) {'skip' => 'skipped', 'blocked' => 'blocked', 'upload_timeout', 'upload_interrupted' => 'submitted_unverified', default => 'verified'}, $result['accounts'][$gita]['status']);
+        $this->assertSame(isset($kind) || $imageCase, $sawUnknown);
+        if ($imageCase) {
+            $this->assertSame($result, $runner->show($id));
+        }
         $this->assertSame($source, $result['accounts'][$agni]);
         $this->assertDatabaseCount('mobile_variant_attempts', isset($kind) ? 1 : 0);
         $this->assertDatabaseCount('marketplace_listings', isset($kind) ? 2 : 1);
