@@ -19,7 +19,18 @@ use Tests\TestCase;
 
 class MobileVariantGitaRunTest extends TestCase
 {
-    public function test_incomplete_full_reads_retry_until_a_definitive_contract_failure(): void
+    public static function malformedReadbacks(): array
+    {
+        return [
+            'product identity' => [null],
+            'model list type' => [['tier_variation' => [], 'model' => 'invalid']],
+            'blank tier label' => [['tier_variation' => [['name' => '  ', 'option_list' => []]], 'model' => []]],
+            'blank option label' => [['tier_variation' => [['name' => 'Color', 'option_list' => [['option' => '  ']]]], 'model' => []]],
+        ];
+    }
+
+    #[DataProvider('malformedReadbacks')]
+    public function test_incomplete_full_reads_retry_until_a_definitive_contract_failure(?array $malformed): void
     {
         $this->artisan('migrate')->assertExitCode(0);
         Http::preventStrayRequests();
@@ -42,20 +53,26 @@ class MobileVariantGitaRunTest extends TestCase
         $this->app->instance(MarketplaceStockMirrorTransport::class, $transport);
         $base = ['item_id' => 400, 'item_name' => 'Catalog', 'item_sku' => '', 'has_model' => true];
         $payloads = [[], ['item_list' => [['item_id' => 400]]], ['item_list' => [$base]],
-            ['tier_variation' => []], ['item_list' => [array_replace($base, ['item_id' => 999])]]];
+            ['tier_variation' => []], ['item_list' => [$base]], ['tier_variation' => [['option_list' => []]], 'model' => []],
+            ['item_list' => [$base]], ['tier_variation' => [['name' => 'Color', 'option_list' => [[]]]], 'model' => []]];
+        $payloads[] = ['item_list' => [$malformed === null ? array_replace($base, ['item_id' => 999]) : $base]];
+        if ($malformed !== null) {
+            $payloads[] = $malformed;
+        }
         $paths = [];
         Http::fake(['https://gita.invalid/*' => function (Request $request) use (&$payloads, &$paths) {
             $this->assertSame('GET', $request->method());
             $paths[] = basename(parse_url($request->url(), PHP_URL_PATH));
             return Http::response(['error' => '', 'response' => array_shift($payloads)]);
         }]);
-        for ($i = 0; $i < 3; $i++) {
+        for ($i = 0; $i < 5; $i++) {
             $this->assertSame('gita_mutating', $runner->step($id)['phase']);
             $this->assertDatabaseCount('marketplace_listings', 0);
         }
         $result = $runner->step($id);
         $this->assertSame('tiktok_preparing', $result['phase']);
-        $this->assertSame(['get_item_base_info', 'get_item_base_info', 'get_item_base_info', 'get_model_list', 'get_item_base_info'], $paths);
+        $this->assertSame($malformed === null ? 9 : 10, count($paths));
+        $this->assertSame([], $payloads);
         $this->assertSame('blocked', $result['accounts'][$gita]['status']);
         $this->assertSame('verified', $result['accounts'][$agni]['status']);
         $this->assertDatabaseCount('marketplace_listings', 0);

@@ -355,14 +355,16 @@ class MobileVariantShopeeGateway
         $result['tier_key'] = $standard ? 'standardise_tier_variation' : 'tier_variation';
         $tiers = $detail[$result['tier_key']] ?? [];
         $models = $detail['model'] ?? null;
-        $this->requireReadFields(is_array($models) && ($models === [] || $tiers !== []));
+        $this->requireReadFields(array_key_exists('model', $detail)
+            && ($models === [] || array_key_exists($result['tier_key'], $detail)));
         $this->need(is_array($tiers) && array_is_list($tiers) && count($tiers) <= 2
             && is_array($models) && array_is_list($models) && ($models === [] || $tiers !== []), 'Variasi produk Shopee tidak lengkap.');
         $result['tiers'] = $tiers;
         $names = [];
         foreach ($tiers as $tier) {
-            $this->requireReadFields(is_array($tier) && $this->tierName($tier, $standard) !== ''
-                && isset($tier[$standard ? 'variation_option_list' : 'option_list']));
+            $this->need(is_array($tier), 'Definisi variasi Shopee tidak valid.');
+            $this->requireReadFields((array_key_exists('name', $tier) || ($standard && array_key_exists('variation_name', $tier)))
+                && array_key_exists($standard ? 'variation_option_list' : 'option_list', $tier));
             $name = $this->tierName($tier, $standard);
             $options = $tier[$standard ? 'variation_option_list' : 'option_list'] ?? null;
             $this->need($name !== '' && ! isset($names[$this->key($name)]) && is_array($options) && array_is_list($options),
@@ -370,7 +372,8 @@ class MobileVariantShopeeGateway
             $names[$this->key($name)] = true;
             $seen = [];
             foreach ($options as $option) {
-                $this->requireReadFields(is_array($option) && $this->optionName($option, $standard) !== '');
+                $this->need(is_array($option), 'Opsi variasi Shopee tidak valid.');
+                $this->requireReadFields(array_key_exists($standard ? 'variation_option_name' : 'option', $option));
                 $value = $this->optionName($option, $standard);
                 $this->need($value !== '' && ! isset($seen[$this->key($value)]), 'Opsi variasi Shopee ambigu.');
                 $seen[$this->key($value)] = true;
