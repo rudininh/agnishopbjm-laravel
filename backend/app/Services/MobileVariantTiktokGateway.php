@@ -139,8 +139,13 @@ class MobileVariantTiktokGateway
 
     public function upload(array $asset): string
     {
+        return ($this->prepareUpload($asset))();
+    }
+
+    public function prepareUpload(array $asset): Closure
+    {
         $this->need(is_string($asset['bytes'] ?? null) && $asset['bytes'] !== '', 'Data gambar TikTok tidak tersedia.');
-        return $this->transport->uploadTiktokImage($asset['bytes'], 'ATTRIBUTE_IMAGE', retry: false, expectedShopId: $asset['shop_id'] ?? null);
+        return $this->transport->prepareTiktokImageUpload($asset['bytes'], 'ATTRIBUTE_IMAGE', retry: false, expectedShopId: $asset['shop_id'] ?? null);
     }
 
     public function prepareSubmission(array $plan): Closure
@@ -171,7 +176,7 @@ class MobileVariantTiktokGateway
             $this->variants->assertTargetShop($plan['shop_id']);
             $id = $this->provenId($review, $plan);
             $status = $review['audit']['status'] ?? null;
-            if (in_array($status, ['REJECTED','FAILED'], true)) { return $result + ['status' => 'blocked']; }
+            if ($id !== null && in_array($status, ['REJECTED','FAILED'], true)) { return $result + ['status' => 'blocked']; }
             if ($id !== null && in_array($status, ['PENDING','AUDITING'], true)) {
                 return ['status' => 'under_review', 'variant_id' => $id, 'product_id' => $plan['product_id']];
             }

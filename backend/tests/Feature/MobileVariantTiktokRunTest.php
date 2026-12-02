@@ -30,6 +30,7 @@ class MobileVariantTiktokRunTest extends TestCase
     private bool $absent = false;
     private bool $timeout = false;
     private bool $uploadTimeout = false;
+    private ?array $uploadError = null;
     private string $sourceSku = 'BLUE';
     private string $imageBytes = '';
     private int $uploads = 0;
@@ -103,6 +104,9 @@ class MobileVariantTiktokRunTest extends TestCase
             $this->assertSame(0, DB::transactionLevel());
             $this->assertStringContainsString($this->imageBytes, $r->body());
             $this->assertArrayHasKey('tiktok_image_attempted_at', $this->state());
+            if ($this->uploadError !== null) {
+                return Http::response($this->uploadError, 400);
+            }
             return $this->uploadTimeout ? Http::failedConnection() : Http::response(['code' => 0, 'data' => ['uri' => 'blue-image']]);
         }
         if (str_ends_with($path, '/partial_edit')) {
@@ -241,6 +245,66 @@ class MobileVariantTiktokRunTest extends TestCase
         $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->id]);
         $this->assertDatabaseCount('mobile_variant_attempts', 0);
         $this->assertSame([], $this->sent);
+    }
+
+    public function test_upload_shop_changed_after_snapshot_blocks_without_marker(): void
+    {
+        $this->handoff(image: true);
+        DB::table('tiktok_shops')->insert(['shop_id' => '34', 'cipher' => 'other']);
+        DB::listen(function ($query) {
+            if (str_starts_with($query->sql, 'select') && str_contains($query->sql, 'mobile_variant_assets')) {
+                DB::table('tiktok_tokens')->update(['shop_id' => '34']);
+            }
+        });
+        $result = $this->step();
+        $this->assertSame('blocked', $result['accounts'][self::TIKTOK]['status']);
+        $this->assertArrayNotHasKey('tiktok_image_attempted_at', $this->state());
+        $this->assertSame(0, $this->uploads);
+        $this->assertDatabaseMissing('mobile_variant_guards', ['run_id' => $this->id]);
+    }
+
+    public static function uploadErrors(): array
+    {
+        return [
+            'explicit rejection' => [['code' => 12345, 'data' => []], 'blocked'],
+            'contradictory acceptance' => [['code' => 12345, 'data' => ['uri' => 'maybe-uploaded']], 'submitted_unverified'],
+            'malformed error code' => [['code' => true, 'data' => []], 'submitted_unverified'],
+            'noncanonical code' => [['code' => ' +12345', 'data' => []], 'submitted_unverified'],
+        ];
+    }
+
+    #[DataProvider('uploadErrors')]
+    public function test_upload_error_preserves_delivery_evidence(array $error, string $expected): void
+    {
+        $this->handoff(image: true);
+        $this->uploadError = $error;
+        $result = $this->step();
+        $this->assertSame($expected, $result['accounts'][self::TIKTOK]['status']);
+        $this->assertSame($result, $this->step());
+        $this->assertSame(1, $this->uploads);
+        $this->assertSame($expected === 'submitted_unverified', DB::table('mobile_variant_guards')->where('run_id', $this->id)->exists());
+    }
+
+    public function test_unrelated_rejection_after_timeout_requires_get_only_reconciliation(): void
+    {
+        $this->handoff();
+        $this->timeout = true;
+        $this->step();
+        $this->step();
+        $this->assertCount(1, $this->sent);
+        $this->requests = [];
+        $this->review['audit']['status'] = 'REJECTED';
+        $result = $this->step();
+        $this->assertSame('submitted_unverified', $result['accounts'][self::TIKTOK]['status']);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id, 'outcome' => 'submitted_unverified']);
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->id]);
+        $this->review['skus'] = $this->sent[0]['skus'];
+        $this->review['skus'][1]['id'] = '902';
+        $result = $this->step();
+        $this->assertSame('blocked', $result['accounts'][self::TIKTOK]['status']);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id, 'outcome' => 'rejected']);
+        $this->assertDatabaseMissing('mobile_variant_guards', ['run_id' => $this->id]);
+        $this->assertSame(['GET'], array_values(array_unique(array_column($this->requests, 0))));
     }
 
     public static function drifts(): array

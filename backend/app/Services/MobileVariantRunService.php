@@ -225,15 +225,19 @@ class MobileVariantRunService
             $asset = $draft['images'][$channel] ?? null;
             if ($asset !== null && ! isset($state[$imageKey])) {
                 $bytes = $this->images->readForUpload($asset, $run->request_key);
+                $upload = $tiktok
+                    ? $gateway->prepareUpload(['bytes' => $bytes, 'shop_id' => $identity['shop_id']])
+                    : fn () => $gateway->upload($account, ['bytes' => $bytes]);
                 $state[$marker] = now()->toISOString();
                 $lease->renew();
                 if (DB::transactionLevel() > 0 || ! $this->claimImageUpload($run, $state, $claim, $channel) || ! $claim->isOwnedByCurrentProcess()) {
                     return $this->show($run->id);
                 }
                 try {
-                    $state[$imageKey] = $tiktok
-                        ? $gateway->upload(['bytes' => $bytes, 'shop_id' => $identity['shop_id']])
-                        : $gateway->upload($account, ['bytes' => $bytes]);
+                    $state[$imageKey] = $upload();
+                } catch (StockHubTiktokProductRejected) {
+                    $lease->renew();
+                    return $finish($state, 'blocked', 'TikTok menolak gambar varian.');
                 } catch (DomainException|\RuntimeException|HttpClientException $e) {
                     if ($e instanceof QueryException) {
                         throw $e;

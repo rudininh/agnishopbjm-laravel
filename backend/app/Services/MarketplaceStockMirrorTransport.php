@@ -206,6 +206,11 @@ class MarketplaceStockMirrorTransport
 
     public function uploadTiktokImage(string $bytes, string $useCase, bool $retry = true, ?string $expectedShopId = null): string
     {
+        return ($this->prepareTiktokImageUpload($bytes, $useCase, $retry, $expectedShopId))();
+    }
+
+    public function prepareTiktokImageUpload(string $bytes, string $useCase, bool $retry, ?string $expectedShopId): \Closure
+    {
         try {
             $context = $this->context('tiktok-agnishopbjm', false, 6);
         } catch (\Throwable) {
@@ -230,18 +235,31 @@ class MarketplaceStockMirrorTransport
             } else {
                 $request->withoutRedirecting();
             }
-            $response = $request->attach('data', $bytes, 'product.jpg')
-                ->post(rtrim($config['api_host'], '/').$path.'?'.http_build_query($query), ['use_case' => $useCase]);
-            $json = $response->json();
+            $request->attach('data', $bytes, 'product.jpg');
+            $url = rtrim($config['api_host'], '/').$path.'?'.http_build_query($query);
         } catch (\Throwable) {
             throw new \DomainException('Upload gambar TikTok gagal. Periksa koneksi lalu coba kembali.');
         }
-        if (! $response->successful() || ! in_array($json['code'] ?? null, [0, '0'], true) || ! is_string($json['data']['uri'] ?? null) || $json['data']['uri'] === '') {
+        return function () use ($request, $url, $useCase, $retry): string {
+            try {
+                $response = $request->post($url, ['use_case' => $useCase]);
+                $json = $response->json();
+            } catch (\Throwable) {
+                throw new \DomainException('Upload gambar TikTok gagal. Periksa koneksi lalu coba kembali.');
+            }
+            if ($response->successful() && in_array($json['code'] ?? null, [0, '0'], true)
+                && is_string($json['data']['uri'] ?? null) && $json['data']['uri'] !== '') {
+                return $json['data']['uri'];
+            }
             $code = $json['code'] ?? null;
-            $code = is_int($code) || is_string($code) ? filter_var($code, FILTER_VALIDATE_INT) : false;
-            throw new \DomainException('Upload gambar TikTok gagal (HTTP '.$response->status().($code === false ? '' : ', kode '.$code).'). Periksa gambar dan akun lalu coba kembali.');
-        }
-        return $json['data']['uri'];
+            $code = is_int($code) || (is_string($code) && ctype_digit($code)) ? filter_var($code, FILTER_VALIDATE_INT) : false;
+            $message = 'Upload gambar TikTok gagal (HTTP '.$response->status().($code === false ? '' : ', kode '.$code).'). Periksa gambar dan akun lalu coba kembali.';
+            if (! $retry && ($response->successful() || $response->clientError()) && $code !== false && $code > 0
+                && (! isset($json['data']) || $json['data'] === [])) {
+                throw new StockHubTiktokProductRejected($message);
+            }
+            throw new \DomainException($message);
+        };
     }
 
     private function request(array $context, bool $shopee, string $method, string $path, array $query = [], ?array $body = null, bool $creation = false, int $timeout = 30, bool $variantEdit = false): array
