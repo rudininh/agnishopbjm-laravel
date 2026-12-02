@@ -204,12 +204,15 @@ class MarketplaceStockMirrorTransport
         return fn (array $body): array => $this->request($context, false, 'POST', '/product/202509/products/'.$targetId.'/partial_edit', [], $body, true, 8, true);
     }
 
-    public function uploadTiktokImage(string $bytes, string $useCase): string
+    public function uploadTiktokImage(string $bytes, string $useCase, bool $retry = true, ?string $expectedShopId = null): string
     {
         try {
             $context = $this->context('tiktok-agnishopbjm', false, 6);
         } catch (\Throwable) {
             throw new \DomainException('Otorisasi akun TikTok untuk gambar gagal. Periksa akun dan token lalu coba kembali.');
+        }
+        if ($expectedShopId !== null && $context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Akun toko TikTok untuk gambar berubah.');
         }
         try {
             $config = $context['config'];
@@ -220,10 +223,15 @@ class MarketplaceStockMirrorTransport
             foreach ($query as $key => $value) { $base .= $key.$value; }
             // TikTok multipart signatures exclude the multipart body.
             $query['sign'] = hash_hmac('sha256', $base.$config['app_secret'], $config['app_secret']);
-            $response = Http::timeout(12)->withHeaders(['x-tts-access-token' => $context['token']])
-                ->retry(3, 250, fn ($e) => $e instanceof ConnectionException || ($e instanceof RequestException
-                    && (in_array($e->response->status(), [408, 429], true) || $e->response->serverError())), throw: false)
-                ->attach('data', $bytes, 'product.jpg')->post(rtrim($config['api_host'], '/').$path.'?'.http_build_query($query), ['use_case' => $useCase]);
+            $request = Http::timeout(12)->withHeaders(['x-tts-access-token' => $context['token']]);
+            if ($retry) {
+                $request->retry(3, 250, fn ($e) => $e instanceof ConnectionException || ($e instanceof RequestException
+                    && (in_array($e->response->status(), [408, 429], true) || $e->response->serverError())), throw: false);
+            } else {
+                $request->withoutRedirecting();
+            }
+            $response = $request->attach('data', $bytes, 'product.jpg')
+                ->post(rtrim($config['api_host'], '/').$path.'?'.http_build_query($query), ['use_case' => $useCase]);
             $json = $response->json();
         } catch (\Throwable) {
             throw new \DomainException('Upload gambar TikTok gagal. Periksa koneksi lalu coba kembali.');

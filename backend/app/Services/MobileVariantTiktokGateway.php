@@ -23,6 +23,17 @@ class MobileVariantTiktokGateway
         $shop = $this->variants->targetShop();
         $sourceId = $draft['source_product_id'];
         $source = $this->variants->source($sourceId);
+        if (isset($draft['verified_source'])) {
+            $pin = $draft['verified_source'];
+            $variant = collect($source['variants'])->first(fn ($row) => $row['id'] === $pin['variant_id']);
+            $this->need($source['shop_id'] === $pin['shop_id'] && $variant !== null && $variant['seller_sku'] === $draft['seller_sku'],
+                'Identitas varian sumber Agni berubah.');
+            $values = array_column($variant['attributes'], 'value_name', 'name');
+            $expected = array_column($draft['variation_values'], 'value', 'name');
+            ksort($values, SORT_STRING);
+            ksort($expected, SORT_STRING);
+            $this->need($values === $expected, 'Pilihan variasi sumber Agni berubah.');
+        }
         $linked = DB::table('marketplace_listings as s')->join('marketplace_listings as t', 's.stock_master_id', '=', 't.stock_master_id')
             ->where('s.account_key', StockHubTiktokProductGateway::SOURCE)->where('s.remote_product_id', $sourceId)
             ->where('t.account_key', self::ACCOUNT)->pluck('t.remote_product_id')->all();
@@ -129,7 +140,7 @@ class MobileVariantTiktokGateway
     public function upload(array $asset): string
     {
         $this->need(is_string($asset['bytes'] ?? null) && $asset['bytes'] !== '', 'Data gambar TikTok tidak tersedia.');
-        return $this->transport->uploadTiktokImage($asset['bytes'], 'ATTRIBUTE_IMAGE');
+        return $this->transport->uploadTiktokImage($asset['bytes'], 'ATTRIBUTE_IMAGE', retry: false, expectedShopId: $asset['shop_id'] ?? null);
     }
 
     public function prepareSubmission(array $plan): Closure
