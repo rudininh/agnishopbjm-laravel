@@ -74,7 +74,7 @@ class MobileVariantStockMaster
                 DB::table('marketplace_listings')->insert($values + ['stock_master_id' => $id, 'account_key' => $account,
                     'channel' => 'shopee', 'remote_product_id' => $product, 'remote_variant_id' => $variant,
                     'remote_identity_hash' => hash('sha256', json_encode(['shopee', $product, $variant], JSON_THROW_ON_ERROR)),
-                    'is_active' => true, 'created_at' => now()]);
+                    'is_active' => DB::raw('TRUE'), 'created_at' => now()]);
             }
             $stock->update(['internal_sku' => $plan['seller_sku'], 'shopee_seller_sku' => $plan['seller_sku'],
                 'shopee_product_id' => $product, 'shopee_sku' => $variant, 'updated_at' => now()]);

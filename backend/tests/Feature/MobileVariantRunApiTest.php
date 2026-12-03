@@ -1,0 +1,230 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\User;
+use App\Services\MobileVariantRunService;
+use App\Services\MobileVariantShopeeGateway;
+use App\Services\MobileVariantTiktokGateway;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+class MobileVariantRunApiTest extends TestCase
+{
+    private const URL = '/api/mobile/variant-runs';
+    private const AGNI = 'shopee-agnishopbjm';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:',
+            'shopee_mass_upload.stb_control_url' => '']);
+        DB::purge('sqlite');
+        $this->artisan('migrate')->assertExitCode(0);
+        Schema::create('stock_master', function (Blueprint $table) {
+            $table->id();
+            $table->string('internal_sku');
+            $table->string('shopee_seller_sku')->nullable();
+            $table->string('product_name')->nullable();
+            $table->string('variant_name')->nullable();
+            $table->integer('stock_qty');
+            $table->timestamps();
+        });
+        Http::preventStrayRequests();
+    }
+
+    private function input(): array
+    {
+        return ['request_key' => (string) Str::uuid(), 'operation' => 'add', 'source_product_id' => '100',
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']], 'seller_sku' => 'BLUE',
+            'prices' => ['agni' => 50000], 'initial_stock' => 0];
+    }
+
+    private function mockCatalog(): void
+    {
+        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([]);
+        $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('snapshot')->andReturnUsing(
+            fn ($account) => ['shop_id' => '11', 'product_id' => $account === self::AGNI ? '100' : null,
+                'variants' => [], 'sku_owners' => [['product_id' => '200', 'variant_id' => '201', 'seller_sku' => 'BLUE']]],
+        );
+    }
+
+    private function state(string $id): array
+    {
+        return json_decode(DB::table('mobile_variant_runs')->where('id', $id)->value('state'), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    public function test_mutations_require_authentication_and_reject_identity_parameters(): void
+    {
+        $url = self::URL.'/'.Str::uuid();
+        foreach (['step', 'correct'] as $action) {
+            $this->postJson($url.'/'.$action)->assertUnauthorized();
+        }
+        $this->actingAs(User::factory()->create());
+        $url = self::URL.'/'.$this->postJson(self::URL, $this->input())->json('data.run_id');
+        $this->postJson($url.'/step', ['target_product_id' => '123'])->assertUnprocessable();
+        $this->postJson($url.'/correct', ['seller_sku' => 'RED'])->assertConflict();
+        Http::assertNothingSent();
+    }
+
+    public function test_correcting_declared_source_conflict_rechecks_catalog_and_preserves_request_replay(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $this->mockCatalog();
+        $draft = $this->input();
+        $id = $this->postJson(self::URL, $draft)->assertOk()->json('data.run_id');
+        $url = self::URL.'/'.$id;
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.required_fields', ['seller_sku']);
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);
+        foreach (['shop_id', 'account_key', 'source_product_id', 'target_product_id', 'prices', 'variation_values'] as $key) {
+            $this->postJson($url.'/correct', ['seller_sku' => 'RED', $key => '123'])->assertUnprocessable();
+        }
+        $this->postJson($url.'/correct', ['seller_sku' => ' '])->assertUnprocessable();
+        $this->postJson($url.'/correct', ['seller_sku' => 'RED'])->assertOk()
+            ->assertJsonPath('data.phase', 'prepare')->assertJsonPath('data.required_fields', []);
+        $this->assertSame(1, $this->state($id)['correction_revision']);
+        $this->postJson(self::URL, $draft)->assertOk()->assertJsonPath('data.run_id', $id);
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'stock_recording');
+        $this->assertSame('RED', $this->state($id)['plan']['seller_sku']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
+    public function test_status_projects_only_safe_fields_from_saved_runs(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $id = $this->postJson(self::URL, $this->input())->json('data.run_id');
+        $unsafe = 'raw marketplace failure https://invalid.test/photo?signature=private';
+        $state = $this->state($id);
+        $state['message'] = $unsafe;
+        $state['plan']['accounts'] = [self::AGNI => ['account_key' => self::AGNI, 'status' => 'blocked',
+            'action' => 'blocked', 'reason' => $unsafe, 'message' => $unsafe, 'shop_id' => $unsafe,
+            'token' => 'private', 'signed_url' => $unsafe], 'private' => ['reason' => $unsafe]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update([
+            'state' => json_encode($state), 'status' => 'private-status', 'phase' => 'private-phase',
+        ]);
+        foreach ([self::URL.'/'.$id, self::URL.'/source/100'] as $url) {
+            $response = $this->getJson($url)->assertOk()->assertJsonPath('data.accounts.'.self::AGNI.'.status', 'blocked');
+            $this->assertStringNotContainsString('private', $response->getContent());
+            $this->assertStringNotContainsString('raw marketplace', $response->getContent());
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_uncertain_attempt_cannot_be_corrected_and_only_explicit_step_checks_readback(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $id = $this->postJson(self::URL, $this->input())->json('data.run_id');
+        $url = self::URL.'/'.$id;
+        $plan = ['mutations' => ['update_price' => []]];
+        $state = $this->state($id) + ['agni_plan' => $plan, 'agni_fingerprint' => hash('sha256', json_encode($plan)),
+            'agni_cursor' => 0, 'agni_kinds' => ['update_price'], 'plan' => ['accounts' => [self::AGNI => ['action' => 'edit']]]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'agni_mutating', 'status' => 'running', 'state' => json_encode($state)]);
+        $gateway = $this->mock(MobileVariantShopeeGateway::class);
+        Http::fake(['test.invalid/*' => Http::response()]);
+        $gateway->shouldReceive('prepareSubmission')->once()->andReturn(function () {
+            Http::post('https://test.invalid/update');
+            throw new \RuntimeException('lost response');
+        });
+        $gateway->shouldReceive('verifyMutation')->twice()->andReturnUsing(function () {
+            Http::get('https://test.invalid/read');
+            return ['verified' => false];
+        });
+        $saved = $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.status', 'submitted_unverified')
+            ->assertJsonPath('data.accounts.'.self::AGNI.'.status', 'submitted_unverified')->json();
+        $this->getJson($url)->assertExactJson($saved);
+        $this->getJson(self::URL.'/source/100')->assertExactJson($saved);
+        $this->postJson($url.'/correct', ['seller_sku' => 'RED'])->assertConflict();
+        $this->postJson($url.'/step')->assertOk()->assertExactJson($saved);
+        $this->assertSame(['POST', 'GET', 'GET'], Http::recorded()->map(fn ($pair) => $pair[0]->method())->all());
+        $this->assertDatabaseCount('mobile_variant_attempts', 1);
+    }
+
+    public function test_missing_pre_upload_asset_can_be_replaced_for_its_own_channel(): void
+    {
+        $this->actingAs(User::factory()->create());
+        Storage::fake('local');
+        $this->mockCatalog();
+        $draft = $this->input();
+        $draft['seller_sku'] = 'RED';
+        $draft['initial_stock'] = 4;
+        $stage = fn () => $this->post('/api/mobile/variant-assets', ['request_key' => $draft['request_key'],
+            'image' => UploadedFile::fake()->image('red.png', 300, 300)], ['Accept' => 'application/json'])
+            ->assertCreated()->json('data.asset_id');
+        $asset = $stage();
+        $draft['images'] = ['agni' => $asset, 'gita' => null, 'tiktok' => null];
+        $id = $this->postJson(self::URL, $draft)->assertOk()->json('data.run_id');
+        $url = self::URL.'/'.$id;
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'stock_recording');
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'agni_submitting');
+        $this->travel(25)->hours();
+        $new = $stage();
+        Storage::disk('local')->assertExists('mobile-variant-assets/'.$asset);
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.required_fields', ['images.agni']);
+        $this->postJson($url.'/correct', ['images' => ['gita' => $new]])->assertUnprocessable();
+        $this->postJson($url.'/correct', ['images' => ['agni' => $asset]])->assertUnprocessable();
+        $this->postJson($url.'/correct', ['images' => ['agni' => $new]])->assertOk()->assertJsonPath('data.phase', 'agni_submitting');
+        $this->assertSame(['agni' => $new, 'gita' => null, 'tiktok' => null], $this->state($id)['input']['images']);
+        $stage();
+        Storage::disk('local')->assertMissing('mobile-variant-assets/'.$asset);
+        $this->postJson(self::URL, $draft)->assertOk()->assertJsonPath('data.run_id', $id);
+        $this->assertDatabaseCount('stock_adjustments', 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_tiktok_pending_review_requires_explicit_readback_to_link_and_release_guard(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        [$agni, $gita, $tiktok] = MobileVariantRunService::ACCOUNT_KEYS;
+        $url = self::URL.'/'.$id;
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $agni,
+            'channel' => 'shopee', 'remote_product_id' => '100', 'remote_variant_id' => '101',
+            'remote_identity_hash' => hash('sha256', 'fixture'), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        $pin = ['product_id' => '100', 'variant_id' => null, 'shop_id' => '11'];
+        $source = array_replace($pin, ['status' => 'verified', 'variant_id' => '101']);
+        $plan = ['product_id' => '200', 'variant_id' => null, 'stock' => 4, 'seller_sku' => 'BLUE'];
+        $state = $this->state($id) + ['source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'plan' => ['source' => $source, 'accounts' => [$agni => $source, $gita => ['status' => 'skipped'],
+                $tiktok => ['action' => 'add', 'status' => 'under_review']]],
+            'tiktok_plan' => $plan, 'tiktok_fingerprint' => hash('sha256', json_encode($plan))];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'tiktok_mutating', 'stock_master_id' => $stock,
+            'status' => 'under_review', 'state' => json_encode($state)]);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id, 'account_key' => $tiktok,
+            'mutation_kind' => 'partial_edit', 'sequence' => 1, 'attempted_at' => now(), 'outcome' => 'submitted_unverified']);
+        $gateway = $this->mock(MobileVariantTiktokGateway::class);
+        $gateway->shouldReceive('verify')->once()->andReturn(['status' => 'verified', 'product_id' => '200', 'variant_id' => '201']);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'under_review')
+            ->assertJsonPath('data.message', 'Perubahan varian sedang ditinjau TikTok.');
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.status', 'completed')
+            ->assertJsonPath('data.accounts.'.$tiktok.'.status', 'verified');
+        $this->getJson(self::URL.'/source/100')->assertExactJson(['data' => null]);
+        $this->assertDatabaseHas('marketplace_listings', ['account_key' => $tiktok, 'remote_variant_id' => '201']);
+    }
+
+    public function test_interrupted_image_upload_keeps_source_guard_and_never_offers_a_correction(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $state = $this->state($id);
+        $state['input']['images']['agni'] = (string) Str::uuid();
+        $state['agni_image_attempted_at'] = now()->toISOString();
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'agni_submitting', 'status' => 'running',
+            'state' => json_encode($state)]);
+        $url = self::URL.'/'.$id;
+        $saved = $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.status', 'submitted_unverified')
+            ->assertJsonPath('data.required_fields', [])->json();
+        $this->getJson(self::URL.'/source/100')->assertExactJson($saved);
+        $this->postJson($url.'/correct', ['images' => ['agni' => (string) Str::uuid()]])->assertConflict();
+        $this->postJson($url.'/step')->assertExactJson($saved);
+        $this->postJson(self::URL, $this->input())->assertConflict();
+        Http::assertNothingSent();
+    }
+}

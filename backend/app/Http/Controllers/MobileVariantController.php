@@ -48,6 +48,28 @@ class MobileVariantController extends Controller
         return response()->json(['data' => $this->service->show($runId)]);
     }
 
+    public function step(Request $request, string $runId): JsonResponse
+    {
+        abort_if($request->all() !== [], 422, 'Langkah varian tidak menerima parameter.');
+        try {
+            return response()->json(['data' => $this->service->step($runId)]);
+        } catch (\Symfony\Component\HttpKernel\Exception\NotFoundHttpException $exception) {
+            throw $exception;
+        } catch (\Throwable $exception) {
+            report($exception);
+            return response()->json(['message' => 'Langkah varian belum selesai. Periksa status proses.'], 503);
+        }
+    }
+
+    public function correct(Request $request, string $runId): JsonResponse
+    {
+        try {
+            return response()->json(['data' => $this->service->correct($runId, $request->all())]);
+        } catch (ValidationException) {
+            return response()->json(['message' => 'Nilai koreksi varian tidak valid.'], 422);
+        }
+    }
+
     public function source(string $productId): JsonResponse
     {
         return response()->json(['data' => $this->service->source($productId)]);
