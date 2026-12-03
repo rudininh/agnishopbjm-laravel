@@ -115,14 +115,6 @@ class MobileVariantRunService
             $resume = self::CORRECTION_PHASES[$field];
             $channel = str_starts_with($field, 'images.') ? substr($field, 7) : 'agni';
             $account = self::ACCOUNT_KEYS[array_search($channel, ['agni', 'gita', 'tiktok'], true)];
-            $attempts = DB::table('mobile_variant_attempts')->where('run_id', $runId);
-            abort_if($attempts->where(function ($q) use ($account) {
-                $q->where('account_key', $account)->orWhereNull('outcome')->orWhereNotIn('outcome', ['verified', 'rejected']);
-            })->exists(), 409, 'Pengiriman varian telah dimulai.');
-            foreach (['agni', 'gita', 'tiktok'] as $name) {
-                abort_if(isset($state[$name.'_image_attempted_at']) && ! isset($state[$name.'_image_id']),
-                    409, 'Hasil unggah gambar belum terkonfirmasi.');
-            }
             $draft = $state['input'];
             if (str_starts_with($field, 'images.')) {
                 abort_unless(array_keys($input) === ['images'] && is_array($input['images'])
@@ -149,8 +141,26 @@ class MobileVariantRunService
     private function correctionField(stdClass $run, array $state): ?string
     {
         $field = $state['correction']['field'] ?? null;
-        return $run->phase === 'blocked' && is_string($field) && isset(self::CORRECTION_PHASES[$field])
-            && self::CORRECTION_PHASES[$field] === ($state['correction']['resume'] ?? null) ? $field : null;
+        if ($run->phase !== 'blocked' || ! is_string($field) || ! isset(self::CORRECTION_PHASES[$field])
+            || self::CORRECTION_PHASES[$field] !== ($state['correction']['resume'] ?? null)) {
+            return null;
+        }
+        $account = match ($field) {
+            'images.gita' => self::ACCOUNT_KEYS[1], 'images.tiktok' => self::ACCOUNT_KEYS[2], default => self::ACCOUNT_KEYS[0],
+        };
+        return $this->canCorrectAccount($run->id, $state, $account) ? $field : null;
+    }
+
+    private function canCorrectAccount(string $runId, array $state, string $account): bool
+    {
+        foreach (['agni', 'gita', 'tiktok'] as $channel) {
+            if (isset($state[$channel.'_image_attempted_at']) && ! isset($state[$channel.'_image_id'])) {
+                return false;
+            }
+        }
+        return ! DB::table('mobile_variant_attempts')->where('run_id', $runId)
+            ->where(fn ($q) => $q->where('account_key', $account)->orWhereNull('outcome')->orWhereNotIn('outcome', ['verified', 'rejected']))
+            ->exists();
     }
 
     public function step(string $runId): array
@@ -298,9 +308,12 @@ class MobileVariantRunService
                     if ($e->getStatusCode() !== 404) {
                         throw $e;
                     }
+                    $lease->renew();
+                    if (! $this->canCorrectAccount($run->id, $state, $account)) {
+                        return $finish($state, 'blocked', "Gambar varian {$label} tidak tersedia.");
+                    }
                     $state['correction'] = ['field' => 'images.'.$channel, 'resume' => $channel.'_preparing'];
                     $state['plan']['accounts'][$account]['status'] = 'blocked';
-                    $lease->renew();
                     return $this->saveTarget($run, $state, $claim, 'blocked');
                 }
                 $upload = $tiktok
@@ -762,7 +775,14 @@ class MobileVariantRunService
                 if (! $this->claimImageUpload($run, $state, $claim) || ! $claim->isOwnedByCurrentProcess()) {
                     return $this->show($run->id);
                 }
-                $next['agni_image_id'] = $gateway->upload(self::ACCOUNT_KEYS[0], ['bytes' => $bytes]);
+                try {
+                    $next['agni_image_id'] = $gateway->upload(self::ACCOUNT_KEYS[0], ['bytes' => $bytes]);
+                } catch (DomainException|\RuntimeException|HttpClientException $e) {
+                    if ($e instanceof QueryException) {
+                        throw $e;
+                    }
+                    $message = self::AGNI_IMAGE_UNCONFIRMED;
+                }
             } else {
                 $identity = $this->revalidateAgniSource($gateway, $run, $state);
                 $plan = $gateway->prepare(self::ACCOUNT_KEYS[0], $draft + [
@@ -782,9 +802,11 @@ class MobileVariantRunService
             if ($e instanceof QueryException) {
                 throw $e;
             }
-            $message = $isUploadStep
-                ? self::AGNI_IMAGE_UNCONFIRMED
-                : 'Data varian Agni tidak dapat dipastikan. Periksa kembali produk dan varian.';
+            if ($isUploadStep && (! $e instanceof DomainException || $e instanceof MobileVariantIncompleteRead)) {
+                // No upload was claimed. An explicit step can repeat the catalog or local asset read.
+                return $this->show($run->id);
+            }
+            $message = 'Data varian Agni tidak dapat dipastikan. Periksa kembali produk dan varian.';
         }
 
         $lease->renew();

@@ -46,13 +46,16 @@ class MobileVariantRunApiTest extends TestCase
             'prices' => ['agni' => 50000], 'initial_stock' => 0];
     }
 
-    private function mockCatalog(): void
+    private function mockCatalog(?\Closure $onRead = null): void
     {
         $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([]);
-        $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('snapshot')->andReturnUsing(
-            fn ($account) => ['shop_id' => '11', 'product_id' => $account === self::AGNI ? '100' : null,
-                'variants' => [], 'sku_owners' => [['product_id' => '200', 'variant_id' => '201', 'seller_sku' => 'BLUE']]],
-        );
+        $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('snapshot')->andReturnUsing(function ($account) use ($onRead) {
+            if ($onRead) {
+                $onRead();
+            }
+            return ['shop_id' => '11', 'product_id' => $account === self::AGNI ? '100' : null,
+                'variants' => [], 'sku_owners' => [['product_id' => '200', 'variant_id' => '201', 'seller_sku' => 'BLUE']]];
+        });
     }
 
     private function state(string $id): array
@@ -149,7 +152,12 @@ class MobileVariantRunApiTest extends TestCase
     {
         $this->actingAs(User::factory()->create());
         Storage::fake('local');
-        $this->mockCatalog();
+        $corrected = false;
+        $this->mockCatalog(function () use (&$corrected) {
+            if ($corrected) {
+                Http::get('https://test.invalid/source');
+            }
+        });
         $draft = $this->input();
         $draft['seller_sku'] = 'RED';
         $draft['initial_stock'] = 4;
@@ -175,6 +183,76 @@ class MobileVariantRunApiTest extends TestCase
         $this->postJson(self::URL, $draft)->assertOk()->assertJsonPath('data.run_id', $id);
         $this->assertDatabaseCount('stock_adjustments', 1);
         Http::assertNothingSent();
+        $corrected = true;
+        $reads = $uploads = 0;
+        Http::fake(function ($request) use (&$reads, &$uploads) {
+            if ($request->method() === 'GET') {
+                if (++$reads === 1) {
+                    throw new \Illuminate\Http\Client\ConnectionException('Synthetic preflight timeout.');
+                }
+            } else {
+                ++$uploads;
+            }
+            return Http::response();
+        });
+        app(MobileVariantShopeeGateway::class)->shouldReceive('upload')->once()->andReturnUsing(function () {
+            Http::post('https://test.invalid/image');
+            return 'verified-image';
+        });
+        $retry = $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.status', 'running')
+            ->assertJsonPath('data.phase', 'agni_submitting')->json();
+        $this->getJson(self::URL.'/source/100')->assertExactJson($retry);
+        $this->assertArrayNotHasKey('agni_image_attempted_at', $this->state($id));
+        $this->assertSame([1, 0], [$reads, $uploads]);
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'agni_planning');
+        $this->assertSame([2, 1], [$reads, $uploads]);
+    }
+
+    public function test_uncertain_gita_upload_keeps_reconciliation_status_when_tiktok_image_expires(): void
+    {
+        $this->actingAs(User::factory()->create());
+        Storage::fake('local');
+        $draft = $this->input();
+        $asset = $this->post('/api/mobile/variant-assets', ['request_key' => $draft['request_key'],
+            'image' => UploadedFile::fake()->image('target.png', 300, 300)], ['Accept' => 'application/json'])
+            ->assertCreated()->json('data.asset_id');
+        $draft['images'] = ['gita' => $asset, 'tiktok' => $asset];
+        $id = $this->postJson(self::URL, $draft)->assertOk()->json('data.run_id');
+        $url = self::URL.'/'.$id;
+        [$agni, $gita, $tiktok] = MobileVariantRunService::ACCOUNT_KEYS;
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $agni,
+            'channel' => 'shopee', 'remote_product_id' => '100', 'remote_variant_id' => '101',
+            'remote_identity_hash' => hash('sha256', 'fixture'), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        $pin = ['product_id' => '100', 'variant_id' => null, 'shop_id' => '11'];
+        $source = array_replace($pin, ['status' => 'verified', 'variant_id' => '101']);
+        $target = ['shop_id' => '22', 'product_id' => '200', 'variant_id' => null, 'action' => 'add'];
+        $state = $this->state($id) + ['source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'plan' => ['source' => $source, 'accounts' => [$agni => $source, $gita => $target, $tiktok => $target]]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'gita_preparing', 'status' => 'running',
+            'stock_master_id' => $stock, 'state' => json_encode($state)]);
+        Http::fake(['test.invalid/*' => Http::response()]);
+        $snapshot = function () use ($target) {
+            Http::get('https://test.invalid/read');
+            return $target + ['variants' => [], 'sku_owners' => []];
+        };
+        $shopee = $this->mock(MobileVariantShopeeGateway::class);
+        $shopee->shouldReceive('snapshot')->once()->andReturnUsing($snapshot);
+        $shopee->shouldReceive('upload')->once()->andReturnUsing(function () {
+            Http::post('https://test.invalid/upload');
+            throw new \Illuminate\Http\Client\ConnectionException('Synthetic upload timeout.');
+        });
+        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->once()->andReturnUsing($snapshot);
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'tiktok_preparing')
+            ->assertJsonPath('data.accounts.'.$gita.'.status', 'submitted_unverified');
+        $this->travel(25)->hours();
+        $saved = $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.required_fields', [])
+            ->assertJsonPath('data.phase', 'awaiting_reconciliation')->assertJsonPath('data.status', 'submitted_unverified')
+            ->assertJsonPath('data.accounts.'.$tiktok.'.status', 'blocked')->json();
+        $this->getJson(self::URL.'/source/100')->assertExactJson($saved);
+        $this->postJson($url.'/correct', ['images' => ['tiktok' => $asset]])->assertConflict();
+        $this->postJson($url.'/step')->assertExactJson($saved);
+        $this->assertSame(['GET', 'POST', 'GET'], Http::recorded()->map(fn ($r) => $r[0]->method())->all());
     }
 
     public function test_tiktok_pending_review_requires_explicit_readback_to_link_and_release_guard(): void
