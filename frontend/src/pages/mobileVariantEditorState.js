@@ -2,6 +2,20 @@ import { shallowReactive } from 'vue'
 
 const TARGETS = ['gita', 'tiktok']
 const STORAGE_PREFIX = 'mobile-variant-editor:'
+const ASSET_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function isAssetId(value) {
+  return typeof value === 'string' && value.length === 36 && ASSET_ID.test(value)
+}
+
+function validateImages(payload, allowNull) {
+  if (!Object.hasOwn(payload, 'images')) return
+  const { images } = payload
+  if (!images || typeof images !== 'object' || Array.isArray(images)
+    || Object.values(images).some(id => !(allowNull && id === null) && !isAssetId(id))) {
+    throw new Error('Gambar varian harus memakai UUID aset unggahan.')
+  }
+}
 
 export function createVariantDraft(product, variant = null) {
   const price = Number(variant?.price ?? product.price ?? product.price_min ?? 0)
@@ -48,7 +62,9 @@ function generateRequestKey() {
 }
 
 export function createVariantRunner(api, storage) {
-  const state = shallowReactive({ run: null, busy: false, needsStatusCheck: false, requestKey: null })
+  const state = shallowReactive({
+    run: null, busy: false, needsStatusCheck: false, requestKey: null, canDiscardDraft: false,
+  })
   let productId = null
   let savedRunId = null
   let inFlight = null
@@ -68,6 +84,7 @@ export function createVariantRunner(api, storage) {
     savedRunId = typeof saved?.runId === 'string' ? saved.runId : null
     state.requestKey = typeof saved?.requestKey === 'string' ? saved.requestKey : null
     state.run = null
+    state.canDiscardDraft = false
     state.needsStatusCheck = Boolean(savedRunId || state.requestKey)
   }
 
@@ -146,8 +163,12 @@ export function createVariantRunner(api, storage) {
         selectProduct(payload.source_product_id)
         requireStatus()
         if (state.run) throw new Error('Selesaikan proses varian sebelum membuat draf baru.')
+        validateImages(payload, true)
+        const input = { ...payload }
+        if (input.operation === 'edit') delete input.initial_stock
+        state.canDiscardDraft = false
         return submit(async () => acceptRun((await api.start({
-          ...payload,
+          ...input,
           source_product_id: productId,
           request_key: requestKey(),
         })).data.data))
@@ -157,6 +178,7 @@ export function createVariantRunner(api, storage) {
       return serialise('resume', async () => {
         selectProduct(sourceId)
         state.needsStatusCheck = true
+        state.canDiscardDraft = false
         if (savedRunId) {
           try {
             const run = acceptRun((await api.show(savedRunId)).data.data)
@@ -173,6 +195,7 @@ export function createVariantRunner(api, storage) {
         } else {
           state.run = null
           savedRunId = null
+          state.canDiscardDraft = Boolean(state.requestKey)
           persist()
         }
         state.needsStatusCheck = false
@@ -188,6 +211,7 @@ export function createVariantRunner(api, storage) {
     correct(payload) {
       return serialise('correct', async () => {
         const runId = requireRun()
+        validateImages(payload, false)
         return submit(async () => acceptRun((await api.correct(runId, payload)).data.data))
       })
     },
@@ -203,17 +227,18 @@ export function createVariantRunner(api, storage) {
             ? await api.replacementAsset(state.run.run_id, image)
             : await api.upload(image, requestKey())
           const asset = result.data.data
-          if (!asset?.asset_id) throw new Error('Hasil unggahan foto varian tidak valid.')
+          if (!isAssetId(asset?.asset_id)) throw new Error('Hasil unggahan foto varian tidak valid.')
           return asset
         })
       })
     },
     reset() {
-      if (state.busy || state.needsStatusCheck || state.run?.required_fields?.length
-        || !['completed', 'partial', 'blocked'].includes(state.run?.status)) return false
+      if (state.busy || state.needsStatusCheck || state.run?.required_fields?.length) return false
+      if (state.run ? !['completed', 'partial', 'blocked'].includes(state.run.status) : !state.canDiscardDraft) return false
       savedRunId = null
       state.run = null
       state.requestKey = null
+      state.canDiscardDraft = false
       persist()
       return true
     },

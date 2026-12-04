@@ -5,6 +5,8 @@ import { createVariantDraft, createVariantRunner } from '../src/pages/mobileVari
 const product = { product_id: '9007199254741011', price_min: 15000 }
 const variant = { variant_id: '89', seller_sku: 'LAMA', price: '17000', stock: 23, image_url: '/cached/variant.jpg' }
 const run = { run_id: 'run-1', source_product_id: product.product_id, phase: 'prepare', status: 'draft', required_fields: [] }
+const preparedAsset = '67720947-e307-40ba-b2f7-0803ca668f8c'
+const replacementAsset = '9878cdd1-0433-4783-82dc-578dd931fdeb'
 const response = data => ({ data: { data } })
 
 function inMemoryStorage() {
@@ -80,7 +82,7 @@ test('reload reads a saved run with GET and persists only run identity', async (
       return response({ ...run, message: 'ready' })
     },
   }, storage)
-  await runner.start({ source_product_id: product.product_id, seller_sku: 'SKU', images: { agni: 'asset' } })
+  await runner.start({ source_product_id: product.product_id, seller_sku: 'SKU', images: { agni: preparedAsset } })
   assert.match(requestKey, /^[\da-f-]{36}$/)
   assert.deepEqual(storage.saved(), [{ runId: run.run_id, requestKey }])
   const calls = []
@@ -140,7 +142,7 @@ test('uploads before start with the draft key and replaces a corrective image us
     upload: async (uploaded, requestKey) => {
       assert.equal(uploaded, image)
       key = requestKey
-      return response({ asset_id: 'prepared' })
+      return response({ asset_id: preparedAsset })
     },
     start: async payload => {
       assert.equal(payload.request_key, key)
@@ -148,19 +150,19 @@ test('uploads before start with the draft key and replaces a corrective image us
     },
   }, storage)
   await runner.resume(product.product_id)
-  assert.deepEqual(await runner.upload(image), { asset_id: 'prepared' })
-  await runner.start({ source_product_id: product.product_id, images: { agni: 'prepared' } })
+  assert.deepEqual(await runner.upload(image), { asset_id: preparedAsset })
+  await runner.start({ source_product_id: product.product_id, images: { agni: preparedAsset } })
   const correction = { ...run, required_fields: ['images.agni'] }
   const fresh = createVariantRunner({
     source: async () => response(correction),
     replacementAsset: async (id, uploaded) => {
       assert.equal(id, run.run_id)
       assert.equal(uploaded, image)
-      return response({ asset_id: 'replacement' })
+      return response({ asset_id: replacementAsset })
     },
     correct: async (id, payload) => {
       assert.equal(id, run.run_id)
-      assert.deepEqual(payload, { images: { agni: 'replacement' } })
+      assert.deepEqual(payload, { images: { agni: replacementAsset } })
       return response(run)
     },
   }, inMemoryStorage())
@@ -168,4 +170,82 @@ test('uploads before start with the draft key and replaces a corrective image us
   assert.equal(fresh.state.requestKey, null)
   const asset = await fresh.upload(image)
   assert.equal(await fresh.correct({ images: { agni: asset.asset_id } }), run)
+})
+
+test('edit start omits the opening stock and preserves staged images', async () => {
+  let sent
+  const runner = createVariantRunner({
+    start: async payload => {
+      sent = payload
+      return response(run)
+    },
+  }, inMemoryStorage())
+  await runner.start({ operation: 'edit', source_product_id: product.product_id, initial_stock: null,
+    images: { agni: preparedAsset, gita: null } })
+  assert.equal(Object.hasOwn(sent, 'initial_stock'), false)
+  assert.deepEqual(sent.images, { agni: preparedAsset, gita: null })
+})
+
+test('start rejects a preview URL before issuing a mutation or generating a key', async () => {
+  const storage = inMemoryStorage()
+  let sent = false
+  const runner = createVariantRunner({
+    start: async () => {
+      sent = true
+      return response(run)
+    },
+  }, storage)
+  await assert.rejects(runner.start({ source_product_id: product.product_id, images: { agni: variant.image_url } }), /UUID/)
+  assert.equal(sent, false)
+  assert.deepEqual(storage.saved(), [])
+  assert.equal(runner.state.needsStatusCheck, false)
+})
+
+test('correct rejects any non-UUID replacement without issuing the POST', async () => {
+  let sent = false
+  const runner = createVariantRunner({
+    source: async () => response({ ...run, required_fields: ['images.agni'] }),
+    correct: async () => {
+      sent = true
+      return response(run)
+    },
+  }, inMemoryStorage())
+  await runner.resume(product.product_id)
+  for (const asset of [variant.image_url, null]) {
+    await assert.rejects(runner.correct({ images: { agni: asset } }), /UUID/)
+  }
+  assert.equal(sent, false)
+})
+
+test('upload rejects an invalid staged asset response', async () => {
+  const runner = createVariantRunner({
+    source: async () => response(null),
+    upload: async () => response({ asset_id: variant.image_url }),
+  }, inMemoryStorage())
+  await runner.resume(product.product_id)
+  await assert.rejects(runner.upload(new Blob(['image'])), /unggahan foto varian tidak valid/)
+})
+
+test('a successful empty recovery permits explicitly replacing a stale request key', async () => {
+  const storage = inMemoryStorage()
+  const keys = []
+  const runner = createVariantRunner({
+    source: async () => response(null),
+    start: async payload => {
+      keys.push(payload.request_key)
+      if (keys.length < 3) throw new Error('No start response')
+      return response(run)
+    },
+  }, storage)
+
+  await assert.rejects(runner.start({ source_product_id: product.product_id, seller_sku: 'ORIGINAL' }))
+  assert.equal(runner.reset(), false)
+  assert.equal(await runner.resume(product.product_id), null)
+  await assert.rejects(runner.start({ source_product_id: product.product_id, seller_sku: 'ORIGINAL' }))
+  assert.equal(keys[0], keys[1])
+  assert.equal(await runner.resume(product.product_id), null)
+  assert.equal(runner.reset(), true)
+  assert.deepEqual(storage.saved(), [])
+  assert.equal(await runner.start({ source_product_id: product.product_id, seller_sku: 'CHANGED' }), run)
+  assert.notEqual(keys[2], keys[1])
 })
