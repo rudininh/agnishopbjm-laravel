@@ -108,6 +108,39 @@ export const posService = {
   }
 }
 
+const mobileVariantRuns = '/mobile/variant-runs'
+const mobileVariantTimeout = { timeout: 90000 }
+
+export const mobileVariantService = {
+  start(payload) {
+    return api.post(mobileVariantRuns, payload, mobileVariantTimeout)
+  },
+  source(productId) {
+    return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}`)
+  },
+  show(runId) {
+    return api.get(`${mobileVariantRuns}/${encodeURIComponent(runId)}`)
+  },
+  step(runId) {
+    // Preparation can scan all three accounts with a three-minute budget each.
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/step`, undefined, { timeout: 600000 })
+  },
+  correct(runId, payload) {
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/correct`, payload, mobileVariantTimeout)
+  },
+  upload(image, requestKey) {
+    const form = new FormData()
+    form.append('image', image)
+    form.append('request_key', requestKey)
+    return api.postForm('/mobile/variant-assets', form, mobileVariantTimeout)
+  },
+  replacementAsset(runId, image) {
+    const form = new FormData()
+    form.append('image', image)
+    return api.postForm(`${mobileVariantRuns}/${encodeURIComponent(runId)}/assets`, form, mobileVariantTimeout)
+  },
+}
+
 export const omnichannelService = {
   startGitaProductCreation(payload) { return api.post('/marketplace/gita-product-creation/runs', payload, { timeout: 90000 }) },
   gitaProductCreationSource(id) { return api.get(`/marketplace/gita-product-creation/source/${id}`) },

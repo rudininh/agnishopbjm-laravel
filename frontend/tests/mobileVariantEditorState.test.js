@@ -1,0 +1,171 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createVariantDraft, createVariantRunner } from '../src/pages/mobileVariantEditorState.js'
+
+const product = { product_id: '9007199254741011', price_min: 15000 }
+const variant = { variant_id: '89', seller_sku: 'LAMA', price: '17000', stock: 23, image_url: '/cached/variant.jpg' }
+const run = { run_id: 'run-1', source_product_id: product.product_id, phase: 'prepare', status: 'draft', required_fields: [] }
+const response = data => ({ data: { data } })
+
+function inMemoryStorage() {
+  const entries = new Map()
+  return {
+    getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: key => entries.delete(key),
+    saved: () => [...entries.values()].map(value => JSON.parse(value)),
+  }
+}
+
+test('adds at zero stock and defaults both targets to the Agni price and photo', () => {
+  const draft = createVariantDraft(product)
+  assert.equal(draft.operation, 'add')
+  assert.equal(draft.initialStock, 0)
+  assert.deepEqual(draft.prices, { agni: 15000, gita: 15000, tiktok: 15000 })
+  draft.setPhoto('agni', 'photo-a')
+  assert.deepEqual(draft.photos, { agni: 'photo-a', gita: 'photo-a', tiktok: 'photo-a' })
+})
+
+test('keeps explicit destination overrides when Agni changes', () => {
+  const draft = createVariantDraft(product, variant)
+  assert.equal(draft.photos.tiktok, '/cached/variant.jpg')
+  draft.setPrice('gita', 17000)
+  draft.setPhoto('tiktok', null)
+  draft.setPrice('agni', 22000)
+  draft.setPhoto('agni', 'photo-b')
+  assert.deepEqual(draft.prices, { agni: 22000, gita: 17000, tiktok: 22000 })
+  assert.deepEqual(draft.photos, { agni: 'photo-b', gita: 'photo-b', tiktok: null })
+})
+
+test('edit retains the original SKU and omits editable stock', () => {
+  const draft = createVariantDraft(product, variant)
+  assert.equal(draft.operation, 'edit')
+  assert.equal(draft.productId, product.product_id)
+  assert.equal(draft.variantId, '89')
+  assert.equal(draft.sellerSku, 'LAMA')
+  draft.sellerSku = 'BARU'
+  assert.equal(draft.oldSellerSku, 'LAMA')
+  assert.equal(draft.initialStock, null)
+})
+
+test('coalesces duplicate steps and excludes a different action while the request is pending', async () => {
+  let finishStep
+  let stepCount = 0
+  const active = { ...run, phase: 'stock_recording', status: 'running' }
+  const runner = createVariantRunner({
+    source: async () => response(run),
+    step: () => {
+      stepCount++
+      return new Promise(resolve => { finishStep = resolve })
+    },
+    correct: () => assert.fail('Correction raced with step'),
+  }, inMemoryStorage())
+  await runner.resume(product.product_id)
+  const step = runner.step()
+  assert.equal(runner.step(), step)
+  await assert.rejects(runner.correct({ seller_sku: 'A' }))
+  assert.equal(runner.state.busy, true)
+  finishStep(response(active))
+  assert.equal(await step, active)
+  assert.equal(runner.state.busy, false)
+  assert.equal(stepCount, 1)
+})
+
+test('reload reads a saved run with GET and persists only run identity', async () => {
+  const storage = inMemoryStorage()
+  let requestKey
+  const runner = createVariantRunner({
+    start: async payload => {
+      requestKey = payload.request_key
+      return response({ ...run, message: 'ready' })
+    },
+  }, storage)
+  await runner.start({ source_product_id: product.product_id, seller_sku: 'SKU', images: { agni: 'asset' } })
+  assert.match(requestKey, /^[\da-f-]{36}$/)
+  assert.deepEqual(storage.saved(), [{ runId: run.run_id, requestKey }])
+  const calls = []
+  const fresh = createVariantRunner({
+    show: async id => {
+      calls.push(['GET run', id])
+      return response(run)
+    },
+    step: () => assert.fail('Reload posted a step'),
+  }, storage)
+  assert.equal(await fresh.resume(product.product_id), run)
+  assert.deepEqual(calls, [['GET run', run.run_id]])
+})
+
+test('uncertain step requires a status read and does not replay the POST', async () => {
+  const calls = []
+  const runner = createVariantRunner({
+    source: async () => response(run),
+    step: async () => {
+      calls.push('POST step')
+      throw new Error('timeout')
+    },
+    show: async () => {
+      calls.push('GET run')
+      return response({ ...run, status: 'submitted_unverified' })
+    },
+  }, inMemoryStorage())
+  await runner.resume(product.product_id)
+  await assert.rejects(runner.step(), /timeout/)
+  assert.equal(runner.state.needsStatusCheck, true)
+  await assert.rejects(runner.step())
+  assert.equal((await runner.resume(product.product_id)).status, 'submitted_unverified')
+  assert.deepEqual(calls, ['POST step', 'GET run'])
+})
+
+test('lost start response recovers via source GET without repeating start', async () => {
+  const storage = inMemoryStorage()
+  const producer = createVariantRunner({ start: async () => { throw new Error('connection lost') } }, storage)
+  await assert.rejects(producer.start({ source_product_id: product.product_id }))
+  assert.deepEqual(Object.keys(storage.saved()[0]), ['requestKey'])
+  const fresh = createVariantRunner({
+    source: async id => {
+      assert.equal(id, product.product_id)
+      return response(run)
+    },
+    start: () => assert.fail('Restarted creation on reload'),
+  }, storage)
+  assert.equal(await fresh.resume(product.product_id), run)
+})
+
+test('uploads before start with the draft key and replaces a corrective image using the run ID', async () => {
+  const image = new Blob(['image'], { type: 'image/jpeg' })
+  const storage = inMemoryStorage()
+  let key
+  const runner = createVariantRunner({
+    source: async () => response(null),
+    upload: async (uploaded, requestKey) => {
+      assert.equal(uploaded, image)
+      key = requestKey
+      return response({ asset_id: 'prepared' })
+    },
+    start: async payload => {
+      assert.equal(payload.request_key, key)
+      return response(run)
+    },
+  }, storage)
+  await runner.resume(product.product_id)
+  assert.deepEqual(await runner.upload(image), { asset_id: 'prepared' })
+  await runner.start({ source_product_id: product.product_id, images: { agni: 'prepared' } })
+  const correction = { ...run, required_fields: ['images.agni'] }
+  const fresh = createVariantRunner({
+    source: async () => response(correction),
+    replacementAsset: async (id, uploaded) => {
+      assert.equal(id, run.run_id)
+      assert.equal(uploaded, image)
+      return response({ asset_id: 'replacement' })
+    },
+    correct: async (id, payload) => {
+      assert.equal(id, run.run_id)
+      assert.deepEqual(payload, { images: { agni: 'replacement' } })
+      return response(run)
+    },
+  }, inMemoryStorage())
+  await fresh.resume(product.product_id)
+  assert.equal(fresh.state.requestKey, null)
+  const asset = await fresh.upload(image)
+  assert.equal(await fresh.correct({ images: { agni: asset.asset_id } }), run)
+})

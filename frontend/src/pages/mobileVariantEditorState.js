@@ -1,0 +1,221 @@
+import { shallowReactive } from 'vue'
+
+const TARGETS = ['gita', 'tiktok']
+const STORAGE_PREFIX = 'mobile-variant-editor:'
+
+export function createVariantDraft(product, variant = null) {
+  const price = Number(variant?.price ?? product.price ?? product.price_min ?? 0)
+  const photo = variant?.image_url ?? null
+  const priceOverrides = new Set()
+  const photoOverrides = new Set()
+
+  function setChannel(values, overrides, channel, value) {
+    values[channel] = value
+    if (channel === 'agni') {
+      for (const target of TARGETS) {
+        if (!overrides.has(target)) values[target] = value
+      }
+    } else {
+      overrides.add(channel)
+    }
+  }
+
+  return {
+    operation: variant ? 'edit' : 'add',
+    productId: product.product_id,
+    variantId: variant?.variant_id ?? null,
+    sellerSku: variant?.seller_sku ?? '',
+    oldSellerSku: variant?.seller_sku ?? '',
+    prices: { agni: price, gita: price, tiktok: price },
+    photos: { agni: photo, gita: photo, tiktok: photo },
+    initialStock: variant ? null : 0,
+    setPrice(channel, value) {
+      setChannel(this.prices, priceOverrides, channel, value)
+    },
+    setPhoto(channel, value) {
+      setChannel(this.photos, photoOverrides, channel, value)
+    },
+  }
+}
+
+function generateRequestKey() {
+  // getRandomValues is available on HTTP operator workstations as well as HTTPS.
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+
+export function createVariantRunner(api, storage) {
+  const state = shallowReactive({ run: null, busy: false, needsStatusCheck: false, requestKey: null })
+  let productId = null
+  let savedRunId = null
+  let inFlight = null
+  let action = null
+
+  function selectProduct(id) {
+    const sourceId = String(id ?? '').replace(/^0+(?=\d)/, '')
+    if (!/^\d+$/.test(sourceId)) throw new Error('Identitas produk Agni tidak valid.')
+    if (sourceId === productId) return
+    productId = sourceId
+    let saved
+    try {
+      saved = JSON.parse(storage?.getItem(STORAGE_PREFIX + productId) ?? 'null')
+    } catch {
+      // An unavailable store or invalid saved identity can be recovered by source GET.
+    }
+    savedRunId = typeof saved?.runId === 'string' ? saved.runId : null
+    state.requestKey = typeof saved?.requestKey === 'string' ? saved.requestKey : null
+    state.run = null
+    state.needsStatusCheck = Boolean(savedRunId || state.requestKey)
+  }
+
+  function persist() {
+    const identity = {}
+    if (savedRunId) identity.runId = savedRunId
+    if (state.requestKey) identity.requestKey = state.requestKey
+    try {
+      const key = STORAGE_PREFIX + productId
+      if (Object.keys(identity).length) storage?.setItem(key, JSON.stringify(identity))
+      else storage?.removeItem(key)
+    } catch {
+      // The server's source lookup can still recover an active run.
+    }
+  }
+
+  function requestKey() {
+    if (!state.requestKey) {
+      state.requestKey = generateRequestKey()
+      persist()
+    }
+    return state.requestKey
+  }
+
+  function acceptRun(run) {
+    if (!run?.run_id || String(run.source_product_id) !== productId) {
+      throw new Error('Status proses produk Agni tidak valid.')
+    }
+    state.run = run
+    savedRunId = run.run_id
+    persist()
+    return run
+  }
+
+  function serialise(name, work) {
+    if (inFlight) {
+      if (name === action && name === 'step') return inFlight
+      return Promise.reject(new Error('Tunggu permintaan varian yang sedang berjalan.'))
+    }
+
+    state.busy = true
+    action = name
+    inFlight = work().finally(() => {
+      inFlight = null
+      action = null
+      state.busy = false
+    })
+    return inFlight
+  }
+
+  async function submit(send) {
+    try {
+      return await send()
+    } catch (error) {
+      if (![400, 401, 403, 404, 413, 422, 429].includes(error.response?.status)) {
+        state.needsStatusCheck = true
+      }
+      throw error
+    }
+  }
+
+  function requireStatus() {
+    if (state.needsStatusCheck) throw new Error('Periksa status proses sebelum melanjutkan.')
+  }
+
+  function requireRun() {
+    requireStatus()
+    if (!state.run) throw new Error('Proses varian belum tersedia.')
+    return state.run.run_id
+  }
+
+  return {
+    state,
+    start(payload) {
+      return serialise('start', async () => {
+        selectProduct(payload.source_product_id)
+        requireStatus()
+        if (state.run) throw new Error('Selesaikan proses varian sebelum membuat draf baru.')
+        return submit(async () => acceptRun((await api.start({
+          ...payload,
+          source_product_id: productId,
+          request_key: requestKey(),
+        })).data.data))
+      })
+    },
+    resume(sourceId) {
+      return serialise('resume', async () => {
+        selectProduct(sourceId)
+        state.needsStatusCheck = true
+        if (savedRunId) {
+          try {
+            const run = acceptRun((await api.show(savedRunId)).data.data)
+            state.needsStatusCheck = false
+            return run
+          } catch (error) {
+            if (error.response?.status !== 404) throw error
+          }
+        }
+
+        const run = (await api.source(productId)).data.data
+        if (run !== null) {
+          acceptRun(run)
+        } else {
+          state.run = null
+          savedRunId = null
+          persist()
+        }
+        state.needsStatusCheck = false
+        return run
+      })
+    },
+    step() {
+      return serialise('step', async () => {
+        const runId = requireRun()
+        return submit(async () => acceptRun((await api.step(runId)).data.data))
+      })
+    },
+    correct(payload) {
+      return serialise('correct', async () => {
+        const runId = requireRun()
+        return submit(async () => acceptRun((await api.correct(runId, payload)).data.data))
+      })
+    },
+    upload(image) {
+      return serialise('upload', async () => {
+        requireStatus()
+        if (!productId) throw new Error('Pilih produk Agni sebelum mengunggah foto.')
+        if (state.run && !state.run.required_fields?.some(field => field.startsWith('images.'))) {
+          throw new Error('Proses ini tidak menunggu koreksi gambar.')
+        }
+        return submit(async () => {
+          const result = state.run
+            ? await api.replacementAsset(state.run.run_id, image)
+            : await api.upload(image, requestKey())
+          const asset = result.data.data
+          if (!asset?.asset_id) throw new Error('Hasil unggahan foto varian tidak valid.')
+          return asset
+        })
+      })
+    },
+    reset() {
+      if (state.busy || state.needsStatusCheck || state.run?.required_fields?.length
+        || !['completed', 'partial', 'blocked'].includes(state.run?.status)) return false
+      savedRunId = null
+      state.run = null
+      state.requestKey = null
+      persist()
+      return true
+    },
+  }
+}
