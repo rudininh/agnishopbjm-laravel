@@ -27,7 +27,7 @@
       </ol>
     </details>
 
-    <section class="stock-master-panel" aria-labelledby="stock-master-title">
+    <section class="stock-master-panel" :inert="!!selectedProductData" aria-labelledby="stock-master-title">
       <div class="stock-master-heading">
         <p class="stock-master-eyebrow">Sumber stok harian</p>
         <h2 id="stock-master-title">Stock Master</h2>
@@ -114,7 +114,7 @@
     </section>
 
     <!-- Search -->
-    <div class="search-section">
+    <div class="search-section" :inert="!!selectedProductData">
       <div class="search-box">
         <input 
           v-model="searchQuery" 
@@ -140,13 +140,14 @@
     </div>
 
     <!-- Products List -->
-    <div v-else class="products-list">
+    <div v-else class="products-list" :inert="!!selectedProductData">
       <button
         v-for="product in products" 
         :key="product.product_id"
         type="button"
         class="product-card"
-        @click="selectProduct(product)"
+        :data-product-id="product.product_id"
+        @click="selectProduct(product, $event.currentTarget)"
       >
         <div class="product-image">
           <img 
@@ -193,13 +194,17 @@
 
     <!-- Product Detail Modal -->
     <div v-if="selectedProductData" class="modal-backdrop" @click.self="closeModal">
-      <div class="modal-content">
+      <div ref="modal" class="modal-content" role="dialog" aria-modal="true" aria-labelledby="mobile-product-title" @keydown="modalKeys">
         <div class="modal-header">
-          <h2>{{ selectedProductData.product_name }}</h2>
-          <button @click="closeModal" class="close-btn">✕</button>
+          <h2 id="mobile-product-title">{{ selectedProductData.product_name }}</h2>
+          <button ref="closeButton" @click="closeModal" class="close-btn" aria-label="Tutup detail produk" :disabled="editorBusy || updating">✕</button>
         </div>
 
-        <div class="modal-body">
+        <div v-if="editorOpen" class="modal-body">
+          <MobileVariantEditor :product="selectedProductData" :variant="editingVariant" :runner="runner"
+            @busy="editorBusy = $event" @close="closeEditor" />
+        </div>
+        <div v-else class="modal-body">
           <!-- Product Image -->
           <div class="detail-image">
             <img 
@@ -227,6 +232,9 @@
 
           <!-- Variants List -->
           <div class="variants-section">
+            <button v-if="variantLocked || runner.state.run" type="button" ref="statusButton" class="btn-primary"
+              :disabled="runner.state.busy" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
+            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
             <h3>Varian Produk ({{ selectedProductData.variants.length }})</h3>
             <p v-if="!selectedProductData.variants.length" class="catalog-note">Produk Shopee Agni ini belum memiliki data varian yang dapat dibandingkan.</p>
             
@@ -254,6 +262,8 @@
                 </button>
               </div>
 
+              <button type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || updating || !!runner.state.run"
+                @click="openEditor(variant, $event.currentTarget)">Edit Varian</button>
               <div class="variant-marketplace-comparisons">
                 <div v-for="account in comparisonAccounts" :key="account.key" :class="['variant-comparison', variantComparison(variant, account.key).tone]">
                   <strong>{{ account.label }}</strong>
@@ -308,7 +318,7 @@
                   <div class="form-actions">
                     <button 
                       @click="updateVariant(variant)"
-                      :disabled="updating"
+                      :disabled="updating || variantLocked"
                       class="btn-primary"
                     >
                       {{ updating ? 'Menyimpan...' : '💾 Simpan' }}
@@ -337,7 +347,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, nextTick, shallowRef, onMounted } from 'vue'
+import MobileVariantEditor from '../components/MobileVariantEditor.vue'
+import { mobileVariantService } from '@/services'
+import { createVariantRunner } from './mobileVariantEditorState'
 import api from '@/services/api'
 import { createAdjustmentPayload, formatDeliveryState } from './mobileStockMasterState'
 import { destinationSummary, variantComparison } from './mobileCatalogComparisonState'
@@ -351,6 +364,20 @@ const successMessage = ref('')
 const searchQuery = ref('')
 const products = ref([])
 const selectedProductData = ref(null)
+const runner = shallowRef(null)
+const editorOpen = ref(false)
+const editingVariant = ref(null)
+const editorBusy = ref(false)
+const modal = ref(null)
+const closeButton = ref(null)
+const statusButton = ref(null)
+let detailLauncher
+let editorLauncher
+const variantLocked = computed(() => {
+  const state = runner.value?.state
+  return !!state && (state.busy || state.needsStatusCheck || state.canDiscardDraft || state.run?.required_fields?.length > 0
+    || (!!state.run && !['partial', 'completed', 'blocked'].includes(state.run.status)))
+})
 const expandedVariants = ref([])
 const editForm = reactive({})
 const stockMasterSearch = ref('')
@@ -505,7 +532,9 @@ const submitStockAdjustment = async () => {
   }
 }
 
-const selectProduct = async (product) => {
+const selectProduct = async (product, launcher) => {
+  if (loading.value || selectedProductData.value) return
+  detailLauncher = launcher
   try {
     loading.value = true
     const productId = product.product_id
@@ -517,6 +546,7 @@ const selectProduct = async (product) => {
     })
 
     if (response.data.success) {
+      runner.value = createVariantRunner(mobileVariantService, globalThis.localStorage)
       selectedProductData.value = response.data.data
       
       // Initialize edit form for all variants
@@ -528,6 +558,10 @@ const selectProduct = async (product) => {
       })
       
       expandedVariants.value = []
+      try { await runner.value.resume(productId) }
+      catch { /* The editor offers a GET-only status check when recovery fails. */ }
+      if (runner.value.state.run || variantLocked.value) openEditor(null)
+      else await nextTick(() => closeButton.value?.focus())
     } else {
       error.value = response.data.message || 'Gagal memuat detail produk'
     }
@@ -539,9 +573,49 @@ const selectProduct = async (product) => {
   }
 }
 
+function openEditor(variant, launcher) {
+  if (editorOpen.value || updating.value || runner.value.state.busy) return
+  editorLauncher = launcher
+  const savedId = runner.value.state.run?.source_variant_id
+  editingVariant.value = savedId ? selectedProductData.value.variants.find(row => String(row.variant_id) === String(savedId)) : variant
+  editorOpen.value = true
+}
+
+async function closeEditor() {
+  if (editorBusy.value) return
+  editorOpen.value = false
+  await nextTick()
+  const target = statusButton.value || (editingVariant.value
+    ? modal.value?.querySelector?.('[data-edit-id="' + editingVariant.value.variant_id + '"]')
+    : modal.value?.querySelector?.('[data-add-variant]'))
+  ;(target || closeButton.value || editorLauncher)?.focus()
+}
+
+function modalKeys(event) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    if (editorOpen.value) closeEditor()
+    else closeModal()
+  }
+  if (event.key !== 'Tab') return
+  const controls = [...modal.value.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled')]
+  const first = controls[0], last = controls.at(-1)
+  if ((event.shiftKey && document.activeElement === first) || (!event.shiftKey && document.activeElement === last)) {
+    event.preventDefault()
+    ;(event.shiftKey ? last : first)?.focus()
+  }
+}
+
 const closeModal = () => {
+  if (editorBusy.value || runner.value?.state.busy || updating.value) return
+  editorOpen.value = false
+  const productId = selectedProductData.value.product_id
   selectedProductData.value = null
   expandedVariants.value = []
+  nextTick(() => {
+    const target = globalThis.document?.querySelector?.('[data-product-id="' + productId + '"]')
+    ;(target || detailLauncher)?.focus()
+  })
 }
 
 const toggleVariant = (variantId) => {
@@ -554,6 +628,7 @@ const toggleVariant = (variantId) => {
 }
 
 const updateVariant = async (variant) => {
+  if (variantLocked.value || updating.value || editorOpen.value) return
   try {
     updating.value = true
     const formData = editForm[variant.variant_id]

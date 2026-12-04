@@ -18,7 +18,8 @@ export async function loadComponent(relativePath, services) {
   for (const [statement, binding, specifier] of matches) {
     let module
     if (specifier === 'vue') module = Vue
-    else if (specifier === '@/services') module = { omnichannelService: services }
+    else if (specifier === '@/services') module = { omnichannelService: services, mobileVariantService: services }
+    else if (specifier === '@/services/api') module = { default: services }
     else if (specifier.endsWith('OrphanVariantCleanup.vue')) module = { default: { render: () => null } }
     else {
       const target = specifier.startsWith('@/') ? new URL(`../src/${specifier.slice(2)}`, import.meta.url) : new URL(specifier, path)

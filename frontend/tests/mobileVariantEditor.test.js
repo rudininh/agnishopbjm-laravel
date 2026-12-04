@@ -1,0 +1,190 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { loadComponent, mount, tick } from './vueRendererSupport.js'
+
+const product = { product_id: '12', product_name: 'Kemeja', price_min: 12000, variants: [
+  { variant_id: '22', variant_name: 'Merah', seller_sku: 'K-M', price: 13000, stock: 9 },
+] }
+const response = data => ({ data: { data } })
+const run = (status, phase, extra = {}) => ({ run_id: 'saved', source_product_id: '12', operation: 'add',
+  phase, status, accounts: {}, required_fields: [], ...extra })
+const asset = '123e4567-e89b-12d3-a456-426614174000'
+async function detail(t, overrides = {}, detailProduct = product) {
+  const api = { get: async url => ({ data: { success: true, data: url.endsWith('detail') ? detailProduct : [detailProduct],
+    pagination: { current_page: 1, last_page: 1 } } }), source: async () => response(null), ...overrides }
+  const view = mount(await loadComponent('../src/pages/MobileProductManagement.vue', api), {})
+  t.after(() => view.app.unmount())
+  await tick()
+  const card = view.all().find(el => el.props.class === 'product-card')
+  await card.props.onClick({ currentTarget: card })
+  await tick()
+  return view
+}
+function click(view, label) {
+  const button = view.button(label)
+  assert.ok(button, 'missing button ' + label)
+  assert.ok(!button.props.disabled, 'disabled button ' + label)
+  return button.props.onClick({ currentTarget: button })
+}
+const field = (view, name) => view.all().find(el => el.type === 'input' && el.props.name === name)
+function fill(view, name, value) {
+  const el = field(view, name)
+  assert.ok(el, 'missing field ' + name)
+  if (el.props.onInput) el.props.onInput({ target: { value } })
+  else el.props['onUpdate:modelValue'](value)
+}
+const submit = view => view.all().find(el => el.type === 'form' && el.props.class === 'variant-form').props.onSubmit({ preventDefault() {} })
+
+test('adding a two-level variant submits zero stock, independent prices and uploaded photo IDs then steps serially', async t => {
+  let input
+  const calls = []
+  const view = await detail(t, {
+    source: async () => { calls.push('lookup'); return response(null) },
+    upload: async () => { calls.push('upload'); return response({ asset_id: asset }) },
+    start: async payload => { calls.push('start'); input = payload; return response(run('draft', 'prepare')) },
+    step: async () => { calls.push('step'); return response(run('completed', 'completed')) },
+  })
+  await click(view, 'Tambah Varian'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Biru')
+  await click(view, 'Tambah tingkat variasi'); await tick()
+  fill(view, 'tier-name-1', 'Ukuran'); fill(view, 'tier-value-1', 'M')
+  fill(view, 'seller_sku', 'K-BM')
+  fill(view, 'price-gita', '15000'); fill(view, 'price-agni', '14000')
+  const photo = field(view, 'image-agni')
+  await photo.props.onChange({ target: { files: [new Blob(['image'], { type: 'image/png' })] } }); await tick()
+  await submit(view); await tick()
+  assert.deepEqual(calls, ['lookup', 'upload', 'start', 'step'])
+  assert.deepEqual(input.variation_values, [{ name: 'Warna', value: 'Biru' }, { name: 'Ukuran', value: 'M' }])
+  assert.equal(input.initial_stock, 0)
+  assert.deepEqual(input.prices, { agni: 14000, gita: 15000, tiktok: 14000 })
+  assert.deepEqual(input.images, { agni: asset, gita: asset, tiktok: asset })
+  assert.equal(input.seller_sku, 'K-BM')
+})
+
+test('editing from the variant row retains identity and omits stock and unrequested measurements', async t => {
+  let input
+  const view = await detail(t, { start: async payload => { input = payload; return response(run('blocked', 'blocked')) } })
+  await click(view, 'Edit Varian'); await tick()
+  assert.match(view.text(view.root), /SKU lama.*K-M/)
+  assert.equal(field(view, 'initial_stock'), undefined)
+  assert.equal(field(view, 'sku_weight'), undefined)
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'seller_sku', 'NEW')
+  await submit(view); await tick()
+  assert.equal(input.source_variant_id, '22')
+  assert.equal(input.operation, 'edit')
+  assert.equal(Object.hasOwn(input, 'initial_stock'), false)
+  assert.equal(Object.hasOwn(input, 'images'), false)
+})
+
+test('opening a product with an uncertain run restores account outcomes and locks legacy price writes', async t => {
+  const calls = []
+  const saved = run('under_review', 'tiktok_mutating', { accounts: {
+    'shopee-agnishopbjm': { status: 'verified' }, 'shopee-gitacollectionbjm': { status: 'skipped', message: 'Produk tujuan tidak ditemukan.' },
+    'tiktok-agnishopbjm': { status: 'under_review' },
+  } })
+  const view = await detail(t, { source: async () => { calls.push('source'); return response(saved) },
+    show: async () => { calls.push('show'); return response(saved) },
+    step: async () => { calls.push('step'); return response(run('submitted_unverified', 'tiktok_mutating', {
+      accounts: { 'tiktok-agnishopbjm': { status: 'submitted_unverified' } },
+    })) } })
+  assert.deepEqual(calls, ['source'])
+  assert.match(view.text(view.root), /Terverifikasi/)
+  assert.match(view.text(view.root), /Dilewati/)
+  assert.match(view.text(view.root), /Menunggu peninjauan/)
+  assert.ok(!view.button('Tambah Varian') || view.button('Tambah Varian').props.disabled)
+  await click(view, 'Periksa status'); await tick()
+  assert.deepEqual(calls, ['source', 'show', 'step'])
+  assert.match(view.text(view.root), /Hasil belum pasti/)
+})
+
+test('a recovered correction uploads only the offered account image before continuing', async t => {
+  let corrected
+  const view = await detail(t, { source: async () => response(run('blocked', 'blocked', { required_fields: ['images.gita'],
+    accounts: { 'shopee-gitacollectionbjm': { status: 'blocked' } } })),
+    replacementAsset: async id => { assert.equal(id, 'saved'); return response({ asset_id: asset }) },
+    correct: async (id, data) => { corrected = data; return response(run('partial', 'completed')) } })
+  assert.match(view.text(view.root), /Perlu tindakan/)
+  assert.equal(field(view, 'image-agni'), undefined)
+  await field(view, 'image-gita').props.onChange({ target: { files: [new Blob(['img'], { type: 'image/png' })] } }); await tick()
+  await submit(view); await tick()
+  assert.deepEqual(corrected, { images: { gita: asset } })
+})
+
+test('SKU measurements appear only when the product contract requests them', async t => {
+  let input
+  const view = await detail(t, { start: async payload => { input = payload; return response(run('blocked', 'blocked')) } },
+    { ...product, required_fields: ['sku_weight', 'sku_dimensions'] })
+  await click(view, 'Tambah Varian'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Kuning'); fill(view, 'seller_sku', 'SKU')
+  fill(view, 'sku_weight', '125'); fill(view, 'length', '12'); fill(view, 'width', '9'); fill(view, 'height', '4')
+  await submit(view); await tick()
+  assert.deepEqual(input.sku_weight, { value: '125', unit: 'GRAM' })
+  assert.deepEqual(input.sku_dimensions, { length: '12', width: '9', height: '4', unit: 'CENTIMETER' })
+})
+
+
+test('one save finishes consecutive successful Shopee mutations within a single phase', async t => {
+  let steps = 0
+  const view = await detail(t, { start: async () => response(run('running', 'agni_mutating')),
+    step: async () => response(++steps < 3 ? run('running', 'agni_mutating') : run('completed', 'completed')) })
+  await click(view, 'Edit Varian'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  await submit(view); await tick()
+  assert.equal(steps, 3)
+  assert.ok(view.button('Selesai'))
+})
+
+test('a correction requires a replacement upload even when the expired draft photo was staged in this tab', async t => {
+  let writes = 0
+  const view = await detail(t, {
+    upload: async () => response({ asset_id: asset }),
+    start: async () => response(run('blocked', 'blocked', { required_fields: ['images.gita'] })),
+    correct: async () => { writes++; return response(run('completed', 'completed')) },
+  })
+  await click(view, 'Edit Varian'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  await field(view, 'image-agni').props.onChange({ target: { files: [new Blob(['img'], { type: 'image/png' })] } }); await tick()
+  await submit(view); await tick()
+  await submit(view); await tick()
+  assert.equal(writes, 0)
+  assert.match(view.text(view.root), /Unggah foto pengganti/)
+})
+
+test('an uncertain start requires GET recovery and an explicit stale draft reset clears staged IDs', async t => {
+  let lookups = 0
+  const inputs = []
+  const view = await detail(t, {
+    source: async () => { lookups++; return response(null) },
+    upload: async () => response({ asset_id: asset }),
+    start: async payload => {
+      inputs.push(payload)
+      if (inputs.length === 1) throw new Error('Offline')
+      return response(run('completed', 'completed'))
+    },
+  })
+  await click(view, 'Edit Varian'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  await field(view, 'image-agni').props.onChange({ target: { files: [new Blob(['img'], { type: 'image/png' })] } }); await tick()
+  await submit(view); await tick()
+  await click(view, 'Periksa status'); await tick()
+  assert.equal(lookups, 2); assert.equal(inputs.length, 1)
+  await click(view, 'Buang draf lama'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  await submit(view); await tick()
+  assert.notEqual(inputs[1].request_key, inputs[0].request_key)
+  assert.equal(Object.hasOwn(inputs[1], 'images'), false)
+})
+
+test('closing the status panel keeps the legacy price button disabled for an active run', async t => {
+  let writes = 0
+  const view = await detail(t, { source: async () => response(run('running', 'prepare')), post: () => { writes++ } })
+  await click(view, 'Tutup editor'); await tick()
+  assert.equal(view.button('Edit Varian').props.disabled, true)
+  view.all().find(el => el.props.class === 'variant-header').props.onClick()
+  await tick()
+  const price = view.all().find(el => el.type === 'button' && view.text(el).includes('Simpan'))
+  assert.equal(price.props.disabled, true)
+  await price.props.onClick()
+  assert.equal(writes, 0)
+})
