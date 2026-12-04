@@ -428,9 +428,14 @@ class MobileVariantRunService
             // A worker can stop after durable proof but before linking. Confirm that proof is still current.
             if ($previous->outcome === 'verified') {
                 $fresh = $verify();
-                if (($fresh['status'] ?? null) !== 'verified' || $fresh['variant_id'] !== ($result['result']['variant_id'] ?? null)) {
-                    $result = ['outcome' => 'submitted_unverified', 'result' => $fresh];
-                }
+                $stored = $result['result'];
+                $sameVariant = isset($fresh['variant_id'], $stored['variant_id'], $fresh['product_id'])
+                    && $fresh['variant_id'] === $stored['variant_id'] && $fresh['product_id'] === $plan['product_id']
+                    && $fresh['product_id'] === ($stored['product_id'] ?? null);
+                $outcome = match ($sameVariant ? ($fresh['status'] ?? null) : null) {
+                    'verified' => 'verified', 'blocked' => 'rejected', default => 'submitted_unverified',
+                };
+                $result = ['outcome' => $outcome, 'result' => $sameVariant ? $fresh : []];
             }
         } else {
             $result = $attempts->dispatch($run->id, $account, 'partial_edit', 1,
@@ -463,7 +468,9 @@ class MobileVariantRunService
         }
         if ($result['outcome'] !== 'verified') {
             $state['plan']['accounts'][$account]['reason_code'] = $result['outcome'] === 'rejected' ? 'marketplace_rejected' : 'preflight_blocked';
-            return $this->finishTiktok($run, $state, $claim, 'blocked', 'Perubahan varian TikTok tidak dapat diterapkan.');
+            $newRejection = $result['outcome'] === 'rejected' && $previous?->outcome === 'verified' ? $proof : null;
+            return $this->finishTiktok($run, $state, $claim, 'blocked', 'Perubahan varian TikTok tidak dapat diterapkan.',
+                rejectedReadback: $newRejection);
         }
         $variant = $proof['variant_id'] ?? null;
         if (($proof['product_id'] ?? null) !== $plan['product_id'] || ! is_string($variant) || ! ctype_digit($variant)
@@ -487,13 +494,19 @@ class MobileVariantRunService
         }
     }
 
-    private function finishTiktok(stdClass $run, array $state, Lock $claim, string $status, string $message, ?string $retryPhase = null): array
+    private function finishTiktok(stdClass $run, array $state, Lock $claim, string $status, string $message,
+        ?string $retryPhase = null, ?array $rejectedReadback = null): array
     {
-        return DB::transaction(function () use ($run, $state, $claim, $status, $message, $retryPhase) {
+        return DB::transaction(function () use ($run, $state, $claim, $status, $message, $retryPhase, $rejectedReadback) {
             $query = DB::table('mobile_variant_runs')->where('id', $run->id);
             $locked = $query->lockForUpdate()->firstOrFail();
             if ($locked->phase !== $run->phase || ! $claim->isOwnedByCurrentProcess()) {
                 return $this->snapshot($locked);
+            }
+            if ($rejectedReadback !== null) {
+                DB::table('mobile_variant_attempts')->where(['run_id' => $run->id, 'account_key' => self::ACCOUNT_KEYS[2],
+                    'mutation_kind' => 'partial_edit', 'sequence' => 1, 'outcome' => 'verified'])
+                    ->update(['outcome' => 'rejected', 'result' => json_encode($rejectedReadback, JSON_THROW_ON_ERROR)]);
             }
             $accounts = &$state['plan']['accounts'];
             $accounts[self::ACCOUNT_KEYS[2]]['status'] = $status;

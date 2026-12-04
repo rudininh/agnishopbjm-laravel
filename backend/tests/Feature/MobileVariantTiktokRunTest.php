@@ -3,7 +3,9 @@
 namespace Tests\Feature;
 
 use App\Services\MobileVariantImages;
+use App\Services\MobileVariantAttemptService;
 use App\Services\MobileVariantRunService;
+use App\Services\MobileVariantTiktokGateway;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\Request;
 use Illuminate\Http\UploadedFile;
@@ -307,6 +309,50 @@ class MobileVariantTiktokRunTest extends TestCase
         $this->assertSame('blocked', $result['accounts'][self::TIKTOK]['status']);
         $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id, 'outcome' => 'rejected']);
         $this->assertDatabaseMissing('mobile_variant_guards', ['run_id' => $this->id]);
+        $this->assertSame(['GET'], array_values(array_unique(array_column($this->requests, 0))));
+    }
+
+    public static function laterAuditRejections(): array
+    {
+        return [['REJECTED'], ['FAILED']];
+    }
+
+    #[DataProvider('laterAuditRejections')]
+    public function test_verified_attempt_recovers_a_later_rejection_for_the_same_variant(string $audit): void
+    {
+        $this->handoff();
+        $this->step();
+        $this->step();
+        $this->assertCount(1, $this->sent);
+        $this->review['skus'] = $this->sent[0]['skus'];
+        $this->review['skus'][1]['id'] = '902';
+        $this->live = $this->review;
+
+        // Persist the first proof at the attempt boundary, before the worker can link the listing.
+        $plan = $this->state()['tiktok_plan'];
+        $attempt = app(MobileVariantAttemptService::class)->reconcile($this->id, self::TIKTOK, 'partial_edit', 1,
+            fn () => app(MobileVariantTiktokGateway::class)->verify($plan));
+        $this->assertSame('verified', $attempt['outcome']);
+        $this->assertSame('902', $attempt['result']['variant_id']);
+
+        $this->requests = [];
+        $this->review['audit']['status'] = $audit;
+        $this->review['skus'][1]['id'] = '903';
+        $this->assertSame('submitted_unverified', $this->step()['accounts'][self::TIKTOK]['status']);
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->id]);
+
+        $this->review['skus'][1]['id'] = '902';
+        $settled = $this->step();
+        $this->assertSame('partial', $settled['status']);
+        $this->assertSame('blocked', $settled['accounts'][self::TIKTOK]['status']);
+        $this->assertSame('marketplace_rejected', $settled['accounts'][self::TIKTOK]['reason_code']);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id, 'mutation_kind' => 'partial_edit', 'outcome' => 'rejected']);
+        $this->assertSame('verified', $settled['accounts'][self::GITA]['status']);
+        $this->assertSame('verified', $settled['accounts'][self::AGNI]['status']);
+        $this->assertDatabaseMissing('mobile_variant_guards', ['run_id' => $this->id]);
+        $this->assertDatabaseMissing('marketplace_listings', ['account_key' => self::TIKTOK]);
+        $this->assertSame($settled, $this->step());
+        $this->assertCount(1, $this->sent);
         $this->assertSame(['GET'], array_values(array_unique(array_column($this->requests, 0))));
     }
 

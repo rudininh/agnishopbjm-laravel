@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Services\MarketplaceStockMirrorTransport;
+use App\Services\MobileVariantIncompleteRead;
 use App\Services\MobileVariantShopeeGateway;
 use App\Services\StockHubAgniSkuRejected;
 use Illuminate\Http\Client\Request;
@@ -19,6 +20,8 @@ class MobileVariantShopeeGatewayTest extends TestCase
     private ?\Closure $changeReadback = null;
 
     private ?string $otherProductSku = null;
+
+    private ?array $catalogPage = null;
 
     private ?\Closure $duringCatalogScan = null;
 
@@ -338,8 +341,7 @@ class MobileVariantShopeeGatewayTest extends TestCase
     {
         $this->withGitaListings(function () {
             $gateway = $this->gateway('short');
-            $this->expectException(\DomainException::class);
-            $this->expectExceptionMessage('Daftar produk Shopee tidak lengkap.');
+            $this->expectException(MobileVariantIncompleteRead::class);
             $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
         }, link: false);
     }
@@ -353,6 +355,40 @@ class MobileVariantShopeeGatewayTest extends TestCase
         } finally {
             $this->assertCount(1, Http::recorded(fn (Request $r) => str_contains($r->url(), '/get_item_list')));
         }
+    }
+
+    public static function paginationEvidence(): array
+    {
+        return [
+            'no fields' => [[], true],
+            'missing rows' => [['total_count' => 2, 'has_next_page' => false], true],
+            'missing next flag' => [['total_count' => 1, 'item' => [['item_id' => 201]]], true],
+            'missing item ID' => [['total_count' => 1, 'has_next_page' => false, 'item' => [[]]], true],
+            'missing offset' => [['total_count' => 2, 'has_next_page' => true, 'item' => [['item_id' => 201]]], true],
+            'empty nonterminal page' => [['total_count' => 2, 'has_next_page' => true, 'item' => [], 'next_offset' => 1], true],
+            'invalid ID with missing total' => [['item' => [['item_id' => 0]]], false],
+            'invalid row with missing total' => [['item' => [false]], false],
+            'duplicate with missing total' => [['item' => [['item_id' => 201], ['item_id' => 201]]], false],
+            'explicit null list' => [['item' => null], false],
+            'invalid flag' => [['has_next_page' => 0], false],
+            'invalid count' => [['total_count' => -1], false],
+            'overcount' => [['total_count' => 0, 'has_next_page' => false, 'item' => [['item_id' => 201]]], false],
+            'nonadvancing offset' => [['total_count' => 2, 'has_next_page' => true, 'item' => [['item_id' => 201]], 'next_offset' => 0], false],
+        ];
+    }
+
+    #[DataProvider('paginationEvidence')]
+    public function test_catalog_page_classifies_missing_and_malformed_evidence(array $page, bool $incomplete): void
+    {
+        $this->catalogPage = $page;
+        $gateway = $this->gateway();
+        try {
+            $gateway->snapshot('shopee-agnishopbjm', $this->draft());
+            $this->fail('An incomplete or malformed catalog was accepted.');
+        } catch (\DomainException $exception) {
+            $this->assertSame($incomplete, $exception instanceof MobileVariantIncompleteRead);
+        }
+        $this->assertSame(0, $this->attempts);
     }
 
     public function test_snapshot_rejects_selected_tierless_gita_parent(): void
@@ -507,11 +543,11 @@ class MobileVariantShopeeGatewayTest extends TestCase
             $unrelated = $gita && ($query['item_id_list'] ?? null) === '202';
 
             return Http::response(['error' => '', 'response' => match ($kind) {
-                'get_item_list' => $gita && $query['item_status'] === 'UNLIST'
+                'get_item_list' => $this->catalogPage ?? ($gita && $query['item_status'] === 'UNLIST'
                     ? $catalog
                     : (! $gita && $query['item_status'] === 'NORMAL' && $this->otherProductSku !== null
                         ? ['item' => [['item_id' => 100], ['item_id' => 222]], 'total_count' => 2, 'has_next_page' => false]
-                        : ['total_count' => 0, 'has_next_page' => false]),
+                        : ['total_count' => 0, 'has_next_page' => false])),
                 'get_item_base_info' => ['item_list' => [['item_id' => (int) $query['item_id_list'],
                     'item_name' => $unrelated || $otherAgni ? 'Unrelated' : 'Catalog',
                     'item_sku' => $otherAgni ? $this->otherProductSku : ($unrelated ? 'PARENT-ONLY' : ''),

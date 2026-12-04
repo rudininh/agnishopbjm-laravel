@@ -28,7 +28,7 @@ class MobileVariantAgniDispatchTest extends TestCase
 
     private bool $readUnavailable = false;
 
-    private bool $exhaustBudget = false;
+    private ?string $readFailure = null;
 
     private array $options = [['option' => 'Red']];
 
@@ -288,7 +288,7 @@ class MobileVariantAgniDispatchTest extends TestCase
 
     public static function transientReads(): array
     {
-        return [['connection'], ['catalog_deadline']];
+        return [['connection'], ['catalog_deadline'], ['short_catalog']];
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('transientReads')]
@@ -300,7 +300,7 @@ class MobileVariantAgniDispatchTest extends TestCase
             return Http::response(['error' => '', 'response' => []]);
         });
         $this->startPlannedRun();
-        $this->exhaustBudget = $failure === 'catalog_deadline';
+        $this->readFailure = $failure;
         $this->readUnavailable = true;
         $waiting = $this->step();
         $this->travelBack();
@@ -308,6 +308,7 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->assertSame(1, $waiting['stock_master_id']);
         $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->runId]);
         $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->assertSame([], $this->posts);
         $this->readUnavailable = false;
         $this->step();
         $this->assertSame(1, $this->state()['agni_cursor']);
@@ -327,11 +328,14 @@ class MobileVariantAgniDispatchTest extends TestCase
                 return $post($kind);
             }
             if ($this->readUnavailable) {
-                if ($this->exhaustBudget && $kind === 'get_item_list') {
+                if ($this->readFailure === 'catalog_deadline' && $kind === 'get_item_list') {
                     $this->travel(4)->minutes();
                     return Http::response(['error' => '', 'response' => ['total_count' => 0, 'has_next_page' => false]]);
                 }
-                if (! $this->exhaustBudget) {
+                if ($this->readFailure === 'short_catalog' && $kind === 'get_item_list') {
+                    return Http::response(['error' => '', 'response' => ['total_count' => 1, 'item' => [], 'has_next_page' => false]]);
+                }
+                if ($this->readFailure === 'connection') {
                     throw new ConnectionException('Synthetic read timeout');
                 }
             }

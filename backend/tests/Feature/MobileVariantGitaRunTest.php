@@ -102,7 +102,52 @@ class MobileVariantGitaRunTest extends TestCase
         $this->assertDatabaseCount('marketplace_listings', 0);
     }
 
-    private function fullReadRun(): array
+    public function test_short_catalog_during_final_gita_readback_keeps_guard_and_retries_with_get_only(): void
+    {
+        [$runner, $id] = $this->fullReadRun(['source_product_id' => '100', 'source_shop_id' => '11', 'price' => 50,
+            'stock' => 4, 'image_id' => null, 'image_tier' => null, 'metadata' => [],
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']]]);
+        [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
+        Schema::create('stock_master', function (Blueprint $table) {
+            $table->id();
+            $table->integer('stock_qty');
+        });
+        $stock = DB::table('stock_master')->insertGetId(['stock_qty' => 4]);
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['stock_master_id' => $stock]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $gita,
+            'remote_product_id' => '400', 'remote_variant_id' => '402', 'seller_sku' => 'OLD', 'channel' => 'shopee',
+            'remote_identity_hash' => hash('sha256', '["shopee","400","402"]'), 'is_active' => DB::raw('TRUE')]);
+        $short = true;
+        Http::fake(function (Request $request) use (&$short) {
+            $this->assertSame('GET', $request->method());
+            $target = $request['shop_id'] === '12';
+            $kind = basename(parse_url($request->url(), PHP_URL_PATH));
+            return Http::response(['error' => '', 'response' => match ($kind) {
+                'get_item_base_info' => ['item_list' => [['item_id' => $target ? 400 : 100, 'item_name' => 'Catalog',
+                    'item_sku' => 'PARENT', 'has_model' => $target]]],
+                'get_model_list' => ['tier_variation' => [['name' => 'Color', 'option_list' => [['option' => 'Blue']]]],
+                    'model' => [['model_id' => 402, 'tier_index' => [0], 'model_sku' => 'NEW',
+                        'price_info' => [['original_price' => 50]], 'stock_info_v2' => ['seller_stock' => [['stock' => 4]]]]]],
+                'get_item_list' => $request['item_status'] === 'NORMAL'
+                    ? ['total_count' => 1, 'item' => $short ? [] : [['item_id' => 400]], 'has_next_page' => false]
+                    : ['total_count' => 0, 'has_next_page' => false],
+            }]);
+        });
+
+        $waiting = $runner->step($id);
+        $this->assertSame('gita_mutating', $waiting['phase']);
+        $this->assertSame('submitted_unverified', $waiting['accounts'][$gita]['status']);
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $id]);
+        $this->assertDatabaseHas('marketplace_listings', ['account_key' => $gita, 'seller_sku' => 'OLD']);
+        $short = false;
+        $result = $runner->step($id);
+        $this->assertSame('tiktok_preparing', $result['phase']);
+        $this->assertSame('verified', $result['accounts'][$agni]['status']);
+        $this->assertSame('verified', $result['accounts'][$gita]['status']);
+        $this->assertDatabaseHas('marketplace_listings', ['account_key' => $gita, 'seller_sku' => 'NEW']);
+    }
+
+    private function fullReadRun(array $planFields = []): array
     {
         $this->artisan('migrate')->assertExitCode(0);
         Http::preventStrayRequests();
@@ -112,14 +157,14 @@ class MobileVariantGitaRunTest extends TestCase
             'variation_values' => [['name' => 'Color', 'value' => 'Blue']]];
         $id = $runner->start($draft)['run_id'];
         [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
-        $plan = ['account_key' => $gita, 'shop_id' => '12', 'variant_id' => '402', 'product_id' => '400', 'seller_sku' => 'NEW'];
+        $plan = $planFields + ['account_key' => $gita, 'shop_id' => '12', 'variant_id' => '402', 'product_id' => '400', 'seller_sku' => 'NEW'];
         $state = ['plan' => ['accounts' => [$agni => ['status' => 'verified'], $gita => ['action' => 'edit']]],
             'gita_plan' => $plan, 'gita_kinds' => [], 'gita_cursor' => 0,
             'gita_fingerprint' => hash('sha256', json_encode($plan))];
         DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'gita_mutating', 'state' => json_encode($state)]);
         $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
             ->disableOriginalConstructor()->onlyMethods(['context'])->getMock();
-        $transport->method('context')->willReturn(['shop_id' => '12', 'token' => 'fake', 'config' => [
+        $transport->method('context')->willReturnCallback(fn ($account) => ['shop_id' => $account === $gita ? '12' : '11', 'token' => 'fake', 'config' => [
             'host' => 'https://gita.invalid', 'partner_key' => 'fake', 'partner_id' => 1,
         ]]);
         $this->app->instance(MarketplaceStockMirrorTransport::class, $transport);

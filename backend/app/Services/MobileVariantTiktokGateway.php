@@ -176,7 +176,9 @@ class MobileVariantTiktokGateway
             $this->variants->assertTargetShop($plan['shop_id']);
             $id = $this->provenId($review, $plan);
             $status = $review['audit']['status'] ?? null;
-            if ($id !== null && in_array($status, ['REJECTED','FAILED'], true)) { return $result + ['status' => 'blocked']; }
+            if ($id !== null && in_array($status, ['REJECTED','FAILED'], true)) {
+                return ['status' => 'blocked', 'variant_id' => $id, 'product_id' => $plan['product_id']];
+            }
             if ($id !== null && in_array($status, ['PENDING','AUDITING'], true)) {
                 return ['status' => 'under_review', 'variant_id' => $id, 'product_id' => $plan['product_id']];
             }
