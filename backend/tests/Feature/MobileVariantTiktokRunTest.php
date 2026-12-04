@@ -104,6 +104,8 @@ class MobileVariantTiktokRunTest extends TestCase
             $this->assertSame(0, DB::transactionLevel());
             $this->assertStringContainsString($this->imageBytes, $r->body());
             $this->assertArrayHasKey('tiktok_image_attempted_at', $this->state());
+            $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id, 'account_key' => self::TIKTOK,
+                'mutation_kind' => 'upload_image', 'sequence' => 1, 'outcome' => 'attempted']);
             if ($this->uploadError !== null) {
                 return Http::response($this->uploadError, 400);
             }
@@ -243,7 +245,8 @@ class MobileVariantTiktokRunTest extends TestCase
         $this->assertSame(1, $this->uploads);
         $this->assertSame('submitted_unverified', $result['accounts'][self::TIKTOK]['status']);
         $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->id]);
-        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id,
+            'mutation_kind' => 'upload_image', 'outcome' => 'submitted_unverified']);
         $this->assertSame([], $this->sent);
     }
 

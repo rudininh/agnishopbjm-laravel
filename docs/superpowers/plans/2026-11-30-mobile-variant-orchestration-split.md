@@ -14,6 +14,7 @@
 - Stock Master is the inventory source. For new variants, record opening stock exactly once before the first marketplace POST; a rejected Agni mutation leaves that baris unlinked.
 - Fixed order: Shopee Agni, Shopee Gita, TikTok Agni. Missing target parent is skipped; missing target variant is added. Other target failures do not roll back verified accounts.
 - A durable attempt row is inserted before every marketplace POST. An uncertain result is verified by GET and is never re-POSTed. A proven pre-POST failure may be corrected explicitly.
+- Each media upload uses an account-scoped `upload_image` attempt, sequence 1. The run and attempt are marked in the same transaction after validating the local bytes and preparing the account-pinned send closure. A successful receipt records the remote asset ID. A lost receipt cannot be reconciled by product GET and holds its guard for explicit reconciliation. A legacy run with only an upload timestamp follows the same no-replay rule.
 - GET run/source is database-only; no marketplace HTTP, token refresh, or run mutation. All HTTP endpoints require Sanctum.
 - Tests use fake marketplace HTTP; no live writes.
 
@@ -200,8 +201,6 @@ $result = $attempts->dispatch($runId, 'tiktok-agnishopbjm', 'partial_edit', 1, $
 - [ ] **Step 5: Commit.** Commit TikTok runner and tests as `feat: continue mobile variants to TikTok`.
 
 ### Task 9: HTTP correction, recovery, and safe status
-
-### Task 6: HTTP correction, recovery, and safe status
 
 **Files:** Modify `MobileVariantRunService.php`, `MobileVariantController.php`, `backend/routes/api.php`; create `backend/tests/Feature/MobileVariantRunApiTest.php`.
 

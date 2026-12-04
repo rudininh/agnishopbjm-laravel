@@ -7,7 +7,6 @@ use App\Services\MobileVariantImages;
 use App\Services\MobileVariantRunService;
 use App\Services\MobileVariantTiktokGateway;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -20,8 +19,6 @@ use Tests\TestCase;
 
 class MobileVariantAgniPlanTest extends TestCase
 {
-    use RefreshDatabase;
-
     private const AGNI = 'shopee-agnishopbjm';
 
     private string $existingSku = 'OLD';
@@ -32,11 +29,18 @@ class MobileVariantAgniPlanTest extends TestCase
 
     private int $modelReads = 0;
 
+    private ?string $uploadPreflightFailure = null;
+
+    private ?string $attemptDuringPost = null;
+
     private bool $loseUploadLease = false;
+
+    private bool $readUnavailable = false;
 
     protected function setUp(): void
     {
         parent::setUp();
+        $this->artisan('migrate')->assertExitCode(0);
         Http::preventStrayRequests();
         Storage::fake('local');
         config(['shopee_mass_upload.stb_control_url' => '']);
@@ -54,17 +58,29 @@ class MobileVariantAgniPlanTest extends TestCase
             ->andThrow(new \DomainException('Unavailable'));
         $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
             ->disableOriginalConstructor()->onlyMethods(['context'])->getMock();
-        $transport->method('context')->willReturnCallback(fn (string $account) => [
-            'shop_id' => $account === self::AGNI ? '11' : '22',
-            'token' => 'fake-token',
-            'config' => ['host' => 'https://'.$account.'.invalid', 'partner_key' => 'fake-key', 'partner_id' => 1],
-        ]);
+        $transport->method('context')->willReturnCallback(function (string $account) {
+            if ($this->uploadPreflightFailure === 'token') {
+                throw new \App\Services\MarketplaceTokenExpired();
+            }
+            return [
+                'shop_id' => $account === self::AGNI && $this->uploadPreflightFailure !== 'shop' ? '11' : '22',
+                'token' => 'fake-token',
+                'config' => ['host' => 'https://'.$account.'.invalid', 'partner_key' => 'fake-key', 'partner_id' => 1],
+            ];
+        });
         $this->app->instance(MarketplaceStockMirrorTransport::class, $transport);
         Http::fake(function (Request $request) {
             $path = parse_url($request->url(), PHP_URL_PATH);
+            if ($this->readUnavailable && $request->method() === 'GET') {
+                throw new \Illuminate\Http\Client\ConnectionException('Synthetic read timeout');
+            }
             if ($request->method() === 'POST') {
                 $this->assertSame('https://'.self::AGNI.'.invalid', substr($request->url(), 0, strpos($request->url(), $path)));
                 $this->assertSame('/api/v2/media_space/upload_image', $path);
+                $this->attemptDuringPost = DB::table('mobile_variant_attempts')->where([
+                    'account_key' => self::AGNI, 'mutation_kind' => 'upload_image', 'sequence' => 1,
+                ])->value('outcome');
+                $this->assertSame(0, DB::transactionLevel());
                 if ($this->loseUploadLease) {
                     DB::table('sync_runtime_statuses')->where('runtime_key', 'stb_sync_worker')
                         ->update(['marketplace_operation' => null, 'marketplace_operation_token' => null,
@@ -122,7 +138,41 @@ class MobileVariantAgniPlanTest extends TestCase
 
         $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
         Http::assertSent(fn (Request $request) => $request->hasFile('image', $bytes, 'variant.png'));
-        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->assertSame('attempted', $this->attemptDuringPost);
+        $this->assertDatabaseHas('mobile_variant_attempts', [
+            'run_id' => $id, 'account_key' => self::AGNI, 'mutation_kind' => 'upload_image', 'outcome' => 'verified',
+        ]);
+    }
+
+    public static function uploadPreflightFailures(): array
+    {
+        return [['shop'], ['token'], ['bytes']];
+    }
+
+    #[DataProvider('uploadPreflightFailures')]
+    public function test_upload_preflight_failure_keeps_zero_post_proof(string $failure): void
+    {
+        $key = (string) Str::uuid();
+        $asset = app(MobileVariantImages::class)->store(UploadedFile::fake()->image('variant.png', 300, 300), $key);
+        $id = $this->recordStock(['request_key' => $key, 'images' => ['agni' => $asset['asset_id']]]);
+        if ($failure === 'bytes') {
+            Storage::disk('local')->put('mobile-variant-assets/'.$asset['asset_id'], 'damaged');
+        }
+        $this->uploadPreflightFailure = $failure;
+        $runner = app(MobileVariantRunService::class);
+        $status = $runner->step($id);
+        $this->assertArrayNotHasKey('agni_image_attempted_at', $this->state($id));
+        $this->assertNoWritesOrPlanAttempts();
+        if ($failure === 'token') {
+            $this->assertSame('agni_submitting', $status['phase']);
+            $this->uploadPreflightFailure = null;
+            $this->assertSame('agni_planning', $runner->step($id)['phase']);
+            $this->assertDatabaseCount('stock_adjustments', 1);
+        } elseif ($failure === 'bytes') {
+            $this->assertSame(['images.agni'], $status['required_fields']);
+        } else {
+            $this->assertSame('blocked', $status['status']);
+        }
     }
 
     public function test_edit_uses_current_recorded_balance_and_separate_pinned_model_mutations(): void
@@ -175,6 +225,22 @@ class MobileVariantAgniPlanTest extends TestCase
         $this->assertSame('blocked', $result['phase']);
         $this->assertStringContainsString('gambar', strtolower($result['message']));
         $this->assertArrayNotHasKey('agni_plan', $this->state($id));
+        $this->assertNoWritesOrPlanAttempts();
+    }
+
+    public function test_opening_stock_remains_resumable_after_no_image_planning_timeout(): void
+    {
+        $id = $this->recordStock();
+        $service = app(MobileVariantRunService::class);
+        $this->readUnavailable = true;
+        $waiting = $service->step($id);
+        $this->assertSame('agni_submitting', $waiting['phase']);
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $id]);
+        $this->readUnavailable = false;
+        $ready = $service->step($id);
+        $this->assertSame($waiting['stock_master_id'], $ready['stock_master_id']);
+        $this->assertSame('agni_mutating', $ready['phase']);
+        $this->assertDatabaseCount('stock_adjustments', 1);
         $this->assertNoWritesOrPlanAttempts();
     }
 
@@ -231,7 +297,9 @@ class MobileVariantAgniPlanTest extends TestCase
         $this->assertSame($run, $service->show($id));
         $this->assertSame($run, $service->step($id));
         $this->assertArrayNotHasKey('agni_plan', $this->state($id));
-        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->assertDatabaseHas('mobile_variant_attempts', [
+            'run_id' => $id, 'account_key' => self::AGNI, 'mutation_kind' => 'upload_image', 'outcome' => 'submitted_unverified',
+        ]);
     }
 
     private function recordEdit(): string

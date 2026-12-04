@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use Carbon\CarbonImmutable;
-use DomainException;
 
 final class MobileVariantScanBudget
 {
@@ -29,7 +28,7 @@ final class MobileVariantScanBudget
     public function check(): void
     {
         if ($this->expired()) {
-            throw new DomainException(self::EXHAUSTED);
+            throw new MobileVariantIncompleteRead(self::EXHAUSTED);
         }
     }
 }

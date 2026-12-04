@@ -26,6 +26,10 @@ class MobileVariantAgniDispatchTest extends TestCase
 
     private array $posts = [];
 
+    private bool $readUnavailable = false;
+
+    private bool $exhaustBudget = false;
+
     private array $options = [['option' => 'Red']];
 
     private array $models = [[
@@ -140,6 +144,7 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->startPlannedRun();
         $this->assertSame('blocked', $this->step()['phase']);
         $this->assertSame('blocked', $this->step()['status']);
+        $this->assertSame('marketplace_rejected', $this->step()['accounts'][self::AGNI]['reason_code'] ?? null);
         $this->assertSame(0, $this->state()['agni_cursor']);
         $this->assertSame(['update_tier_variation'], $this->posts);
         $this->assertDatabaseHas('mobile_variant_attempts', ['outcome' => 'rejected']);
@@ -204,6 +209,7 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->shop = '22';
 
         $this->assertSame('blocked', $this->step()['phase']);
+        $this->assertSame('preflight_blocked', $this->step()['accounts'][self::AGNI]['reason_code'] ?? null);
         $this->assertSame(0, $this->state()['agni_cursor']);
         $this->assertSame([], $this->posts);
         $this->assertDatabaseCount('mobile_variant_attempts', 0);
@@ -280,6 +286,35 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->assertSame(['add_model'], $this->posts);
     }
 
+    public static function transientReads(): array
+    {
+        return [['connection'], ['catalog_deadline']];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('transientReads')]
+    public function test_transient_preflight_reuses_opening_stock_and_guard(string $failure): void
+    {
+        $this->options[] = ['option' => 'Blue'];
+        $this->fakeShopee(function () {
+            $this->showNewModel();
+            return Http::response(['error' => '', 'response' => []]);
+        });
+        $this->startPlannedRun();
+        $this->exhaustBudget = $failure === 'catalog_deadline';
+        $this->readUnavailable = true;
+        $waiting = $this->step();
+        $this->travelBack();
+        $this->assertSame('agni_mutating', $waiting['phase']);
+        $this->assertSame(1, $waiting['stock_master_id']);
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->runId]);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->readUnavailable = false;
+        $this->step();
+        $this->assertSame(1, $this->state()['agni_cursor']);
+        $this->assertSame(['add_model'], $this->posts);
+        $this->assertDatabaseCount('stock_master', 1);
+    }
+
     private function fakeShopee(callable $post, ?callable $coordinate = null): void
     {
         Http::fake(function (Request $request) use ($post, $coordinate) {
@@ -291,6 +326,15 @@ class MobileVariantAgniDispatchTest extends TestCase
                 $this->posts[] = $kind;
                 return $post($kind);
             }
+            if ($this->readUnavailable) {
+                if ($this->exhaustBudget && $kind === 'get_item_list') {
+                    $this->travel(4)->minutes();
+                    return Http::response(['error' => '', 'response' => ['total_count' => 0, 'has_next_page' => false]]);
+                }
+                if (! $this->exhaustBudget) {
+                    throw new ConnectionException('Synthetic read timeout');
+                }
+            }
 
             return Http::response(['error' => '', 'response' => match ($kind) {
                 'get_item_base_info' => ['item_list' => [[
@@ -300,6 +344,7 @@ class MobileVariantAgniDispatchTest extends TestCase
                     'tier_variation' => [['name' => 'Color', 'option_list' => $this->options]],
                     'model' => $this->models,
                 ],
+                'get_item_list' => ['total_count' => 0, 'has_next_page' => false],
             }]);
         });
     }

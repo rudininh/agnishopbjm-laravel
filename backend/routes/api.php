@@ -260,6 +260,7 @@ Route::middleware('auth:sanctum')->prefix('mobile')->group(function () {
     Route::get('variant-runs/{runId}', [MobileVariantController::class, 'show'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/step', [MobileVariantController::class, 'step'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/correct', [MobileVariantController::class, 'correct'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/assets', [MobileVariantController::class, 'replacementAsset'])->whereUuid('runId');
     Route::post('products/update-stock-price', [MobileProductController::class, 'updateStockPrice']);
     Route::post('products/update-cost-price', [MobileProductController::class, 'updateCostPrice']);
 });

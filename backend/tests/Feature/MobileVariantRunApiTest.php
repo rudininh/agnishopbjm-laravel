@@ -66,7 +66,7 @@ class MobileVariantRunApiTest extends TestCase
     public function test_mutations_require_authentication_and_reject_identity_parameters(): void
     {
         $url = self::URL.'/'.Str::uuid();
-        foreach (['step', 'correct'] as $action) {
+        foreach (['step', 'correct', 'assets'] as $action) {
             $this->postJson($url.'/'.$action)->assertUnauthorized();
         }
         $this->actingAs(User::factory()->create());
@@ -171,9 +171,13 @@ class MobileVariantRunApiTest extends TestCase
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'stock_recording');
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'agni_submitting');
         $this->travel(25)->hours();
-        $new = $stage();
         Storage::disk('local')->assertExists('mobile-variant-assets/'.$asset);
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.required_fields', ['images.agni']);
+        $reload = $this->getJson($url)->assertOk()->json('data');
+        $this->assertArrayNotHasKey('request_key', $reload);
+        $new = $this->post(self::URL.'/'.$reload['run_id'].'/assets', [
+            'image' => UploadedFile::fake()->image('replacement.png', 300, 300),
+        ], ['Accept' => 'application/json'])->assertCreated()->json('data.asset_id');
         $this->postJson($url.'/correct', ['images' => ['gita' => $new]])->assertUnprocessable();
         $this->postJson($url.'/correct', ['images' => ['agni' => $asset]])->assertUnprocessable();
         $this->postJson($url.'/correct', ['images' => ['agni' => $new]])->assertOk()->assertJsonPath('data.phase', 'agni_submitting');
@@ -195,7 +199,7 @@ class MobileVariantRunApiTest extends TestCase
             }
             return Http::response();
         });
-        app(MobileVariantShopeeGateway::class)->shouldReceive('upload')->once()->andReturnUsing(function () {
+        app(MobileVariantShopeeGateway::class)->shouldReceive('prepareUpload')->once()->andReturn(function () {
             Http::post('https://test.invalid/image');
             return 'verified-image';
         });
@@ -238,7 +242,7 @@ class MobileVariantRunApiTest extends TestCase
         };
         $shopee = $this->mock(MobileVariantShopeeGateway::class);
         $shopee->shouldReceive('snapshot')->once()->andReturnUsing($snapshot);
-        $shopee->shouldReceive('upload')->once()->andReturnUsing(function () {
+        $shopee->shouldReceive('prepareUpload')->once()->andReturn(function () {
             Http::post('https://test.invalid/upload');
             throw new \Illuminate\Http\Client\ConnectionException('Synthetic upload timeout.');
         });
@@ -275,9 +279,13 @@ class MobileVariantRunApiTest extends TestCase
         DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'tiktok_mutating', 'stock_master_id' => $stock,
             'status' => 'under_review', 'state' => json_encode($state)]);
         DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id, 'account_key' => $tiktok,
-            'mutation_kind' => 'partial_edit', 'sequence' => 1, 'attempted_at' => now(), 'outcome' => 'submitted_unverified']);
+            'mutation_kind' => 'partial_edit', 'sequence' => 1, 'attempted_at' => now(), 'outcome' => 'verified',
+            'result' => json_encode(['status' => 'verified', 'product_id' => '200', 'variant_id' => '201'])]);
         $gateway = $this->mock(MobileVariantTiktokGateway::class);
-        $gateway->shouldReceive('verify')->once()->andReturn(['status' => 'verified', 'product_id' => '200', 'variant_id' => '201']);
+        $gateway->shouldReceive('verify')->twice()->andReturn(
+            ['status' => 'under_review', 'product_id' => '200', 'variant_id' => '201'],
+            ['status' => 'verified', 'product_id' => '200', 'variant_id' => '201']);
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.status', 'under_review');
         $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'under_review')
             ->assertJsonPath('data.message', 'Perubahan varian sedang ditinjau TikTok.');
         $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);

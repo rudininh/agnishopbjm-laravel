@@ -92,6 +92,12 @@ class MobileVariantImages
         abort_unless(now()->lt($asset->expires_at) || ($allowActiveRecovery && $this->isReferencedByActiveRun($asset)), 404);
         $bytes = Storage::disk(self::DISK)->get($asset->disk_path);
         abort_if($bytes === null, 404);
+        if (! $allowActiveRecovery) {
+            $image = @getimagesizefromstring($bytes);
+            abort_unless(strlen($bytes) === (int) $asset->byte_count && ($image['mime'] ?? null) === $asset->mime
+                && $image[0] === (int) $asset->width && $image[1] === (int) $asset->height
+                && @imagecreatefromstring($bytes) !== false, 404);
+        }
 
         return $bytes;
     }

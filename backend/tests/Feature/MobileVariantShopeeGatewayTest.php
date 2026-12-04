@@ -9,6 +9,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class MobileVariantShopeeGatewayTest extends TestCase
@@ -16,6 +17,109 @@ class MobileVariantShopeeGatewayTest extends TestCase
     private int $attempts = 0;
 
     private ?\Closure $changeReadback = null;
+
+    private ?string $otherProductSku = null;
+
+    private ?\Closure $duringCatalogScan = null;
+
+    public static function changedModelFields(): array
+    {
+        return [
+            ['update_model', 'model_sku', 'EXTERNAL'],
+            ['update_model', 'weight', 0.8],
+            ['update_model', 'dimension.package_width', 14],
+            ['update_price', 'price_info.0.original_price', 65000],
+            ['update_stock', 'stock_info_v2.seller_stock.0.stock', 9],
+            ['update_stock', 'stock_info_v2.seller_stock.0.location_id', 'OTHER'],
+        ];
+    }
+
+    #[DataProvider('changedModelFields')]
+    public function test_edit_preflight_blocks_changed_fields(string $kind, string $field, mixed $external): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway();
+        $draft = array_replace($this->draft(), ['operation' => 'edit', 'source_variant_id' => '101', 'stock' => 7,
+            'sku_weight' => ['value' => 500, 'unit' => 'GRAM'],
+            'sku_dimensions' => ['length' => 20, 'width' => 12, 'height' => 8, 'unit' => 'CENTIMETER']]);
+        $plan = $gateway->prepare($account, $draft, $this->identity('101'));
+        $this->changeReadback = function (&$tiers, &$models) use ($field, $external) {
+            data_set($models[0], $field, $external);
+        };
+
+        try {
+            $gateway->submit($account, $plan + ['kind' => $kind]);
+        } catch (\DomainException $exception) {
+            $this->assertStringContainsString('berubah', $exception->getMessage());
+        }
+        $this->assertSame(0, $this->attempts);
+    }
+
+    public function test_preflight_checks_new_sku_owner_on_another_product(): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway();
+        $plan = $gateway->prepare($account, $this->draft(), $this->identity());
+        $this->otherProductSku = 'NEW';
+
+        try {
+            $gateway->submit($account, $plan + ['kind' => 'update_tier_variation']);
+        } catch (\DomainException $exception) {
+            $this->assertStringContainsString('SKU', $exception->getMessage());
+        }
+        $this->assertSame(0, $this->attempts);
+    }
+
+    public function test_preflight_reads_the_affected_price_after_the_account_scan(): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway();
+        $draft = array_replace($this->draft(), ['operation' => 'edit', 'source_variant_id' => '101']);
+        $plan = $gateway->prepare($account, $draft, $this->identity('101'));
+        $this->duringCatalogScan = function () {
+            $this->changeReadback = function (&$tiers, &$models) {
+                $models[0]['price_info'][0]['original_price'] = 61000;
+            };
+        };
+
+        try {
+            $gateway->submit($account, $plan + ['kind' => 'update_price']);
+        } catch (\DomainException $exception) {
+            $this->assertStringContainsString('berubah', $exception->getMessage());
+        }
+        $this->assertSame(0, $this->attempts);
+    }
+
+    public function test_final_verification_refuses_new_account_sku_collision(): void
+    {
+        $account = 'shopee-agnishopbjm';
+        $gateway = $this->gateway('readback');
+        $plan = $gateway->prepare($account, $this->draft(), $this->identity());
+        $gateway->submit($account, $plan + ['kind' => 'update_tier_variation']);
+        $gateway->submit($account, $plan + ['kind' => 'add_model']);
+        $this->otherProductSku = 'NEW';
+
+        $this->assertFalse($gateway->verify($account, $plan)['verified']);
+        $this->assertSame(2, $this->attempts);
+    }
+
+    public function test_gita_preflight_requires_the_pinned_source_relation_after_planning(): void
+    {
+        $this->withGitaListings(function () {
+            $account = 'shopee-gitacollectionbjm';
+            $gateway = $this->gateway();
+            $draft = $this->draft() + ['verified_source' => ['shop_id' => '11', 'variant_id' => '101']];
+            $plan = $gateway->prepare($account, $draft, ['account_key' => $account, 'shop_id' => '22',
+                'product_id' => '201', 'action' => 'edit', 'variant_id' => '301']);
+            DB::table('marketplace_listings')->where('account_key', $account)->delete();
+            try {
+                $gateway->submit($account, $plan + ['kind' => 'update_price']);
+            } catch (\DomainException $exception) {
+                $this->assertStringContainsString('Relasi', $exception->getMessage());
+            }
+            $this->assertSame(0, $this->attempts);
+        });
+    }
 
     public function test_standardised_tier_readback_pins_variation_id(): void
     {
@@ -343,6 +447,9 @@ class MobileVariantShopeeGatewayTest extends TestCase
             $gita = $query['shop_id'] === '22';
             $this->assertSame($gita ? 'gita-token' : 'agni-token', $query['access_token']);
             $kind = basename(parse_url($request->url(), PHP_URL_PATH));
+            if ($kind === 'get_item_list' && $this->duringCatalogScan !== null) {
+                ($this->duringCatalogScan)();
+            }
             if ($request->method() === 'POST') {
                 $this->attempts++;
                 if ($mode === 'reject') {
@@ -396,15 +503,19 @@ class MobileVariantShopeeGatewayTest extends TestCase
                     ? ['item' => [['item_id' => 201]], 'total_count' => 2, 'has_next_page' => true, 'next_offset' => 1]
                     : ['item' => [['item_id' => 202]], 'total_count' => 2, 'has_next_page' => false];
             }
+            $otherAgni = ! $gita && ($query['item_id_list'] ?? null) === '222';
             $unrelated = $gita && ($query['item_id_list'] ?? null) === '202';
 
             return Http::response(['error' => '', 'response' => match ($kind) {
                 'get_item_list' => $gita && $query['item_status'] === 'UNLIST'
                     ? $catalog
-                    : ['total_count' => 0, 'has_next_page' => false],
-                'get_item_base_info' => ['item_list' => [['item_id' => $gita ? (int) $query['item_id_list'] : 100,
-                    'item_name' => $unrelated ? 'Unrelated' : 'Catalog', 'item_sku' => $unrelated ? 'PARENT-ONLY' : '',
-                    'has_model' => ! $unrelated && ! ($gita && $mode === 'tierless')]]],
+                    : (! $gita && $query['item_status'] === 'NORMAL' && $this->otherProductSku !== null
+                        ? ['item' => [['item_id' => 100], ['item_id' => 222]], 'total_count' => 2, 'has_next_page' => false]
+                        : ['total_count' => 0, 'has_next_page' => false]),
+                'get_item_base_info' => ['item_list' => [['item_id' => (int) $query['item_id_list'],
+                    'item_name' => $unrelated || $otherAgni ? 'Unrelated' : 'Catalog',
+                    'item_sku' => $otherAgni ? $this->otherProductSku : ($unrelated ? 'PARENT-ONLY' : ''),
+                    'has_model' => ! $otherAgni && ! $unrelated && ! ($gita && $mode === 'tierless')]]],
                 'get_model_list' => [($mode === 'standard' ? 'standardise_tier_variation' : 'tier_variation') => $tiers, 'model' => $models],
                 default => [],
             }]);

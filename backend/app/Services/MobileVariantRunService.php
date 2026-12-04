@@ -7,6 +7,7 @@ use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Client\HttpClientException;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -136,6 +137,16 @@ class MobileVariantRunService
                 'updated_at' => now()]);
             return $this->show($runId);
         }, 3);
+    }
+
+    public function replacementAsset(string $runId, UploadedFile $image): array
+    {
+        $run = DB::table('mobile_variant_runs')->where('id', strtolower($runId))->first();
+        abort_unless($run, 404, 'Proses varian tidak ditemukan.');
+        $field = $this->correctionField($run, json_decode($run->state, true, flags: JSON_THROW_ON_ERROR));
+        abort_unless(str_starts_with($field ?? '', 'images.')
+            && DB::table('mobile_variant_guards')->where('run_id', $run->id)->exists(), 409, 'Proses ini tidak menunggu koreksi gambar.');
+        return $this->images->store($image, $run->request_key);
     }
 
     private function correctionField(stdClass $run, array $state): ?string
@@ -281,9 +292,7 @@ class MobileVariantRunService
             $this->assertLinkedSource($run, $state);
             abort_if(($target['action'] ?? 'blocked') === 'blocked', 409, $target['reason'] ?? "Identitas {$label} tidak sesuai.");
             $budget = new MobileVariantScanBudget();
-            if ($tiktok) {
-                $draft['verified_source'] = ['shop_id' => $source['shop_id'], 'variant_id' => $source['variant_id']];
-            }
+            $draft['verified_source'] = ['shop_id' => $source['shop_id'], 'variant_id' => $source['variant_id']];
             $snapshot = $tiktok ? $gateway->snapshot($draft, $budget) : $gateway->snapshot($account, $draft, $budget);
             $budget->check();
             // After Agni is linked, use its proven model to resolve the stock owner even for an original add.
@@ -316,12 +325,11 @@ class MobileVariantRunService
                     $state['plan']['accounts'][$account]['status'] = 'blocked';
                     return $this->saveTarget($run, $state, $claim, 'blocked');
                 }
-                $upload = $tiktok
-                    ? $gateway->prepareUpload(['bytes' => $bytes, 'shop_id' => $identity['shop_id']])
-                    : fn () => $gateway->upload($account, ['bytes' => $bytes]);
+                $assetInput = ['bytes' => $bytes, 'shop_id' => $identity['shop_id']];
+                $upload = $tiktok ? $gateway->prepareUpload($assetInput) : $gateway->prepareUpload($account, $assetInput);
                 $state[$marker] = now()->toISOString();
                 $lease->renew();
-                if (DB::transactionLevel() > 0 || ! $this->claimImageUpload($run, $state, $claim, $channel) || ! $claim->isOwnedByCurrentProcess()) {
+                if (! $this->claimImageUpload($run, $state, $claim, $channel) || ! $claim->isOwnedByCurrentProcess()) {
                     return $this->show($run->id);
                 }
                 try {
@@ -386,6 +394,7 @@ class MobileVariantRunService
                     $phase === 'agni_mutating' && ($state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] ?? null) === 'submitted_unverified' => 'submitted_unverified',
                     default => 'running',
                 };
+                $this->settleImageAttempt($run, $state);
                 $query->update(['phase' => $phase, 'status' => $status, 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
             }
             return $this->show($run->id);
@@ -420,7 +429,7 @@ class MobileVariantRunService
             if ($previous->outcome === 'verified') {
                 $fresh = $verify();
                 if (($fresh['status'] ?? null) !== 'verified' || $fresh['variant_id'] !== ($result['result']['variant_id'] ?? null)) {
-                    $result = ['outcome' => 'submitted_unverified', 'result' => []];
+                    $result = ['outcome' => 'submitted_unverified', 'result' => $fresh];
                 }
             }
         } else {
@@ -453,6 +462,7 @@ class MobileVariantRunService
                 $pending ? 'Perubahan varian sedang ditinjau TikTok.' : 'Menunggu verifikasi perubahan varian TikTok.', $run->phase);
         }
         if ($result['outcome'] !== 'verified') {
+            $state['plan']['accounts'][$account]['reason_code'] = $result['outcome'] === 'rejected' ? 'marketplace_rejected' : 'preflight_blocked';
             return $this->finishTiktok($run, $state, $claim, 'blocked', 'Perubahan varian TikTok tidak dapat diterapkan.');
         }
         $variant = $proof['variant_id'] ?? null;
@@ -492,6 +502,7 @@ class MobileVariantRunService
             foreach (self::ACCOUNT_KEYS as $account) {
                 $terminal = $terminal && in_array($accounts[$account]['status'] ?? null, ['verified', 'skipped', 'blocked'], true);
             }
+            $this->settleImageAttempt($run, $state, $status === 'blocked');
             $uncertain = DB::table('mobile_variant_attempts')->where('run_id', $run->id)
                 ->where(fn ($q) => $q->whereNull('outcome')->orWhereNotIn('outcome', ['verified', 'rejected']))->exists();
             if ($terminal && ! $uncertain) {
@@ -544,9 +555,9 @@ class MobileVariantRunService
             return $this->snapshot($run);
         }
         try {
-            $verified = app(MobileVariantShopeeGateway::class)->verify($account, $plan);
+            $verified = app(MobileVariantShopeeGateway::class)->verify($account, $this->withGitaSource($plan, $state));
         } catch (MobileVariantIncompleteRead) {
-            return $this->snapshot($run);
+            return $this->waitForShopeeReadback($run, $state, $claim, $account);
         } catch (DomainException) {
             $lease->renew();
             return $this->finishGita($run, $state, $claim, 'blocked', 'Identitas atau kontrak varian Gita tidak sesuai.');
@@ -554,11 +565,11 @@ class MobileVariantRunService
             if ($e instanceof QueryException) {
                 throw $e;
             }
-            return $this->snapshot($run);
+            return $this->waitForShopeeReadback($run, $state, $claim, $account);
         }
         if (($verified['verified'] ?? false) !== true || $verified['product_id'] !== $plan['product_id']
             || $verified['variant_id'] !== $variant || $verified['seller_sku'] !== $plan['seller_sku']) {
-            return $this->snapshot($run);
+            return $this->waitForShopeeReadback($run, $state, $claim, $account);
         }
         $lease->renew();
         try {
@@ -575,6 +586,19 @@ class MobileVariantRunService
         } catch (UniqueConstraintViolationException|HttpExceptionInterface $e) {
             return $this->finishGita($run, $state, $claim, 'blocked', 'Relasi atau stok varian Gita berubah.');
         }
+    }
+
+    private function withGitaSource(array $plan, array $state): array
+    {
+        $source = $state['plan']['source'] ?? [];
+        return $plan + ['source_product_id' => $source['product_id'] ?? null, 'source_shop_id' => $source['shop_id'] ?? null];
+    }
+
+    private function waitForShopeeReadback(stdClass $run, array $state, Lock $claim, string $account): array
+    {
+        $state['plan']['accounts'][$account]['status'] = 'submitted_unverified';
+        $state['plan']['accounts'][$account]['message'] = 'Menunggu verifikasi perubahan varian.';
+        return $this->saveTarget($run, $state, $claim, $run->phase);
     }
 
     private function advanceShopeeMutation(stdClass $run, array $state, MarketplaceStockMirrorLease $lease, Lock $claim): array
@@ -594,7 +618,7 @@ class MobileVariantRunService
         }
 
         $account = self::ACCOUNT_KEYS[$gita ? 1 : 0];
-        $plan = $state[$channel.'_plan'];
+        $plan = $gita ? $this->withGitaSource($state['gita_plan'], $state) : $state['agni_plan'];
         $gateway = app(MobileVariantShopeeGateway::class);
         $attempts = app(MobileVariantAttemptService::class);
         $sequence = 1;
@@ -603,11 +627,17 @@ class MobileVariantRunService
             'run_id' => $run->id, 'account_key' => $account, 'mutation_kind' => $kind, 'sequence' => $sequence,
         ])->exists();
         $coordinationLost = false;
+        $retryableRead = false;
         $result = $exists
             ? $attempts->reconcile($run->id, $account, $kind, $sequence, $verify)
             : $attempts->dispatch($run->id, $account, $kind, $sequence,
-                function () use ($gateway, $account, $plan, $kind, $lease, $claim, $run, &$coordinationLost) {
-                    $send = $gateway->prepareSubmission($account, [...$plan, 'kind' => $kind]);
+                function () use ($gateway, $account, $plan, $kind, $lease, $claim, $run, $state, $gita, &$coordinationLost, &$retryableRead) {
+                    try {
+                        $send = $gateway->prepareSubmission($account, [...$plan, 'kind' => $kind]);
+                    } catch (\Throwable $e) {
+                        $retryableRead = ! $gita && $this->retryableAgniRead($e);
+                        throw $e;
+                    }
                     try {
                         $lease->renew();
                         abort_unless($claim->isOwnedByCurrentProcess(), 409);
@@ -615,12 +645,15 @@ class MobileVariantRunService
                         $coordinationLost = true;
                         throw $exception;
                     }
-                    if (in_array($kind, ['add_model', 'update_stock'], true)) {
-                        DB::transaction(fn () => $this->assertStockUnchanged(
-                            $this->lockedStockQuantity((int) $run->stock_master_id),
-                            $plan['stock'],
-                        ));
-                    }
+                    DB::transaction(function () use ($run, $gita, $state, $account, $kind, $plan) {
+                        if ($gita) {
+                            $this->assertLinkedSource($run, $state);
+                            $this->targetListing($run, $account, $plan);
+                        }
+                        if (in_array($kind, ['add_model', 'update_stock'], true)) {
+                            $this->assertStockUnchanged($this->lockedStockQuantity((int) $run->stock_master_id), $plan['stock']);
+                        }
+                    });
 
                     return $send;
                 }, $verify);
@@ -632,7 +665,7 @@ class MobileVariantRunService
             $lease->renew();
             return $this->saveTarget($run, $state, $claim, $run->phase);
         }
-        if ($result['outcome'] === 'not_sent' && $coordinationLost) {
+        if ($result['outcome'] === 'not_sent' && ($coordinationLost || $retryableRead)) {
             return $this->show($run->id);
         }
         $lease->renew();
@@ -658,6 +691,7 @@ class MobileVariantRunService
                     $state[$channel.'_verified_variant_id'] = $result['result']['variant_id'];
                 }
             } else {
+                $state['plan']['accounts'][$account]['reason_code'] = $result['outcome'] === 'rejected' ? 'marketplace_rejected' : 'preflight_blocked';
                 $message = match (true) {
                     $result['outcome'] === 'rejected' => 'Shopee menolak perubahan varian Agni.',
                     ($result['result']['reason'] ?? null) === self::AGNI_STOCK_CHANGED => self::AGNI_STOCK_CHANGED,
@@ -702,10 +736,10 @@ class MobileVariantRunService
                 throw $e;
             }
 
-            return $this->show($run->id);
+            return $this->waitForShopeeReadback($run, $state, $claim, $account);
         }
         if (($verified['verified'] ?? false) !== true || $verified['variant_id'] !== $variantId) {
-            return $this->show($run->id);
+            return $this->waitForShopeeReadback($run, $state, $claim, $account);
         }
         $lease->renew();
 
@@ -727,7 +761,7 @@ class MobileVariantRunService
                 $state['plan']['source'] = $state['plan']['accounts'][$account] = $source;
                 $state['agni_verified_variant_id'] = $verified['variant_id'];
                 $query->update([
-                    'phase' => 'gita_preparing', 'state' => json_encode($state, JSON_THROW_ON_ERROR),
+                    'phase' => 'gita_preparing', 'status' => 'running', 'state' => json_encode($state, JSON_THROW_ON_ERROR),
                     'updated_at' => now(),
                 ]);
 
@@ -771,12 +805,14 @@ class MobileVariantRunService
                     $state['correction'] = ['field' => 'images.agni', 'resume' => 'agni_submitting'];
                     abort(409, 'Gambar varian Agni tidak tersedia. Pilih kembali gambar varian.');
                 }
+                $upload = $gateway->prepareUpload(self::ACCOUNT_KEYS[0], ['bytes' => $bytes, 'shop_id' => $state['source_pin']['shop_id']]);
+                $lease->renew();
                 $state['agni_image_attempted_at'] = now()->toISOString();
                 if (! $this->claimImageUpload($run, $state, $claim) || ! $claim->isOwnedByCurrentProcess()) {
                     return $this->show($run->id);
                 }
                 try {
-                    $next['agni_image_id'] = $gateway->upload(self::ACCOUNT_KEYS[0], ['bytes' => $bytes]);
+                    $next['agni_image_id'] = $upload();
                 } catch (DomainException|\RuntimeException|HttpClientException $e) {
                     if ($e instanceof QueryException) {
                         throw $e;
@@ -802,8 +838,7 @@ class MobileVariantRunService
             if ($e instanceof QueryException) {
                 throw $e;
             }
-            if ($isUploadStep && (! $e instanceof DomainException || $e instanceof MobileVariantIncompleteRead)) {
-                // No upload was claimed. An explicit step can repeat the catalog or local asset read.
+            if ($this->retryableAgniRead($e)) {
                 return $this->show($run->id);
             }
             $message = 'Data varian Agni tidak dapat dipastikan. Periksa kembali produk dan varian.';
@@ -840,6 +875,7 @@ class MobileVariantRunService
             $status = match ($message) {
                 null => 'running', self::AGNI_IMAGE_UNCONFIRMED => 'submitted_unverified', default => 'blocked',
             };
+            $this->settleImageAttempt($run, $state);
             $query->update(['phase' => $phase, 'status' => $status,
                 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
 
@@ -847,21 +883,56 @@ class MobileVariantRunService
         }, 3);
     }
 
+    private function retryableAgniRead(\Throwable $exception): bool
+    {
+        return $exception instanceof MobileVariantIncompleteRead || $exception instanceof HttpClientException
+            || ($exception instanceof \RuntimeException && ! $exception instanceof HttpExceptionInterface && ! $exception instanceof QueryException);
+    }
+
     private function claimImageUpload(stdClass $run, array $state, Lock $claim, string $channel = 'agni'): bool
     {
+        if (DB::transactionLevel() > 0) {
+            return false;
+        }
+
         return DB::transaction(function () use ($run, $state, $claim, $channel) {
             $query = DB::table('mobile_variant_runs')->where('id', $run->id);
             $locked = $query->lockForUpdate()->firstOrFail();
             $current = json_decode($locked->state, true, flags: JSON_THROW_ON_ERROR);
+            $key = $this->imageAttemptKey($run->id, $channel);
             if ($locked->phase !== $run->phase || isset($current[$channel.'_image_attempted_at'])
-                || ! $claim->isOwnedByCurrentProcess()) {
+                || ! $claim->isOwnedByCurrentProcess() || DB::table('mobile_variant_attempts')->where($key)->exists()) {
                 return false;
             }
-
+            DB::table('mobile_variant_attempts')->insert($key + [
+                'id' => (string) Str::uuid(), 'attempted_at' => now(), 'outcome' => 'attempted',
+            ]);
             $query->update(['state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
 
             return true;
         }, 3);
+    }
+
+    private function imageAttemptKey(string $runId, string $channel): array
+    {
+        $account = match ($channel) {
+            'agni' => self::ACCOUNT_KEYS[0], 'gita' => self::ACCOUNT_KEYS[1], 'tiktok' => self::ACCOUNT_KEYS[2],
+        };
+        return ['run_id' => $runId, 'account_key' => $account, 'mutation_kind' => 'upload_image', 'sequence' => 1];
+    }
+
+    // Commit the receipt or uncertainty in the same transaction as the account's state transition.
+    private function settleImageAttempt(stdClass $run, array $state, bool $rejected = false): void
+    {
+        $channel = match ($run->phase) {
+            'agni_submitting' => 'agni', 'gita_preparing' => 'gita', 'tiktok_preparing' => 'tiktok', default => null,
+        };
+        if ($channel === null || ! isset($state[$channel.'_image_attempted_at'])) {
+            return;
+        }
+        $outcome = isset($state[$channel.'_image_id']) ? 'verified' : ($rejected ? 'rejected' : 'submitted_unverified');
+        DB::table('mobile_variant_attempts')->where($this->imageAttemptKey($run->id, $channel))
+            ->where('outcome', 'attempted')->update(['outcome' => $outcome]);
     }
 
     private function revalidateAgniSource(MobileVariantShopeeGateway $gateway, stdClass $run, array $state): array
@@ -976,13 +1047,16 @@ class MobileVariantRunService
                     'Produk tujuan tidak ditemukan.', 'Relasi varian dimiliki stok lain.', self::AGNI_STOCK_CHANGED], true)
                     ? $row['reason'] : 'Periksa kembali data varian toko.';
             }
+            if (($public['status'] ?? null) === 'blocked' && in_array($row['reason_code'] ?? null, ['marketplace_rejected', 'preflight_blocked'], true)) {
+                $public['reason_code'] = $row['reason_code'];
+            }
             if (isset($row['message'])) {
                 $public['message'] = match ($public['status'] ?? null) {
                     'under_review' => 'Perubahan varian sedang ditinjau TikTok.',
                     'submitted_unverified' => 'Menunggu verifikasi perubahan varian.',
                     'verified' => 'Varian telah diverifikasi.',
                     'skipped' => 'Produk tujuan tidak ditemukan.',
-                    'blocked' => 'Periksa kembali data varian toko.',
+                    'blocked' => ($public['reason_code'] ?? null) === 'marketplace_rejected' ? 'Marketplace menolak perubahan varian.' : 'Periksa kembali data varian toko.',
                     default => 'Varian sedang diproses.',
                 };
             }
@@ -1003,6 +1077,7 @@ class MobileVariantRunService
             ($state['message'] ?? null) === self::AGNI_IMAGE_UNCONFIRMED => self::AGNI_IMAGE_UNCONFIRMED,
             $run->status === 'under_review' => 'Perubahan varian sedang ditinjau TikTok.',
             $run->status === 'submitted_unverified' => 'Menunggu verifikasi perubahan varian.',
+            ($accounts[self::ACCOUNT_KEYS[0]]['reason_code'] ?? null) === 'marketplace_rejected' => 'Shopee menolak perubahan varian Agni.',
             ($state['message'] ?? null) === self::AGNI_STOCK_CHANGED => self::AGNI_STOCK_CHANGED,
             $run->phase === 'blocked' => 'Periksa kembali data produk dan varian.',
             default => null,

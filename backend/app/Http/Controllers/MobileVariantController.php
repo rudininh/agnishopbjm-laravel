@@ -48,6 +48,13 @@ class MobileVariantController extends Controller
         return response()->json(['data' => $this->service->show($runId)]);
     }
 
+    public function replacementAsset(Request $request, string $runId): JsonResponse
+    {
+        abort_unless(array_keys($request->all()) === ['image'], 422, 'Unggahan hanya menerima satu gambar.');
+        $input = $request->validate(['image' => ['required', 'file']]);
+        return response()->json(['data' => $this->service->replacementAsset($runId, $input['image'])], 201);
+    }
+
     public function step(Request $request, string $runId): JsonResponse
     {
         abort_if($request->all() !== [], 422, 'Langkah varian tidak menerima parameter.');

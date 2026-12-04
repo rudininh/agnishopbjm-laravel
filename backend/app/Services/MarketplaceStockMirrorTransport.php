@@ -128,37 +128,49 @@ class MarketplaceStockMirrorTransport
 
     public function uploadShopeeVariantImage(string $accountKey, string $bytes): string
     {
-        $config = $this->context($accountKey, false, 8)['config'];
+        return ($this->prepareShopeeVariantImageUpload($accountKey, $bytes, null))();
+    }
+
+    public function prepareShopeeVariantImageUpload(string $accountKey, string $bytes, ?string $expectedShopId): \Closure
+    {
+        $context = $this->context($accountKey, false, 8);
+        if ($expectedShopId !== null && $context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Identitas toko Shopee berubah.');
+        }
+        $config = $context['config'];
         $path = '/api/v2/media_space/upload_image';
         $timestamp = time();
         $query = ['partner_id' => $config['partner_id'], 'timestamp' => $timestamp,
             'sign' => hash_hmac('sha256', $config['partner_id'].$path.$timestamp, $config['partner_key'])];
-        try {
-            $type = getimagesizefromstring($bytes)['mime'] ?? '';
-            $extension = match ($type) {
-                'image/jpeg' => 'jpg',
-                'image/png' => 'png',
-                'image/webp' => 'webp',
-                default => throw new \DomainException('Format gambar tidak valid.'),
-            };
-            $response = Http::timeout(12)->withOptions(['allow_redirects' => false])
-                ->attach('image', $bytes, 'variant.'.$extension, ['Content-Type' => $type])
-                ->post(rtrim($config['host'], '/').$path.'?'.http_build_query($query), ['scene' => 'normal']);
-            $json = $response->json();
-            $image = $json['response']['image_info']['image_id'] ?? null;
-            $list = $json['response']['image_info_list'] ?? null;
-            if ($image === null && is_array($list) && count($list) === 1
-                && in_array($list[0]['id'] ?? null, [0, '0'], true) && ($list[0]['error'] ?? null) === '') {
-                $image = $list[0]['image_info']['image_id'] ?? null;
-            }
-            if ($response->successful() && ($json['error'] ?? null) === '' && is_string($image) && $image !== '') {
-                return $image;
-            }
-        } catch (\Throwable) {
-            // Client exceptions can contain signed URLs.
-        }
+        $type = @getimagesizefromstring($bytes)['mime'] ?? '';
+        $extension = match ($type) {
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => throw new \DomainException('Format gambar tidak valid.'),
+        };
+        $request = Http::timeout(12)->withoutRedirecting()
+            ->attach('image', $bytes, 'variant.'.$extension, ['Content-Type' => $type]);
+        $url = rtrim($config['host'], '/').$path.'?'.http_build_query($query);
 
-        throw new \DomainException('Unggah gambar varian Shopee gagal.');
+        return function () use ($request, $url): string {
+            try {
+                $response = $request->post($url, ['scene' => 'normal']);
+                $json = $response->json();
+                $image = $json['response']['image_info']['image_id'] ?? null;
+                $list = $json['response']['image_info_list'] ?? null;
+                if ($image === null && is_array($list) && count($list) === 1
+                    && in_array($list[0]['id'] ?? null, [0, '0'], true) && ($list[0]['error'] ?? null) === '') {
+                    $image = $list[0]['image_info']['image_id'] ?? null;
+                }
+                if ($response->successful() && ($json['error'] ?? null) === '' && is_string($image) && $image !== '') {
+                    return $image;
+                }
+            } catch (\Throwable) {
+                // Client exceptions can contain signed URLs.
+            }
+            throw new \DomainException('Unggah gambar varian Shopee gagal.');
+        };
     }
 
     public function prepareShopeeModelSkuUpdate(string $sourceId, string $expectedShopId): \Closure

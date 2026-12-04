@@ -22,8 +22,16 @@ class MobileVariantShopeeGateway
         $sourceId = $this->id($draft['source_product_id']);
         $shop = $this->shop($accountKey);
         $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
-        $sourceRead = $accountKey === self::AGNI ? $read : $this->sourceRead($shop);
-        $source = $this->product($sourceRead, $sourceId);
+
+        return $this->accountSnapshot($accountKey, $shop, $sourceId, $draft['verified_source']['shop_id'] ?? null, $read, $budget);
+    }
+
+    private function accountSnapshot(string $accountKey, string $shop, string $sourceId, ?string $sourceShop,
+        Closure $read, ?MobileVariantScanBudget $budget, array $knownProducts = []): array
+    {
+        $source = $accountKey === self::AGNI
+            ? ($knownProducts[$sourceId] ?? $this->product($read, $sourceId))
+            : $this->product($this->sourceRead($shop, $sourceShop), $sourceId);
         $catalog = $this->catalog($read, $budget);
         $owners = [];
         $candidates = [];
@@ -38,7 +46,7 @@ class MobileVariantShopeeGateway
         foreach ($catalog as $rawId => $status) {
             $budget?->check();
             $id = (string) $rawId;
-            $product = $accountKey === self::AGNI && $id === $sourceId ? $source : $this->product($read, $id);
+            $product = $accountKey === self::AGNI && $id === $sourceId ? $source : ($knownProducts[$id] ?? $this->product($read, $id));
             $parentSku = trim($product['base']['item_sku']);
             if ($parentSku !== '') {
                 $owners[] = ['product_id' => $id, 'variant_id' => '0', 'seller_sku' => $parentSku];
@@ -85,7 +93,8 @@ class MobileVariantShopeeGateway
         $this->need(! in_array($product['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Produk Shopee telah dihapus.');
         if ($accountKey === self::GITA) {
             $sourceId = $this->id($draft['source_product_id']);
-            $source = $this->product($this->sourceRead($shop), $sourceId);
+            $sourceShop = $this->id($draft['verified_source']['shop_id'] ?? $this->shop(self::AGNI));
+            $source = $this->product($this->sourceRead($shop, $sourceShop), $sourceId);
             $this->need($this->gitaRelated($sourceId, $source, $product, $this->gitaLinks($sourceId)), 'Relasi produk Gita berubah.');
         }
         $this->need($modelId === null || isset($product['models'][$modelId]), 'Model Shopee yang dipilih tidak ditemukan.');
@@ -108,6 +117,7 @@ class MobileVariantShopeeGateway
         $metadata = $this->metadata($draft);
         $body = ['item_id' => (int) $productId];
         $mutations = [];
+        $before = [];
         if ($tier['changed']) {
             $mutations['update_tier_variation'] = $body + [
                 $product['tier_key'] => $tier['tiers'], 'model_list' => $tier['retained'],
@@ -123,12 +133,15 @@ class MobileVariantShopeeGateway
             $pin = ['model_id' => (int) $modelId];
             if ($existing['model_sku'] !== $sku || ! $this->matchesMetadata($existing, $metadata)) {
                 $mutations['update_model'] = $body + ['model' => [$pin + ['model_sku' => $sku] + $metadata]];
+                $before['update_model'] = $this->modelFields($existing, 'update_model', $metadata);
             }
             if (! $this->matchesNumber(data_get($existing, 'price_info.0.original_price'), $price)) {
                 $mutations['update_price'] = $body + ['price_list' => [$pin + ['original_price' => $price]]];
+                $before['update_price'] = $this->modelFields($existing, 'update_price', $metadata);
             }
             if ($stock !== null && $this->stock($existing) !== $stock) {
                 $mutations['update_stock'] = $body + ['stock_list' => [$pin + ['seller_stock' => $this->stockPayload($existing, $stock)]]];
+                $before['update_stock'] = $this->modelFields($existing, 'update_stock', $metadata);
             }
         }
 
@@ -137,8 +150,9 @@ class MobileVariantShopeeGateway
             'seller_sku' => $sku, 'variation_values' => $tier['values'], 'image_id' => $image, 'image_tier' => $tier['image_tier'],
             'price' => $price, 'stock' => $stock, 'metadata' => $metadata, 'mutations' => $mutations,
             'tier_before' => $tier['changed'] ? $this->tierState($product) : null,
+            'model_before' => $before,
             'existing_model_ids' => $action === 'add' ? array_column($product['variants'], 'id') : [],
-        ];
+        ] + ($accountKey === self::GITA ? ['source_product_id' => $sourceId, 'source_shop_id' => $sourceShop] : []);
     }
 
     public function upload(string $accountKey, array $asset): string
@@ -147,6 +161,15 @@ class MobileVariantShopeeGateway
         $this->need(is_string($asset['bytes'] ?? null) && $asset['bytes'] !== '', 'Data gambar varian tidak tersedia.');
 
         return $this->transport->uploadShopeeVariantImage($accountKey, $asset['bytes']);
+    }
+
+    public function prepareUpload(string $accountKey, array $asset): Closure
+    {
+        $this->channel($accountKey);
+        $this->need(is_string($asset['shop_id'] ?? null) && $asset['shop_id'] !== '', 'Identitas toko Shopee tidak tersedia.');
+        $this->need(is_string($asset['bytes'] ?? null) && $asset['bytes'] !== '', 'Data gambar varian tidak tersedia.');
+
+        return $this->transport->prepareShopeeVariantImageUpload($accountKey, $asset['bytes'], $asset['shop_id']);
     }
 
     public function prepareSubmission(string $accountKey, array $plan): Closure
@@ -160,10 +183,13 @@ class MobileVariantShopeeGateway
             && is_array($body) && (string) ($body['item_id'] ?? '') === $productId, 'Rencana mutasi Shopee tidak valid.');
         $shop = $this->id($plan['shop_id'] ?? null);
         $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
+        $modelId = $plan['variant_id'] ?? null;
+        $this->need($this->hasExclusiveSku($accountKey, $plan, $read, [], $modelId), 'SKU sudah digunakan produk atau model lain.');
+        // A catalog scan may take minutes. Re-read the exact product at the write boundary.
         $product = $this->product($read, $productId);
         $this->need(! in_array($product['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Produk Shopee telah dihapus.');
-        $modelId = $plan['variant_id'] ?? null;
         $this->need($modelId === null || isset($product['models'][$modelId]), 'Model Shopee yang dipilih tidak ditemukan.');
+        $this->need(trim($product['base']['item_sku']) !== $plan['seller_sku'], 'SKU sudah digunakan produk Shopee.');
         foreach ($product['variants'] as $variant) {
             $this->need($variant['id'] === $modelId || $variant['seller_sku'] !== $plan['seller_sku'], 'SKU sudah digunakan model lain.');
         }
@@ -186,6 +212,8 @@ class MobileVariantShopeeGateway
             $rows = $body[$list] ?? null;
             $this->need($modelId !== null && is_array($rows) && count($rows) === 1
                 && (string) ($rows[0]['model_id'] ?? '') === $modelId, 'ID model Shopee pada rencana berbeda.');
+            $this->need($this->modelFields($product['models'][$modelId], $kind, $plan['metadata']) === ($plan['model_before'][$kind] ?? null),
+                'Data model Shopee berubah sebelum pengiriman.');
         }
         $send = $this->transport->prepareShopeeVariantMutation($accountKey, $shop, '/api/v2/product/'.$kind);
 
@@ -336,7 +364,60 @@ class MobileVariantShopeeGateway
             return ['verified' => false];
         }
 
+        if (! $this->hasExclusiveSku($accountKey, $plan, $read, [$id => $product], $variant['id'])) {
+            return ['verified' => false];
+        }
+
         return ['verified' => true, 'product_id' => $id, 'variant_id' => $variant['id'], 'seller_sku' => $variant['seller_sku']];
+    }
+
+    private function hasExclusiveSku(string $account, array $plan, Closure $read, array $knownProducts, ?string $modelId): bool
+    {
+        $sourceId = $account === self::AGNI ? $plan['product_id'] : $this->id($plan['source_product_id'] ?? null);
+        $sourceShop = $account === self::AGNI ? $plan['shop_id'] : $this->id($plan['source_shop_id'] ?? null);
+        $budget = new MobileVariantScanBudget();
+        $snapshot = $this->accountSnapshot($account, $plan['shop_id'], $sourceId, $sourceShop, $read, $budget, $knownProducts);
+        $budget->check();
+        $this->need($snapshot['product_id'] === $plan['product_id'], 'Relasi produk Shopee berubah.');
+        foreach ($snapshot['sku_owners'] as $owner) {
+            if ($owner['seller_sku'] === $plan['seller_sku']
+                && ($owner['product_id'] !== $plan['product_id'] || $owner['variant_id'] !== $modelId)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function modelFields(array $model, string $kind, array $metadata): array
+    {
+        if ($kind === 'update_stock') {
+            $rows = data_get($model, 'stock_info_v2.seller_stock', []);
+
+            return array_map(fn (array $row) => [
+                'location_id' => $row['location_id'] ?? null, 'stock' => $this->numericField($row['stock'] ?? null),
+            ], $rows);
+        }
+        if ($kind === 'update_price') {
+            return ['price' => $this->numericField(data_get($model, 'price_info.0.original_price'))];
+        }
+
+        $fields = ['model_sku' => $model['model_sku']];
+        if (isset($metadata['weight'])) {
+            $fields['weight'] = $this->numericField($model['weight'] ?? null);
+        }
+        foreach ($metadata['dimension'] ?? [] as $side => $value) {
+            $fields[$side] = $this->numericField($model['dimension'][$side] ?? null);
+        }
+
+        return $fields;
+    }
+
+    private function numericField(mixed $value): ?string
+    {
+        $this->need($value === null || is_numeric($value), 'Data angka model Shopee tidak valid.');
+
+        return $value === null ? null : (string) (float) $value;
     }
 
     private function product(Closure $read, string $id): array
@@ -691,9 +772,9 @@ class MobileVariantShopeeGateway
             || preg_grep('/^INT-'.preg_quote($sourceId, '/').'(?:-|$)/iD', $targetSkus) !== [];
     }
 
-    private function sourceRead(string $targetShop): Closure
+    private function sourceRead(string $targetShop, ?string $sourceShop = null): Closure
     {
-        $sourceShop = $this->shop(self::AGNI);
+        $sourceShop ??= $this->shop(self::AGNI);
         $this->need($sourceShop !== $targetShop, 'Toko Shopee sumber dan tujuan sama.');
 
         return $this->transport->prepareShopeeVariantRead(self::AGNI, $sourceShop);

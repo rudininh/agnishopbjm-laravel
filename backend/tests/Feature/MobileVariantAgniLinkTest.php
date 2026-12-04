@@ -68,6 +68,7 @@ class MobileVariantAgniLinkTest extends TestCase
             }
 
             return Http::response(['error' => '', 'response' => match ($endpoint) {
+                'get_item_list' => ['total_count' => 0, 'has_next_page' => false],
                 'get_item_base_info' => ['item_list' => [[
                     'item_id' => 100, 'item_name' => 'Catalog', 'item_sku' => '', 'has_model' => true,
                 ]]],
@@ -98,8 +99,11 @@ class MobileVariantAgniLinkTest extends TestCase
             'id' => $this->model['model_id'] = 303,
         };
 
-        $this->assertSame('agni_mutating', $this->step()['phase']);
-        $this->assertSame(['get_item_base_info', 'get_model_list'], $this->requests);
+        $waiting = $this->step();
+        $this->assertSame('agni_mutating', $waiting['phase']);
+        $this->assertSame('submitted_unverified', $waiting['status']);
+        $this->assertSame('submitted_unverified', $waiting['accounts'][self::AGNI]['status'] ?? null);
+        $this->assertSame(['get_item_base_info', 'get_model_list', ...($field === 'id' ? array_fill(0, 6, 'get_item_list') : [])], $this->requests);
         $this->assertDatabaseCount('marketplace_listings', 0);
         $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->runId]);
         $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->runId, 'outcome' => 'verified']);
@@ -122,7 +126,7 @@ class MobileVariantAgniLinkTest extends TestCase
         $this->assertSame('202', $linked['accounts'][self::AGNI]['variant_id']);
         $this->assertSame('verified', $this->state()['plan']['source']['status']);
         $this->assertSame('tiktok_preparing', $this->step()['phase']);
-        $this->assertSame(['get_item_base_info', 'get_item_base_info', 'get_model_list'], $this->requests);
+        $this->assertSame(['get_item_base_info', 'get_item_base_info', 'get_model_list', ...array_fill(0, 6, 'get_item_list')], $this->requests);
         $this->assertDatabaseCount('stock_master', 1);
         $this->assertDatabaseCount('marketplace_listings', 1);
         $this->assertDatabaseCount('stock_adjustments', 1);
@@ -172,7 +176,7 @@ class MobileVariantAgniLinkTest extends TestCase
         DB::table('stock_master')->where('id', $id)->update(['stock_qty' => 8]);
 
         $this->assertSame('agni_mutating', $this->step()['phase']);
-        $this->assertSame(['get_item_base_info', 'get_model_list'], $this->requests);
+        $this->assertSame(['get_item_base_info', 'get_model_list', ...array_fill(0, 6, 'get_item_list')], $this->requests);
         $this->assertDatabaseCount('marketplace_listings', 0);
         $this->assertDatabaseHas('stock_master', ['id' => $id, 'stock_qty' => 8, 'shopee_sku' => null]);
         $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->runId]);
