@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use Closure;
+use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
@@ -37,37 +38,25 @@ class MobileVariantInterlock
     {
         $busy = 'Perubahan varian produk sedang berjalan. Coba lagi setelah proses selesai.';
         $connection = DB::connection();
-        $keys = array_map(static fn ($id) => 'mobile-variant-admission:'.MobileVariantInput::canonicalDecimalId($id), $products);
+        $keys = self::admissionKeys($products);
         if ($keys && $connection->getDriverName() === 'pgsql') {
-            // Mobile already owns its draft transaction. Legacy HTTP uses an independent
-            // transaction so a pooled backend stays pinned without changing legacy commits.
-            $owner = $shared ? $connection : app('db.factory')->make($connection->getConfig());
-            if (! $shared) {
-                $owner->beginTransaction();
+            abort_unless($connection->transactionLevel() > 0, 503, 'Koordinasi perubahan varian tidak tersedia.');
+            $connection->statement('SET LOCAL idle_in_transaction_session_timeout = 0');
+            $fn = $shared ? 'pg_try_advisory_xact_lock_shared' : 'pg_try_advisory_xact_lock';
+            foreach ($keys as $key) {
+                $row = $connection->selectOne("SELECT CASE WHEN {$fn}(hashtextextended(?, 0)) THEN 1 ELSE 0 END AS held", [$key]);
+                abort_unless((int) $row->held === 1, 409, $busy);
             }
-            try {
-                $owner->statement('SET LOCAL idle_in_transaction_session_timeout = 0');
-                $fn = $shared ? 'pg_try_advisory_xact_lock_shared' : 'pg_try_advisory_xact_lock';
-                foreach ($keys as $key) {
-                    $row = $owner->selectOne("SELECT CASE WHEN {$fn}(hashtextextended(?, 0)) THEN 1 ELSE 0 END AS held", [$key]);
-                    abort_unless((int) $row->held === 1, 409, $busy);
-                }
-            } catch (\Throwable $error) {
-                if (! $shared) {
-                    $owner->rollBack();
-                }
-                throw $error;
-            }
-            return static function () use ($owner, $shared): void {
-                if (! $shared) {
-                    $owner->rollBack();
-                }
-            };
+            return static function (): void {}; // PostgreSQL releases these locks when this transaction ends.
         }
 
-        // SQLite workers coordinate on the filesystem that holds their shared database.
-        $database = $connection->getDatabaseName();
-        $directory = $database === ':memory:' ? storage_path('framework/cache/data/mobile-variants') : $database.'.variant-locks';
+        if (! $keys) return static function (): void {};
+        // Use the file that SQLite actually opened, independent of the worker's working directory.
+        $main = collect($connection->select('PRAGMA database_list'))->firstWhere('name', 'main');
+        abort_unless($main !== null, 503, 'Koordinasi perubahan varian tidak tersedia.');
+        $database = $main->file === '' ? '' : realpath($main->file);
+        abort_if($database === false, 503, 'Koordinasi perubahan varian tidak tersedia.');
+        $directory = $database === '' ? storage_path('framework/cache/data/mobile-variants') : $database.'.variant-locks';
         $files = [];
         foreach ($keys as $key) {
             File::ensureDirectoryExists($directory);
@@ -80,6 +69,35 @@ class MobileVariantInterlock
             foreach ($files as $file) {
                 fclose($file);
             }
+        };
+    }
+
+    private static function admissionKeys(array $products): array
+    {
+        return array_values(array_unique(array_map(static fn ($id) => 'mobile-variant-admission:'.MobileVariantInput::canonicalDecimalId($id), $products)));
+    }
+
+    private static function postgresOwnershipCheck(Connection $connection, array $sources): Closure
+    {
+        $keys = self::admissionKeys($sources);
+        // Use the original PDO, transaction ID and locks. A replacement transaction can pass a ping.
+        $pdo = $connection->getPdo();
+        $xid = $pdo->query('SELECT pg_current_xact_id()::text')->fetchColumn();
+        $proof = $pdo->prepare(<<<'SQL'
+            SELECT count(*) FROM pg_locks
+            WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted AND mode = 'ExclusiveLock'
+              AND pg_current_xact_id_if_assigned()::text = ? AND objsubid = 1
+              AND ((classid::bigint << 32) | objid::bigint) IN
+                (SELECT hashtextextended(value, 0) FROM jsonb_array_elements_text(?::jsonb))
+            SQL);
+        $bindings = [$xid, json_encode($keys, JSON_THROW_ON_ERROR)];
+        return static function () use ($pdo, $proof, $bindings, $keys): void {
+            try {
+                $owned = $pdo->inTransaction() && $proof->execute($bindings) && (int) $proof->fetchColumn() === count($keys);
+            } catch (\PDOException) {
+                $owned = false;
+            }
+            abort_unless($owned, 503, 'Koordinasi varian terputus. Periksa hasil di Shopee sebelum melanjutkan.');
         };
     }
 
@@ -96,18 +114,25 @@ class MobileVariantInterlock
             $sources = array_unique([...$sources, ...$linked]);
         }
 
-        $release = self::claimSources($sources);
-        try {
-            foreach ($sources as $source) {
-                self::assertSourceAvailable($source);
+        $connection = DB::connection();
+        $postgres = $sources && $connection->getDriverName() === 'pgsql';
+        $operation = static function () use ($sources, $accounts, $gita, $product, $shop, $write, $connection, $postgres) {
+            $release = self::claimSources($sources);
+            try {
+                foreach ($sources as $source) {
+                    self::assertSourceAvailable($source);
+                }
+                if ($accounts->contains($gita)) {
+                    self::assertTargetAvailable($gita, $product, $shop);
+                }
+                $verify = $postgres ? self::postgresOwnershipCheck($connection, $sources) : null;
+                return $write($verify);
+            } finally {
+                $release();
             }
-            if ($accounts->contains($gita)) {
-                self::assertTargetAvailable($gita, $product, $shop);
-            }
-            return $write();
-        } finally {
-            $release();
-        }
+        };
+        // Keep guard reads, dispatch and local persistence on the same pooled connection. Never replay this closure.
+        return $postgres && $connection->transactionLevel() === 0 ? $connection->transaction($operation, 1) : $operation();
     }
 
     public static function assertTargetAvailable(string $account, string $product, ?string $shop = null): void

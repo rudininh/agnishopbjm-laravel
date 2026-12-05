@@ -2,14 +2,68 @@
 
 namespace Tests\Feature;
 
+use App\Services\MobileVariantInterlock;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\Process;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Tests\TestCase;
 
 class MobileVariantConcurrentStartTest extends TestCase
 {
+    public static function sqliteAliases(): array
+    {
+        return [['relative'], ['symlink']];
+    }
+
+    #[DataProvider('sqliteAliases')]
+    public function test_sqlite_aliases_share_admission_across_working_directories(string $alias): void
+    {
+        $relative = 'storage/framework/testing/variant-path-'.Str::uuid();
+        $dir = base_path($relative);
+        File::makeDirectory($dir, 0755, true);
+        $database = $dir.'/fixture.sqlite';
+        touch($database);
+        $originalDir = getcwd();
+        $originalConnection = DB::getDefaultConnection();
+        $release = null;
+        try {
+            chdir($dir);
+            $aliasPath = $relative.'/fixture.sqlite';
+            if ($alias === 'symlink') {
+                $aliasPath = $dir.'/alias.sqlite';
+                $linked = @symlink($database, $aliasPath);
+                if (! $linked && PHP_OS_FAMILY === 'Windows') {
+                    $linked = (new Process(['cmd', '/d', '/c', 'mklink', 'alias.sqlite', 'fixture.sqlite'], $dir))->run() === 0;
+                }
+                if (! $linked) $this->markTestSkipped('The filesystem does not permit file symlinks.');
+            }
+            config(['database.connections.variant_relative' => ['driver' => 'sqlite', 'database' => $aliasPath],
+                'database.connections.variant_absolute' => ['driver' => 'sqlite', 'database' => $database]]);
+            DB::setDefaultConnection('variant_relative');
+            DB::statement('CREATE TABLE fixture (id INTEGER)');
+            $release = MobileVariantInterlock::claimSources(['10']);
+            DB::setDefaultConnection('variant_absolute');
+            $this->assertSame(0, DB::table('fixture')->count());
+            try {
+                $participant = MobileVariantInterlock::claimSources(['00010'], shared: true);
+                $participant();
+                $this->fail('Both paths opened the same database and admitted conflicting operations.');
+            } catch (HttpExceptionInterface $error) {
+                $this->assertSame(409, $error->getStatusCode());
+            }
+        } finally {
+            if ($release !== null) $release();
+            DB::purge('variant_relative');
+            DB::purge('variant_absolute');
+            DB::setDefaultConnection($originalConnection);
+            chdir($originalDir);
+            File::deleteDirectory($dir);
+        }
+    }
+
     public function test_two_workers_replay_the_same_request_and_refuse_a_different_request(): void
     {
         $dir = sys_get_temp_dir().'/variant-admission-'.Str::uuid();
