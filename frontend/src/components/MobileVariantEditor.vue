@@ -89,6 +89,7 @@ const channels = [
 ]
 const labels = { verified: 'Terverifikasi', skipped: 'Dilewati', blocked: 'Perlu tindakan', running: 'Sedang diproses',
   under_review: 'Menunggu peninjauan', submitted_unverified: 'Hasil belum pasti' }
+const maxImageBytes = 5 * 1024 * 1024
 const sides = { length: 'Panjang', width: 'Lebar', height: 'Tinggi' }
 const message = ref('')
 const heading = ref(null)
@@ -121,7 +122,7 @@ function initialTiers() {
 function outcome(account) {
   const row = run.value.accounts?.[account]
   if (row?.reason_code === 'marketplace_rejected') return 'Ditolak marketplace'
-  return labels[row?.status] || (row?.action === 'skip' ? 'Dilewati' : 'Belum diproses')
+  return labels[row?.status] || ({ skip: labels.skipped, blocked: labels.blocked })[row?.action] || 'Belum diproses'
 }
 async function perform(action) {
   if (busy.value) return
@@ -153,17 +154,49 @@ function upload(channel, input) {
   const file = input.files?.[0]
   if (!file) return
   input.value = ''
-  return perform(async () => {
-    if (!['image/jpeg', 'image/png'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-      throw new Error('Pilih JPEG atau PNG maksimal 5 MiB.')
+  return perform(() => stagePhoto(channel, file))
+}
+async function stagePhoto(channel, file) {
+  if (!['image/jpeg', 'image/png'].includes(file.type) || file.size > maxImageBytes) {
+    throw new Error('Pilih JPEG atau PNG maksimal 5 MiB.')
+  }
+  const asset = await runner.upload(file)
+  if (!mounted) return
+  const url = URL.createObjectURL(file)
+  staged.set(url, asset.asset_id)
+  if (run.value) replacements.set(channel, asset.asset_id)
+  draft.value.setPhoto(channel, url)
+}
+async function stageCachedPhoto() {
+  const photo = draft.value.photos.agni
+  if (!photo || staged.has(photo)) return
+  const fallback = 'Foto katalog belum dapat disiapkan. Unggah foto Agni dari perangkat, lalu simpan kembali.'
+  try {
+    const url = new URL(photo, globalThis.location?.href)
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error()
+    const res = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
+      signal: AbortSignal.timeout(20000) })
+    const type = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+    if (!res.ok || !['image/jpeg', 'image/png'].includes(type) || Number(res.headers.get('content-length')) > maxImageBytes) {
+      throw new Error()
     }
-    const asset = await runner.upload(file)
-    if (!mounted) return
-    const url = URL.createObjectURL(file)
-    staged.set(url, asset.asset_id)
-    if (run.value) replacements.set(channel, asset.asset_id)
-    draft.value.setPhoto(channel, url)
-  })
+    const reader = res.body.getReader()
+    const chunks = []
+    let size = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > maxImageBytes) {
+        await reader.cancel()
+        throw new Error()
+      }
+      chunks.push(value)
+    }
+    if (mounted) await stagePhoto('agni', new Blob(chunks, { type }))
+  } catch {
+    throw new Error(fallback)
+  }
 }
 function fields() {
   const values = {}
@@ -197,6 +230,8 @@ async function advance() {
 function save() {
   return perform(async () => {
     if (!showForm.value || !supportedCorrection.value) return
+    if (!run.value) await stageCachedPhoto()
+    if (!mounted) return
     const input = fields()
     if (run.value) {
       await runner.correct(input)

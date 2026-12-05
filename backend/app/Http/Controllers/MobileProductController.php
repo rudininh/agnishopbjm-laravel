@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Services\MobileStockAdjustmentService;
 use App\Services\MobileAgniCatalogService;
+use App\Services\MobileVariantInput;
 use DomainException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -94,30 +95,11 @@ class MobileProductController extends Controller
             $price = (float) $request->input('price');
             $costPrice = $request->filled('cost_price') ? (float) $request->input('cost_price') : null;
 
-            $shopId = $catalog->sourceShopId();
-            if ($shopId === null) {
-                return response()->json(['success' => false, 'message' => 'Akun Shopee AgniShopBJM belum dapat diidentifikasi.'], 503);
-            }
-            $isSource = DB::table('shopee_product')->where('item_id', $productId)->where('shop_id', $shopId)
-                ->where(function ($query) {
-                    $query->whereNull('status')->orWhere('status', '!=', 'DELETED');
-                })->exists();
-            if (! $isSource) {
-                return response()->json(['success' => false, 'message' => 'Produk Shopee AgniShopBJM tidak ditemukan.'], 404);
-            }
-
-            $this->ensureMobileProductColumns();
             $data = ['price' => $price, 'updated_at' => now()];
             if ($costPrice !== null) {
                 $data['cost_price'] = $costPrice;
             }
-            $updated = DB::table('shopee_product_model')
-                ->where('item_id', $productId)->where('model_id', $variantId)->update($data);
-            if ($updated < 1) {
-                return response()->json(['success' => false, 'message' => 'Varian Shopee AgniShopBJM tidak ditemukan.'], 404);
-            }
-
-            return response()->json([
+            return $this->saveAgniPrices($catalog, $productId, $variantId, $data, [
                 'success' => true,
                 'message' => 'Harga berhasil diperbarui',
                 'data' => ['product_id' => $productId, 'variant_id' => $variantId, 'price' => $price, 'cost_price' => $costPrice],
@@ -152,27 +134,7 @@ class MobileProductController extends Controller
             $variantId = (string) $request->input('variant_id');
             $costPrice = (float) $request->input('cost_price');
 
-            $shopId = $catalog->sourceShopId();
-            if ($shopId === null) {
-                return response()->json(['success' => false, 'message' => 'Akun Shopee AgniShopBJM belum dapat diidentifikasi.'], 503);
-            }
-            $isSource = DB::table('shopee_product')->where('item_id', $productId)->where('shop_id', $shopId)
-                ->where(function ($query) {
-                    $query->whereNull('status')->orWhere('status', '!=', 'DELETED');
-                })->exists();
-            if (! $isSource) {
-                return response()->json(['success' => false, 'message' => 'Produk Shopee AgniShopBJM tidak ditemukan.'], 404);
-            }
-
-            $this->ensureMobileProductColumns();
-            $updated = DB::table('shopee_product_model')
-                ->where('item_id', $productId)->where('model_id', $variantId)
-                ->update(['cost_price' => $costPrice, 'updated_at' => now()]);
-            if ($updated < 1) {
-                return response()->json(['success' => false, 'message' => 'Varian Shopee AgniShopBJM tidak ditemukan.'], 404);
-            }
-
-            return response()->json([
+            return $this->saveAgniPrices($catalog, $productId, $variantId, ['cost_price' => $costPrice, 'updated_at' => now()], [
                 'success' => true,
                 'message' => 'Harga modal berhasil diupdate',
             ]);
@@ -182,6 +144,37 @@ class MobileProductController extends Controller
                 'message' => 'Gagal update harga modal: '.$exception->getMessage(),
             ], $exception->getCode() >= 400 && $exception->getCode() < 600 ? $exception->getCode() : 500);
         }
+    }
+
+    private function saveAgniPrices(MobileAgniCatalogService $catalog, string $productId, string $variantId, array $data, array $success): JsonResponse
+    {
+        $shopId = $catalog->sourceShopId();
+        if ($shopId === null) {
+            return response()->json(['success' => false, 'message' => 'Akun Shopee AgniShopBJM belum dapat diidentifikasi.'], 503);
+        }
+        $sourceId = DB::table('shopee_product')->where('item_id', $productId)->where('shop_id', $shopId)
+            ->where(function ($query) {
+                $query->whereNull('status')->orWhere('status', '!=', 'DELETED');
+            })->value('item_id');
+        if ($sourceId === null) {
+            return response()->json(['success' => false, 'message' => 'Produk Shopee AgniShopBJM tidak ditemukan.'], 404);
+        }
+
+        $this->ensureMobileProductColumns();
+        return DB::transaction(function () use ($sourceId, $variantId, $data, $success) {
+            // Serialize against run creation even when neither action has created a guard row yet.
+            $guardId = MobileVariantInput::canonicalDecimalId((string) $sourceId);
+            DB::table('mobile_variant_guards')->insertOrIgnore(['source_product_id' => $guardId]);
+            $guard = DB::table('mobile_variant_guards')->where('source_product_id', $guardId)->lockForUpdate()->firstOrFail();
+            if ($guard->run_id !== null) {
+                return response()->json(['success' => false, 'message' => 'Proses varian produk ini masih aktif. Periksa status proses varian.'], 409);
+            }
+            $updated = DB::table('shopee_product_model')->where('item_id', $sourceId)->where('model_id', $variantId)->update($data);
+            if ($updated < 1) {
+                return response()->json(['success' => false, 'message' => 'Varian Shopee AgniShopBJM tidak ditemukan.'], 404);
+            }
+            return response()->json($success);
+        }, 3);
     }
 
     public function profitCalculation(Request $request): JsonResponse

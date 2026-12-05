@@ -218,6 +218,30 @@ class MobileAgniCatalogTest extends TestCase
         $this->assertSame(1, (int) DB::table('shopee_product')->where('item_id', '10')->value('stock'));
     }
 
+    public function test_both_legacy_price_routes_observe_the_active_variant_run_until_its_guard_is_released(): void
+    {
+        $this->actingAs(User::factory()->create(), 'sanctum');
+        $this->product('10', '11', 'Agni product');
+        $this->model('10', '101', 'Red', 'RED', 5);
+        $this->postJson('/api/mobile/variant-runs', [
+            'source_product_id' => '00010', 'operation' => 'add', 'request_key' => (string) \Illuminate\Support\Str::uuid(),
+            'variation_values' => [['name' => 'Color', 'value' => 'Black']], 'seller_sku' => 'BLACK',
+            'prices' => ['agni' => 1000], 'initial_stock' => 0,
+        ])->assertOk();
+        $price = ['marketplace' => 'shopee', 'product_id' => '10', 'variant_id' => '101', 'price' => 2400, 'cost_price' => 500];
+        $this->postJson('/api/mobile/products/update-stock-price', $price)->assertConflict();
+        $this->postJson('/api/mobile/products/update-cost-price', $price)->assertConflict();
+        $this->assertSame(0, (int) DB::table('shopee_product_model')->value('price'));
+
+        DB::table('mobile_variant_guards')->where('source_product_id', '10')->update(['run_id' => null]);
+        $this->postJson('/api/mobile/products/update-stock-price', $price)->assertOk();
+        $this->postJson('/api/mobile/products/update-cost-price', [...$price, 'cost_price' => 600])->assertOk();
+        $model = DB::table('shopee_product_model')->first();
+        $this->assertSame(2400, (int) $model->price);
+        $this->assertSame(600, (int) $model->cost_price);
+        Http::assertNothingSent();
+    }
+
     public function test_price_save_rejects_other_accounts_and_stock_writes(): void
     {
         $this->actingAs(User::factory()->create(), 'sanctum');

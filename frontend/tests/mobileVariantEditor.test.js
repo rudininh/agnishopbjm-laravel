@@ -9,6 +9,8 @@ const response = data => ({ data: { data } })
 const run = (status, phase, extra = {}) => ({ run_id: 'saved', source_product_id: '12', operation: 'add',
   phase, status, accounts: {}, required_fields: [], ...extra })
 const asset = '123e4567-e89b-12d3-a456-426614174000'
+const cachedUrl = 'https://cdn.example.test/catalog/photo.jpg'
+const cachedProduct = { ...product, variants: [{ ...product.variants[0], image_url: cachedUrl }] }
 async function detail(t, overrides = {}, detailProduct = product) {
   const api = { get: async url => ({ data: { success: true, data: url.endsWith('detail') ? detailProduct : [detailProduct],
     pagination: { current_page: 1, last_page: 1 } } }), source: async () => response(null), ...overrides }
@@ -187,4 +189,50 @@ test('closing the status panel keeps the legacy price button disabled for an act
   assert.equal(price.props.disabled, true)
   await price.props.onClick()
   assert.equal(writes, 0)
+})
+
+test('cached Agni photo is uploaded once and inherited without replacing an explicitly staged Gita photo', async t => {
+  const override = 'ef895690-732a-4697-8c58-c2fca3e04710'
+  const reads = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    reads.push(String(url))
+    assert.equal(options.credentials, 'omit')
+    return new Response(new Blob(['cached'], { type: 'image/jpeg' }))
+  })
+  let payload
+  const view = await detail(t, {
+    upload: async file => response({ asset_id: await file.text() === 'cached' ? asset : override }),
+    start: async data => { payload = data; return response(run('completed', 'completed')) },
+  }, cachedProduct)
+  await click(view, 'Edit Varian'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  await field(view, 'image-gita').props.onChange({target: {files: [new Blob(['override'], {type:'image/png'})]}})
+  await submit(view); await tick()
+  assert.deepEqual(reads, [cachedUrl])
+  assert.deepEqual(payload.images, { agni: asset, gita: override, tiktok: asset })
+})
+
+test('an inaccessible cached photo requires a manual upload before saving', async t => {
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('CORS') })
+  const payloads = []
+  const view = await detail(t, {
+    upload: async () => response({ asset_id: asset }),
+    start: async data => { payloads.push(data); return response(run('completed', 'completed')) },
+  }, cachedProduct)
+  await click(view, 'Edit Varian'); await tick()
+  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  await submit(view); await tick()
+  assert.equal(payloads.length, 0)
+  assert.match(view.text(view.root), /unggah.*foto.*Agni/i)
+  await field(view, 'image-agni').props.onChange({target: {files: [new Blob(['manual'], {type:'image/png'})]}})
+  await submit(view); await tick()
+  assert.deepEqual(payloads[0].images, { agni: asset, gita: asset, tiktok: asset })
+})
+
+test('blocked preflight action without a status shows the reason and action needed', async t => {
+  const view = await detail(t, {source: async () => response(run('blocked', 'blocked', {accounts: {
+    'shopee-agnishopbjm': {action: 'blocked', reason: 'SKU sudah digunakan.'},
+  }}))})
+  const row = view.all().find(el => el.type === 'li' && view.text(el).includes('SKU sudah digunakan.'))
+  assert.match(view.text(row), /Perlu tindakan/)
 })
