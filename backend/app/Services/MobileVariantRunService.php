@@ -36,6 +36,7 @@ class MobileVariantRunService
             return $this->replay($existing, $hash);
         }
 
+        $admission = MobileVariantInterlock::claimSource($productId);
         try {
             return DB::transaction(function () use ($input, $requestKey, $productId, $hash): array {
                 $lockedGuard = MobileVariantInterlock::lockSource($productId);
@@ -79,6 +80,8 @@ class MobileVariantRunService
                 return $this->replay($existing, $hash);
             }
             throw $exception;
+        } finally {
+            $admission->release();
         }
     }
 

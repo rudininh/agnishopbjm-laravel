@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
@@ -30,16 +32,40 @@ class MobileVariantInterlock
         }
     }
 
-    public static function assertShopeeAvailable(string $shop, string $product): void
+    public static function claimSource(string $product): Lock
+    {
+        $lock = Cache::lock('mobile-variant-admission:'.MobileVariantInput::canonicalDecimalId($product), 900);
+        abort_unless($lock->get(), 409, 'Perubahan varian produk sedang berjalan. Coba lagi setelah proses selesai.');
+        return $lock;
+    }
+
+    public static function duringShopeeWrite(string $shop, string $product, callable $write): mixed
     {
         // Compare the signed shop, since legacy requests can supply credentials and a different account label.
         [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
         $accounts = DB::table('shopee_tokens')->where('shop_id', $shop)->whereRaw('is_active IS TRUE')->pluck('account_key');
-        if ($accounts->isEmpty() || $accounts->contains($agni)) {
-            self::assertSourceAvailable($product);
+        $sources = $accounts->contains($agni) ? [$product] : [];
+        if ($accounts->contains($gita)) {
+            $linked = DB::table('marketplace_listings as t')->join('marketplace_listings as s', 's.stock_master_id', '=', 't.stock_master_id')
+                ->where('t.account_key', $gita)->where('t.remote_product_id', $product)
+                ->where('s.account_key', $agni)->pluck('s.remote_product_id');
+            $sources = array_unique([...$sources, ...$linked]);
         }
-        if ($accounts->isEmpty() || $accounts->contains($gita)) {
-            self::assertTargetAvailable($gita, $product, $shop);
+
+        $locks = [];
+        try {
+            foreach ($sources as $source) {
+                $locks[] = self::claimSource($source);
+                self::assertSourceAvailable($source);
+            }
+            if ($accounts->contains($gita)) {
+                self::assertTargetAvailable($gita, $product, $shop);
+            }
+            return $write();
+        } finally {
+            foreach ($locks as $lock) {
+                $lock->release();
+            }
         }
     }
 

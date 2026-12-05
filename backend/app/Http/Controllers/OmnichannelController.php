@@ -10753,9 +10753,12 @@ class OmnichannelController extends Controller
         abort_if($itemId <= 0, 422, 'Item ID Shopee wajib diisi.');
         abort_if($shopId <= 0 || $accessToken === '', 422, 'Token Shopee aktif belum lengkap. Jalankan AUTH / REFRESH Shopee dulu.');
 
-        if (! $dryRun) {
-            MobileVariantInterlock::assertShopeeAvailable((string) $shopId, (string) $itemId);
-        }
+        $run = fn () => $this->applyShopeeVariants($config, $shopId, $accessToken, $itemId, $data['variants'], $dryRun);
+        return $dryRun ? $run() : MobileVariantInterlock::duringShopeeWrite((string) $shopId, (string) $itemId, $run);
+    }
+
+    private function applyShopeeVariants(array $config, int $shopId, string $accessToken, int $itemId, array $variants, bool $dryRun): JsonResponse
+    {
         $modelPayload = $this->fetchShopeeModelList($config, $shopId, $accessToken, $itemId);
         $models = data_get($modelPayload, 'model', []);
         $standardiseTierVariation = data_get($modelPayload, 'standardise_tier_variation', []);
@@ -10766,7 +10769,7 @@ class OmnichannelController extends Controller
         abort_if(! is_array($activeTierVariation) || $activeTierVariation === [], 422, 'Produk Shopee belum punya tier variation. Untuk produk tanpa varian perlu init_tier_variation dulu.');
         abort_if(count($activeTierVariation) > 2, 422, 'Tool ini sementara hanya menangani produk Shopee maksimal 2 level varian.');
 
-        $requestedVariants = $this->normalizeShopeeAddVariantRows($data['variants'], (string) $itemId);
+        $requestedVariants = $this->normalizeShopeeAddVariantRows($variants, (string) $itemId);
         abort_if($requestedVariants === [], 422, 'Tidak ada varian valid untuk ditambahkan ke Shopee.');
 
         $tierCount = count($activeTierVariation);
