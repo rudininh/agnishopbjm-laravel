@@ -13,6 +13,7 @@ use Tests\TestCase;
 class StockHubTiktokVariantRepairTest extends TestCase
 {
     use RefreshDatabase;
+    private ?\Closure $onLeaseAcquired = null;
     private string $base = '/api/stock-hub/tiktok-variant-repairs';
     private array $sourceData;
     private array $live;
@@ -71,7 +72,52 @@ class StockHubTiktokVariantRepairTest extends TestCase
             };
         });
         $this->app->instance(StockHubTiktokVariantGateway::class,$gateway);
-        $lease=Mockery::mock(MarketplaceStockMirrorLease::class); $lease->shouldReceive('acquire')->andReturnUsing(function(){if($this->coordinationBusy)throw new \App\Services\MarketplaceOperationBusy();}); $lease->shouldReceive('renew')->andReturnNull(); $lease->shouldReceive('release')->andReturnNull(); $this->app->instance(MarketplaceStockMirrorLease::class,$lease);
+        $lease=Mockery::mock(MarketplaceStockMirrorLease::class); $lease->shouldReceive('acquire')->andReturnUsing(function(){if($this->coordinationBusy)throw new \App\Services\MarketplaceOperationBusy(); if ($this->onLeaseAcquired) { ($this->onLeaseAcquired)(); }}); $lease->shouldReceive('renew')->andReturnNull(); $lease->shouldReceive('release')->andReturnNull(); $this->app->instance(MarketplaceStockMirrorLease::class,$lease);
+    }
+
+    public function test_existing_worker_pauses_before_submission_while_mobile_owns_the_product(): void
+    {
+        $run = $this->start();
+        $url = $this->base.'/runs/'.$run['run_id'];
+        for ($i = 0; $run['status'] !== 'submitting' && $i < 20; $i++) {
+            $run = $this->postJson($url.'/step')->assertOk()->json('data');
+        }
+        $this->assertSame('submitting', $run['status']);
+        // Simulate overlapping rows created before the two workflows shared their guard.
+        $mobile = (string) Str::uuid();
+        DB::table('mobile_variant_runs')->insert(['id' => $mobile, 'request_key' => (string) Str::uuid(),
+            'request_hash' => str_repeat('a', 64), 'source_product_id' => '10', 'operation' => 'add',
+            'phase' => 'awaiting_reconciliation', 'status' => 'submitted_unverified', 'state' => '{}']);
+        $this->onLeaseAcquired = function () use ($mobile) {
+            // Another source can resolve to the same remote parent before this worker gets the lease.
+            DB::table('mobile_variant_runs')->where('id', $mobile)->update(['source_product_id' => '20',
+                'state' => json_encode(['plan' => ['accounts' => ['tiktok-agnishopbjm' => ['product_id' => '900']]]])]);
+            DB::table('mobile_variant_guards')->updateOrInsert(['source_product_id' => '20'], ['run_id' => $mobile]);
+        };
+        $this->postJson($url.'/step')->assertConflict();
+        $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'submitting');
+        $this->assertNull(DB::table('stock_hub_tiktok_variant_repair_runs')->where('id', $run['run_id'])->value('attempted_at'));
+        $this->assertSame(0, $this->edits);
+        $this->onLeaseAcquired = null;
+        DB::table('mobile_variant_guards')->where('run_id', $mobile)->update(['run_id' => null]);
+        $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.status', 'verifying');
+        $this->assertSame(1, $this->edits);
+    }
+
+    public function test_mobile_start_waits_for_the_existing_tiktok_worker(): void
+    {
+        $run = $this->start();
+        // Older legacy runs could persist the operator's zero-padded product identifier.
+        DB::table('stock_hub_tiktok_variant_repair_runs')->where('id', $run['run_id'])->update(['source_product_id' => '00010']);
+        $this->actingAs(\App\Models\User::factory()->create());
+        $this->postJson('/api/mobile/variant-runs', [
+            'request_key' => (string) Str::uuid(), 'source_product_id' => '00010', 'operation' => 'add',
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']], 'seller_sku' => 'BLUE',
+            'prices' => ['agni' => 1500], 'initial_stock' => 0,
+        ])->assertConflict();
+        $this->assertDatabaseCount('mobile_variant_runs', 0);
+        $this->getJson($this->base.'/runs/'.$run['run_id'])->assertOk()->assertJsonPath('data.status', 'preparing');
+        Http::assertNothingSent();
     }
     private function start(?string $key=null): array { return $this->postJson($this->base.'/runs',['source_product_id'=>'10','request_key'=>$key??(string)Str::uuid()])->assertOk()->json('data'); }
     private function step(array $run): array { return $this->postJson($this->base.'/runs/'.$run['run_id'].'/step')->assertOk()->json('data'); }

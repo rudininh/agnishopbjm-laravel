@@ -4,6 +4,7 @@ namespace App\Services;
 
 use Illuminate\Support\Facades\{DB, Schema};
 use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 /** Durable, explicit Agni identity correction. Attempted edits are never replayed. */
 class StockHubTiktokVariantRepairService
@@ -17,6 +18,7 @@ class StockHubTiktokVariantRepairService
     public function start(string $source,string $key,bool $allowInactive = false): array
     {
         $id=DB::transaction(function()use($source,$key,$allowInactive) {
+            MobileVariantInterlock::assertLegacyStartAvailable($source);
             $this->coordinationGuard('source:'.$source);
             $guard=$this->guard('source:'.$source);
             $repeat=DB::table(self::TABLE)->where('request_key',$key)->first();
@@ -74,13 +76,15 @@ class StockHubTiktokVariantRepairService
                 if($row->attempted_at)$state['verification']=['checked_at'=>now()->utc()->toIso8601String(),'outcome'=>'unavailable','code'=>'coordination_busy'];
                 $this->save($id,$this->status($row),$state,'Menunggu proses marketplace lain selesai. Progres perbaikan tersimpan.');return $this->show($id);
             }
+            MobileVariantInterlock::assertTiktokStepAvailable($row);
             if(isset($state['target_shop_id']))$this->gateway->assertShop($state['target_shop_id']);
             if($row->attempted_at)$this->readback($row,$state);
             elseif($row->status==='preparing')$this->prepare($row,$state);
             elseif($row->status==='scanning')$this->scan($row,$state);
             elseif($row->status==='uploading')$this->upload($row,$state);
             elseif($row->status==='submitting')$this->submit($row,$state);
-        }catch(StockHubTiktokProductRejected $e){$fresh=$this->row($id);if($fresh->attempted_at)$state=json_decode($fresh->state,true,512,JSON_THROW_ON_ERROR);$this->save($id,'rejected',$state,$e->getMessage());}
+        }catch(ConflictHttpException $e){throw $e;}
+        catch(StockHubTiktokProductRejected $e){$fresh=$this->row($id);if($fresh->attempted_at)$state=json_decode($fresh->state,true,512,JSON_THROW_ON_ERROR);$this->save($id,'rejected',$state,$e->getMessage());}
         catch(\Throwable $e){$fresh=$this->row($id);$attempted=$fresh->attempted_at!==null;if($attempted){
                 $state=json_decode($fresh->state,true,512,JSON_THROW_ON_ERROR);
                 $state['verification']=['checked_at'=>now()->utc()->toIso8601String(),'outcome'=>'unavailable','code'=>$e instanceof MarketplaceTokenExpired?'token_expired':'check_failed'];

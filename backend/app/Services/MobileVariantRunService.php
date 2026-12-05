@@ -38,15 +38,19 @@ class MobileVariantRunService
 
         try {
             return DB::transaction(function () use ($input, $requestKey, $productId, $hash): array {
-                DB::table('mobile_variant_guards')->insertOrIgnore(['source_product_id' => $productId]);
-                $guard = DB::table('mobile_variant_guards')->where('source_product_id', $productId);
-                $lockedGuard = $guard->lockForUpdate()->first();
+                $lockedGuard = MobileVariantInterlock::lockSource($productId);
 
                 if ($existing = $this->findRequest($requestKey)) {
                     return $this->replay($existing, $hash);
                 }
 
                 abort_if($lockedGuard->run_id !== null, 409, 'Produk ini masih memiliki proses varian aktif.');
+                try {
+                    StockHubTiktokVariantInterlock::assertAdditionAvailable($productId);
+                    StockHubTiktokVariantInterlock::assertRepairAvailable($productId);
+                } catch (DomainException $exception) {
+                    abort(409, $exception->getMessage());
+                }
 
                 $this->images->validateForDraft($input['images'] ?? [], $requestKey);
                 $runId = (string) Str::uuid();
@@ -65,7 +69,7 @@ class MobileVariantRunService
                     'updated_at' => $timestamp,
                 ];
                 DB::table('mobile_variant_runs')->insert($row);
-                $guard->update(['run_id' => $runId]);
+                DB::table('mobile_variant_guards')->where('source_product_id', $productId)->update(['run_id' => $runId]);
 
                 return $this->snapshot((object) $row);
             }, 3);

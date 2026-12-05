@@ -4,6 +4,7 @@ namespace App\Services;
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 /** Durable one-product additions. An uncertain partial edit is read back, never replayed. */
 class StockHubTiktokVariantService
@@ -27,6 +28,7 @@ class StockHubTiktokVariantService
     {
         $hash = hash('sha256', json_encode([$source, $context], JSON_THROW_ON_ERROR));
         $id = DB::transaction(function () use ($source, $key, $context, $hash): string {
+            MobileVariantInterlock::assertLegacyStartAvailable($source);
             $guard = $this->lockedGuard('source:'.$source);
             try { StockHubTiktokVariantInterlock::assertRepairAvailable($source); }
             catch (\DomainException $e) { abort(409, $e->getMessage()); }
@@ -90,6 +92,7 @@ class StockHubTiktokVariantService
         $owner=(string)Str::uuid();$keys=['source:'.$source,'target:'.$prior->target_product_id];
         DB::transaction(function()use($keys,$id,$owner){
             $row=$this->row($id);$state=json_decode($row->state,true,512,JSON_THROW_ON_ERROR);
+            MobileVariantInterlock::assertLegacyStartAvailable($row->source_product_id);
             abort_unless($this->canRecoverMissing($row,$state),409,'Periksa Status terbaru sebelum menambahkan varian yang belum ada.');
             foreach($keys as $key){
                 $guard=$this->lockedGuard($key);
@@ -168,6 +171,7 @@ class StockHubTiktokVariantService
                 throw $e;
             }
             unset($state['failure_kind']);
+            MobileVariantInterlock::assertTiktokStepAvailable($row);
             if (isset($state['target_shop_id'])) { $this->gateway->assertTargetShop($state['target_shop_id']); }
             if ($row->attempted_at) {
                 $this->readback($row, $state);
@@ -180,6 +184,8 @@ class StockHubTiktokVariantService
             } elseif ($row->status === 'submitting') {
                 $this->submit($row, $state);
             }
+        } catch (ConflictHttpException $e) {
+            throw $e;
         } catch (StockHubTiktokProductRejected $e) {
             $this->save($id, 'rejected', $state, $e->getMessage());
         } catch (\Throwable $e) {

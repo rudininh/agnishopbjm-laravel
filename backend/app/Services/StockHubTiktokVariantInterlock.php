@@ -51,7 +51,10 @@ class StockHubTiktokVariantInterlock
         self::assertSourceSkuAvailable($source,$target,$normalizationId);
         if (Schema::hasTable('stock_hub_tiktok_variant_repair_runs')) {
             $q = DB::table('stock_hub_tiktok_variant_repair_runs');
-            $q->where(function ($q) use ($source, $target) { if ($source !== null) $q->where('source_product_id', $source); if ($target !== null) $q->orWhere('target_product_id', $target); });
+            $q->where(function ($q) use ($source, $target) {
+                if ($source !== null) $q->whereRaw("ltrim(source_product_id, '0') = ?", [ltrim($source, '0')]);
+                if ($target !== null) $q->orWhere('target_product_id', $target);
+            });
             $q->where(function ($q) { $q->whereIn('status', ['preparing','scanning','uploading','submitting','verifying','under_review','submitted_unverified'])
                 ->orWhere(fn($q) => $q->whereNotNull('attempted_at')->whereNotIn('status', ['success','exists','rejected'])); });
             if ($q->exists()) throw new \DomainException('Perbaikan varian TikTok masih berjalan atau belum pasti. Pulihkan Perbaiki Mengikuti Agni dan Periksa Status.');
@@ -63,7 +66,7 @@ class StockHubTiktokVariantInterlock
             foreach ($q->get() as $item) {
                 $audit=json_decode($item->payload ?? '',true);
                 $auditSource=$audit['source']['id'] ?? null;
-                if ($target !== null || ($source !== null && (string)$auditSource === $source)) throw new \DomainException('Perbaikan operator sebelumnya belum terverifikasi. Pulihkan Perbaiki Mengikuti Agni dan Periksa Status.');
+                if ($target !== null || ($source !== null && $auditSource !== null && ltrim((string)$auditSource, '0') === ltrim($source, '0'))) throw new \DomainException('Perbaikan operator sebelumnya belum terverifikasi. Pulihkan Perbaiki Mengikuti Agni dan Periksa Status.');
             }
         }
     }
@@ -72,7 +75,10 @@ class StockHubTiktokVariantInterlock
     {
         self::assertSourceSkuAvailable($source,$target,$normalizationId);
         if (!Schema::hasTable('stock_hub_tiktok_variant_runs')) return;
-        $q=DB::table('stock_hub_tiktok_variant_runs')->where(function($q)use($source,$target){$q->where('source_product_id',$source);if($target!==null)$q->orWhere('target_product_id',$target);});
+        $q=DB::table('stock_hub_tiktok_variant_runs')->where(function($q)use($source,$target){
+            $q->whereRaw("ltrim(source_product_id, '0') = ?", [ltrim($source, '0')]);
+            if($target!==null)$q->orWhere('target_product_id',$target);
+        });
         $q->where(function($q){$q->whereIn('status',['preparing','scanning','uploading','submitting','verifying','under_review','submitted_unverified'])
             ->orWhere(fn($q)=>$q->whereNotNull('attempted_at')->whereNotIn('status',['success','partial','exists','rejected','reconciled_missing']));});
         if($q->exists())throw new \DomainException('Penambahan varian masih berjalan atau belum pasti. Selesaikan status penambahan sebelum perbaikan.');

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\MarketplaceAccountRegistry;
+use App\Services\MobileVariantInterlock;
 use App\Services\TiktokPartialEditSkuPayloadBuilder;
 use App\Services\ShopeeSellerSkuTemplate;
 use App\Services\MarketplaceSourceSkuRepairService;
@@ -10752,6 +10753,9 @@ class OmnichannelController extends Controller
         abort_if($itemId <= 0, 422, 'Item ID Shopee wajib diisi.');
         abort_if($shopId <= 0 || $accessToken === '', 422, 'Token Shopee aktif belum lengkap. Jalankan AUTH / REFRESH Shopee dulu.');
 
+        if (! $dryRun) {
+            MobileVariantInterlock::assertShopeeAvailable((string) $shopId, (string) $itemId);
+        }
         $modelPayload = $this->fetchShopeeModelList($config, $shopId, $accessToken, $itemId);
         $models = data_get($modelPayload, 'model', []);
         $standardiseTierVariation = data_get($modelPayload, 'standardise_tier_variation', []);
