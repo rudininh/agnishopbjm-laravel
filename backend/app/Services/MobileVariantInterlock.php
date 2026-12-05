@@ -2,9 +2,9 @@
 
 namespace App\Services;
 
-use Illuminate\Contracts\Cache\Lock;
-use Illuminate\Support\Facades\Cache;
+use Closure;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 class MobileVariantInterlock
@@ -32,11 +32,55 @@ class MobileVariantInterlock
         }
     }
 
-    public static function claimSource(string $product): Lock
+    /** A database transaction or OS file handle owns admission, including long Shopee batches. */
+    public static function claimSources(array $products, bool $shared = false): Closure
     {
-        $lock = Cache::lock('mobile-variant-admission:'.MobileVariantInput::canonicalDecimalId($product), 900);
-        abort_unless($lock->get(), 409, 'Perubahan varian produk sedang berjalan. Coba lagi setelah proses selesai.');
-        return $lock;
+        $busy = 'Perubahan varian produk sedang berjalan. Coba lagi setelah proses selesai.';
+        $connection = DB::connection();
+        $keys = array_map(static fn ($id) => 'mobile-variant-admission:'.MobileVariantInput::canonicalDecimalId($id), $products);
+        if ($keys && $connection->getDriverName() === 'pgsql') {
+            // Mobile already owns its draft transaction. Legacy HTTP uses an independent
+            // transaction so a pooled backend stays pinned without changing legacy commits.
+            $owner = $shared ? $connection : app('db.factory')->make($connection->getConfig());
+            if (! $shared) {
+                $owner->beginTransaction();
+            }
+            try {
+                $owner->statement('SET LOCAL idle_in_transaction_session_timeout = 0');
+                $fn = $shared ? 'pg_try_advisory_xact_lock_shared' : 'pg_try_advisory_xact_lock';
+                foreach ($keys as $key) {
+                    $row = $owner->selectOne("SELECT CASE WHEN {$fn}(hashtextextended(?, 0)) THEN 1 ELSE 0 END AS held", [$key]);
+                    abort_unless((int) $row->held === 1, 409, $busy);
+                }
+            } catch (\Throwable $error) {
+                if (! $shared) {
+                    $owner->rollBack();
+                }
+                throw $error;
+            }
+            return static function () use ($owner, $shared): void {
+                if (! $shared) {
+                    $owner->rollBack();
+                }
+            };
+        }
+
+        // SQLite workers coordinate on the filesystem that holds their shared database.
+        $database = $connection->getDatabaseName();
+        $directory = $database === ':memory:' ? storage_path('framework/cache/data/mobile-variants') : $database.'.variant-locks';
+        $files = [];
+        foreach ($keys as $key) {
+            File::ensureDirectoryExists($directory);
+            $file = fopen($directory.'/'.hash('sha256', $key).'.lock', 'c+');
+            abort_if($file === false, 503, 'Koordinasi perubahan varian tidak tersedia.');
+            $files[] = $file;
+            abort_unless(flock($file, ($shared ? LOCK_SH : LOCK_EX) | LOCK_NB), 409, $busy);
+        }
+        return static function () use ($files): void {
+            foreach ($files as $file) {
+                fclose($file);
+            }
+        };
     }
 
     public static function duringShopeeWrite(string $shop, string $product, callable $write): mixed
@@ -52,10 +96,9 @@ class MobileVariantInterlock
             $sources = array_unique([...$sources, ...$linked]);
         }
 
-        $locks = [];
+        $release = self::claimSources($sources);
         try {
             foreach ($sources as $source) {
-                $locks[] = self::claimSource($source);
                 self::assertSourceAvailable($source);
             }
             if ($accounts->contains($gita)) {
@@ -63,9 +106,7 @@ class MobileVariantInterlock
             }
             return $write();
         } finally {
-            foreach ($locks as $lock) {
-                $lock->release();
-            }
+            $release();
         }
     }
 

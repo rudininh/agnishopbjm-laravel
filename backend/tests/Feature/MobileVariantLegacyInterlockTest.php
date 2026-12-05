@@ -58,6 +58,8 @@ class MobileVariantLegacyInterlockTest extends TestCase
         Http::preventStrayRequests();
         Http::fake(function ($request) use (&$admission, &$guardDuringPost) {
             if ($request->method() === 'GET' && str_contains($request->url(), '/get_model_list')) {
+                // A large batch of sequential image transfers can take longer than the catalog lease.
+                $this->travel(16)->minutes();
                 $this->mobileRun('99');
                 try {
                     $this->mobileRun('00010');

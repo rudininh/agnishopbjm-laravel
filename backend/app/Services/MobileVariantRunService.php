@@ -36,9 +36,10 @@ class MobileVariantRunService
             return $this->replay($existing, $hash);
         }
 
-        $admission = MobileVariantInterlock::claimSource($productId);
+        // Concurrent starts share admission. The durable source row serializes their request replay.
+        $releaseAdmission = null;
         try {
-            return DB::transaction(function () use ($input, $requestKey, $productId, $hash): array {
+            return DB::transaction(function () use ($input, $requestKey, $productId, $hash, &$releaseAdmission): array {
                 $lockedGuard = MobileVariantInterlock::lockSource($productId);
 
                 if ($existing = $this->findRequest($requestKey)) {
@@ -46,6 +47,7 @@ class MobileVariantRunService
                 }
 
                 abort_if($lockedGuard->run_id !== null, 409, 'Produk ini masih memiliki proses varian aktif.');
+                $releaseAdmission = MobileVariantInterlock::claimSources([$productId], shared: true);
                 try {
                     StockHubTiktokVariantInterlock::assertAdditionAvailable($productId);
                     StockHubTiktokVariantInterlock::assertRepairAvailable($productId);
@@ -81,7 +83,9 @@ class MobileVariantRunService
             }
             throw $exception;
         } finally {
-            $admission->release();
+            if ($releaseAdmission !== null) {
+                $releaseAdmission();
+            }
         }
     }
 
