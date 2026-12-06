@@ -95,6 +95,9 @@ class MobileVariantShopeeGateway
             $sourceId = $this->id($draft['source_product_id']);
             $sourceShop = $this->id($draft['verified_source']['shop_id'] ?? $this->shop(self::AGNI));
             $source = $this->product($this->sourceRead($shop, $sourceShop), $sourceId);
+            $sourceModel = $this->id($draft['verified_source']['variant_id'] ?? null);
+            $sourceValues = $draft['verified_source']['variation_values'] ?? $draft['variation_values'];
+            $this->assertSourceModel($source, $sourceModel, $draft['seller_sku'], $sourceValues);
             $this->need($this->gitaRelated($sourceId, $source, $product, $this->gitaLinks($sourceId)), 'Relasi produk Gita berubah.');
         }
         $this->need($modelId === null || isset($product['models'][$modelId]), 'Model Shopee yang dipilih tidak ditemukan.');
@@ -109,7 +112,11 @@ class MobileVariantShopeeGateway
         }
         $image = $draft['image_id'] ?? null;
         $this->need($image === null || (is_string($image) && $image !== ''), 'ID gambar varian tidak valid.');
-        $tier = $this->planTiers($product, $draft['variation_values'], $modelId, $image);
+        try {
+            $tier = $this->planTiers($product, $draft['variation_values'], $modelId, $image);
+        } catch (DomainException $exception) {
+            throw new MobileVariantCorrectionRequired(['variation_values'], $exception->getMessage());
+        }
         $price = $draft['prices'][$channel] ?? $draft['prices']['agni'] ?? null;
         $this->need(is_int($price) && $price > 0, 'Harga Shopee tidak valid.');
         $stock = $draft['stock'] ?? ($action === 'add' ? ($draft['initial_stock'] ?? null) : null);
@@ -152,7 +159,8 @@ class MobileVariantShopeeGateway
             'tier_before' => $tier['changed'] ? $this->tierState($product) : null,
             'model_before' => $before,
             'existing_model_ids' => $action === 'add' ? array_column($product['variants'], 'id') : [],
-        ] + ($accountKey === self::GITA ? ['source_product_id' => $sourceId, 'source_shop_id' => $sourceShop] : []);
+        ] + ($accountKey === self::GITA ? ['source_product_id' => $sourceId, 'source_shop_id' => $sourceShop,
+            'source_variant_id' => $sourceModel, 'source_variation_values' => $sourceValues] : []);
     }
 
     public function upload(string $accountKey, array $asset): string
@@ -187,6 +195,10 @@ class MobileVariantShopeeGateway
         $this->need($this->hasExclusiveSku($accountKey, $plan, $read, [], $modelId), 'SKU sudah digunakan produk atau model lain.');
         // A catalog scan may take minutes. Re-read the exact product at the write boundary.
         $product = $this->product($read, $productId);
+        if ($accountKey === self::GITA) {
+            $this->checkGitaSource($shop, $plan['source_shop_id'], $plan['source_product_id'],
+                $this->id($plan['source_variant_id'] ?? null), $plan['seller_sku'], $plan['source_variation_values']);
+        }
         $this->need(! in_array($product['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Produk Shopee telah dihapus.');
         $this->need($modelId === null || isset($product['models'][$modelId]), 'Model Shopee yang dipilih tidak ditemukan.');
         $this->need(trim($product['base']['item_sku']) !== $plan['seller_sku'], 'SKU sudah digunakan produk Shopee.');
@@ -793,6 +805,20 @@ class MobileVariantShopeeGateway
         $this->need($sourceShop !== $targetShop, 'Toko Shopee sumber dan tujuan sama.');
 
         return $this->transport->prepareShopeeVariantRead(self::AGNI, $sourceShop);
+    }
+
+    public function checkGitaSource(string $targetShop, string $sourceShop, string $sourceId, string $modelId,
+        string $sku, array $values): void
+    {
+        $source = $this->product($this->sourceRead($targetShop, $sourceShop), $sourceId);
+        $this->assertSourceModel($source, $modelId, $sku, $values);
+    }
+
+    private function assertSourceModel(array $source, string $modelId, string $sku, array $values): void
+    {
+        $this->need(! in_array($source['base']['item_status'] ?? null, ['SELLER_DELETE', 'SHOPEE_DELETE'], true)
+            && ($source['models'][$modelId]['model_sku'] ?? null) === $sku
+            && ($source['variants'][$modelId]['variation_values'] ?? null) === $values, 'Varian sumber Agni berubah.');
     }
 
     private function shop(string $account): string

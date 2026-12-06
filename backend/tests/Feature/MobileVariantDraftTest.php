@@ -46,6 +46,15 @@ class MobileVariantDraftTest extends TestCase
         $this->assertDatabaseCount('mobile_variant_runs', 1);
     }
 
+    public function test_draft_rejects_sku_above_shopee_limit_before_creating_a_run(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $this->postJson(self::URL, [...$this->input(), 'seller_sku' => str_repeat('X', 101)])
+            ->assertUnprocessable()->assertJsonValidationErrors('seller_sku');
+        $this->assertDatabaseCount('mobile_variant_runs', 0);
+        $this->postJson(self::URL, [...$this->input(), 'seller_sku' => str_repeat('X', 100)])->assertOk();
+    }
+
     public function test_omitted_destination_values_default_to_agni_before_hashing(): void
     {
         $this->actingAs(User::factory()->create());

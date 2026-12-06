@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\Schema;
 class MobileVariantTiktokGateway
 {
     private const ACCOUNT = StockHubTiktokProductGateway::TARGET;
+    public const UNSUPPORTED_PRESALE = 'Aturan prapesan untuk SKU TikTok baru belum dapat dipastikan.';
 
     public function __construct(
         private StockHubTiktokVariantGateway $variants,
@@ -78,8 +79,46 @@ class MobileVariantTiktokGateway
         $rows = $id === null ? [] : $this->payload->retained($this->variants->target($id));
         $this->variants->assertTargetShop($shop);
         return ['shop_id' => $shop, 'product_id' => $id, 'sku_owners' => array_values(array_unique($owners, SORT_REGULAR)),
+            'addition_contract' => $rows ? $this->additionContract($rows) : null,
             'variants' => array_map(fn ($r) => ['id' => $r['id'], 'seller_sku' => $r['seller_sku'],
                 'variation_values' => array_map(fn ($a) => ['name' => $a['name'], 'value' => $a['value_name']], $r['sales_attributes'])], $rows)];
+    }
+
+    private function additionContract(array $rows): array
+    {
+        $ambiguous = [];
+        foreach (['sku_weight', 'sku_dimensions'] as $field) {
+            $reference = $rows[0][$field];
+            ksort($reference, SORT_STRING);
+            foreach ($rows as $row) {
+                $measurement = $row[$field];
+                ksort($measurement, SORT_STRING);
+                if ($measurement !== $reference) {
+                    $ambiguous[] = $field;
+                    break;
+                }
+            }
+        }
+        $presale = null;
+        foreach ($rows as $row) {
+            if (! isset($row['pre_sale'])) {
+                continue;
+            }
+            if ($row['pre_sale'] !== ['type' => 'NONE']) {
+                return ['ambiguous_fields' => $ambiguous, 'reason' => self::UNSUPPORTED_PRESALE, 'pre_sale' => null];
+            }
+            $presale = ['type' => 'NONE'];
+        }
+        return ['ambiguous_fields' => $ambiguous, 'reason' => null, 'pre_sale' => $presale];
+    }
+
+    public function assertAdditionContract(array $draft, array $contract): void
+    {
+        $this->need($contract['reason'] === null, self::UNSUPPORTED_PRESALE);
+        $missing = array_values(array_diff($contract['ambiguous_fields'], array_keys($draft)));
+        if ($missing) {
+            throw new MobileVariantCorrectionRequired($missing, 'Lengkapi ukuran paket untuk SKU TikTok baru.');
+        }
     }
 
     public function prepare(array $draft, array $identity): array
@@ -95,7 +134,15 @@ class MobileVariantTiktokGateway
         $this->need($index !== false, 'ID varian TikTok berubah.');
         $base = $rows[$index] ?? $rows[0];
         $row = $base;
-        if (! $edit) { unset($row['id']); }
+        if (! $edit) {
+            $contract = $this->additionContract($rows);
+            $this->assertAdditionContract($draft, $contract);
+            $identity['addition_contract'] = $contract;
+            unset($row['id'], $row['pre_sale']);
+            if ($contract['pre_sale'] !== null) {
+                $row['pre_sale'] = $contract['pre_sale'];
+            }
+        }
         $row['seller_sku'] = $draft['seller_sku'];
         $schema = array_map(fn ($a) => ['id' => $a['id'], 'name' => $a['name']], $base['sales_attributes']);
         $attrs = $this->payload->mapAttributes(array_map(fn ($a) => ['name' => $a['name'], 'value_name' => $a['value']], $draft['variation_values']), $schema);

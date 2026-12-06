@@ -110,7 +110,7 @@ class MobileVariantShopeeGatewayTest extends TestCase
     {
         $this->withGitaListings(function () {
             $account = 'shopee-gitacollectionbjm';
-            $gateway = $this->gateway();
+            $gateway = $this->gateway('verified-source');
             $draft = $this->draft() + ['verified_source' => ['shop_id' => '11', 'variant_id' => '101']];
             $plan = $gateway->prepare($account, $draft, ['account_key' => $account, 'shop_id' => '22',
                 'product_id' => '201', 'action' => 'edit', 'variant_id' => '301']);
@@ -119,6 +119,41 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 $gateway->submit($account, $plan + ['kind' => 'update_price']);
             } catch (\DomainException $exception) {
                 $this->assertStringContainsString('Relasi', $exception->getMessage());
+            }
+            $this->assertSame(0, $this->attempts);
+        });
+    }
+
+    public static function sourceChanges(): array
+    {
+        return [['renamed'], ['options'], ['deleted']];
+    }
+
+    #[DataProvider('sourceChanges')]
+    public function test_gita_write_rechecks_exact_agni_model_after_catalog_scan(string $change): void
+    {
+        $this->withGitaListings(function () use ($change) {
+            $gita = 'shopee-gitacollectionbjm';
+            $gateway = $this->gateway('verified-source');
+            $draft = $this->draft() + ['verified_source' => ['shop_id' => '11', 'variant_id' => '101']];
+            $identity = ['account_key' => $gita, 'shop_id' => '22', 'product_id' => '201', 'action' => 'edit', 'variant_id' => '301'];
+            $plan = $gateway->prepare($gita, $draft, $identity);
+            $this->duringCatalogScan = function () use ($change) {
+                $this->changeReadback = function (&$tiers, &$models, $gitaRead) use ($change) {
+                    if ($gitaRead) {
+                        return;
+                    }
+                    match ($change) {
+                        'renamed' => $models[0]['model_sku'] = 'EXTERNAL',
+                        'options' => $tiers[0]['option_list'][0]['option'] = 'External',
+                        'deleted' => $models = [],
+                    };
+                };
+            };
+            try {
+                $gateway->submit($gita, $plan + ['kind' => 'update_price']);
+            } catch (\DomainException $e) {
+                $this->assertStringContainsString('Agni', $e->getMessage());
             }
             $this->assertSame(0, $this->attempts);
         });
@@ -527,8 +562,12 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 }
                 $tiers = [['variation_id' => 17, 'variation_name' => 'Color', 'variation_option_list' => $options]];
             }
+            if ($mode === 'verified-source' && ! $gita) {
+                $tiers[0]['option_list'][0]['option'] = 'Blue';
+                $models[0]['model_sku'] = 'NEW';
+            }
             if ($kind === 'get_model_list' && $this->changeReadback !== null) {
-                ($this->changeReadback)($tiers, $models);
+                ($this->changeReadback)($tiers, $models, $gita);
             }
             $catalog = ['item' => $mode === 'short' ? [] : [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false];
             if ($mode === 'slow-page' && $kind === 'get_item_list') {

@@ -230,6 +230,96 @@ class MobileVariantTiktokRunTest extends TestCase
         $this->assertDatabaseCount('mobile_variant_attempts', 0);
     }
 
+    public static function ambiguousPackages(): array
+    {
+        return [['sku_weight'], ['sku_dimensions'], ['both']];
+    }
+
+    #[DataProvider('ambiguousPackages')]
+    public function test_new_sku_requires_only_ambiguous_package_fields_before_upload(string $different): void
+    {
+        $this->live['skus'][] = $this->sku('906', 'GREEN', 'Green');
+        $weight = ['value' => '1000', 'unit' => 'GRAM'];
+        $dimensions = ['length' => '10', 'width' => '12', 'height' => '5', 'unit' => 'CENTIMETER'];
+        $explicit = [];
+        if ($different !== 'sku_dimensions') {
+            $this->live['skus'][1]['sku_weight'] = $weight;
+            $explicit['sku_weight'] = ['value' => '125', 'unit' => 'GRAM'];
+        }
+        if ($different !== 'sku_weight') {
+            $this->live['skus'][1]['sku_dimensions'] = $dimensions;
+            $explicit['sku_dimensions'] = ['length' => '20', 'width' => '7', 'height' => '5', 'unit' => 'CENTIMETER'];
+        }
+        $this->handoff(image: true);
+        $blocked = $this->step();
+        $this->assertSame(array_keys($explicit), $blocked['required_fields']);
+        $this->assertSame('blocked', $blocked['phase']);
+        $this->assertSame(0, $this->uploads);
+        $this->assertSame([], $this->sent);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $service = app(MobileVariantRunService::class);
+        $this->requests = [];
+        $this->assertSame($blocked, $service->source('10'));
+        $this->assertSame([], $this->requests);
+        $invalid = $explicit;
+        $invalid[array_key_first($explicit)]['unit'] = 'unknown';
+        try {
+            $service->correct($this->id, $invalid);
+            $this->fail('Accepted an invalid measurement unit');
+        } catch (\Illuminate\Validation\ValidationException) {
+            $this->assertSame($blocked, $service->show($this->id));
+        }
+        $this->assertSame('tiktok_preparing', $service->correct($this->id, $explicit)['phase']);
+        $this->assertSame('tiktok_planning', $this->step()['phase']);
+        $this->assertSame('tiktok_mutating', $this->step()['phase']);
+        $result = $this->step();
+        $this->assertSame('verified', $result['accounts'][self::AGNI]['status']);
+        $this->assertSame('verified', $result['accounts'][self::GITA]['status']);
+        $this->assertSame(1, $this->uploads);
+        $this->assertCount(1, $this->sent);
+        [$red, $green, $blue] = $this->sent[0]['skus'];
+        $this->assertEquals($this->live['package_weight'], $red['sku_weight']);
+        $this->assertEquals($this->live['skus'][1]['sku_weight'] ?? $red['sku_weight'], $green['sku_weight']);
+        $this->assertEquals($explicit['sku_weight'] ?? $red['sku_weight'], $blue['sku_weight']);
+        $this->assertEquals($explicit['sku_dimensions'] ?? $red['sku_dimensions'], $blue['sku_dimensions']);
+        $this->assertSame('BLUE', $blue['seller_sku']);
+    }
+
+    public function test_add_blocks_unproven_presale_before_media_or_sku_write(): void
+    {
+        $this->live['skus'][0]['pre_sale'] = ['type' => 'PRE_ORDER', 'handling_duration' => 9];
+        $this->live['skus'][] = $this->sku('906', 'GREEN', 'Green');
+        $this->handoff(image: true);
+        $result = $this->step();
+        $this->assertSame('blocked', $result['accounts'][self::TIKTOK]['status'] ?? null);
+        $this->assertStringContainsString('prapesan', $result['accounts'][self::TIKTOK]['reason']);
+        $this->assertSame('verified', $result['accounts'][self::GITA]['status']);
+        $this->assertSame([], $result['required_fields']);
+        $this->assertSame(0, $this->uploads);
+        $this->assertSame([], $this->sent);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
+    public function test_unsent_older_plan_rechecks_ambiguous_measurements_before_partial_edit(): void
+    {
+        $this->live['skus'][] = $this->sku('906', 'GREEN', 'Green') + ['sku_weight' => ['value' => '1000', 'unit' => 'GRAM']];
+        $this->handoff();
+        $state = $this->state();
+        $identity = $state['plan']['accounts'][self::TIKTOK];
+        // An older worker copied its first sibling's weight without an explicit operator measurement.
+        $plan = app(MobileVariantTiktokGateway::class)->prepare(
+            $state['input'] + ['stock' => 7, 'sku_weight' => $this->live['package_weight']], $identity);
+        unset($plan['addition_contract']);
+        $state['tiktok_plan'] = $plan + ['verified_source' => ['shop_id' => '11', 'variant_id' => '102'],
+            'variation_values' => $state['input']['variation_values'], 'stock' => 7];
+        $state['tiktok_fingerprint'] = hash('sha256', json_encode($state['tiktok_plan'], JSON_THROW_ON_ERROR));
+        DB::table('mobile_variant_runs')->where('id', $this->id)->update(['phase' => 'tiktok_mutating', 'state' => json_encode($state)]);
+        $this->step();
+        $this->assertSame([], $this->sent);
+        $this->assertSame(['sku_weight'], $this->step()['required_fields']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
     public function test_unresolved_gita_upload_retains_guard_after_tiktok_skips(): void
     {
         $this->handoff('skip', 'submitted_unverified');

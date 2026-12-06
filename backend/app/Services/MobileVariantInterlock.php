@@ -36,9 +36,24 @@ class MobileVariantInterlock
     /** A database transaction or OS file handle owns admission, including long Shopee batches. */
     public static function claimSources(array $products, bool $shared = false): Closure
     {
+        return self::claimKeys(self::admissionKeys($products), $shared);
+    }
+
+    public static function claimGitaTarget(string $shop, string $product): Closure
+    {
+        return self::claimKeys([self::gitaKey($shop, $product)], true);
+    }
+
+    private static function gitaKey(string $shop, string $product): string
+    {
+        return 'mobile-variant-admission:gita:'.MobileVariantInput::canonicalDecimalId($shop)
+            .':'.MobileVariantInput::canonicalDecimalId($product);
+    }
+
+    private static function claimKeys(array $keys, bool $shared): Closure
+    {
         $busy = 'Perubahan varian produk sedang berjalan. Coba lagi setelah proses selesai.';
         $connection = DB::connection();
-        $keys = self::admissionKeys($products);
         if ($keys && $connection->getDriverName() === 'pgsql') {
             abort_unless($connection->transactionLevel() > 0, 503, 'Koordinasi perubahan varian tidak tersedia.');
             $connection->statement('SET LOCAL idle_in_transaction_session_timeout = 0');
@@ -77,9 +92,8 @@ class MobileVariantInterlock
         return array_values(array_unique(array_map(static fn ($id) => 'mobile-variant-admission:'.MobileVariantInput::canonicalDecimalId($id), $products)));
     }
 
-    private static function postgresOwnershipCheck(Connection $connection, array $sources): Closure
+    private static function postgresOwnershipCheck(Connection $connection, array $keys): Closure
     {
-        $keys = self::admissionKeys($sources);
         // Use the original PDO, transaction ID and locks. A replacement transaction can pass a ping.
         $pdo = $connection->getPdo();
         $xid = $pdo->query('SELECT pg_current_xact_id()::text')->fetchColumn();
@@ -115,9 +129,13 @@ class MobileVariantInterlock
         }
 
         $connection = DB::connection();
-        $postgres = $sources && $connection->getDriverName() === 'pgsql';
-        $operation = static function () use ($sources, $accounts, $gita, $product, $shop, $write, $connection, $postgres) {
-            $release = self::claimSources($sources);
+        $keys = self::admissionKeys($sources);
+        if ($accounts->contains($gita)) {
+            $keys[] = self::gitaKey($shop, $product);
+        }
+        $postgres = $keys && $connection->getDriverName() === 'pgsql';
+        $operation = static function () use ($keys, $sources, $accounts, $gita, $product, $shop, $write, $connection, $postgres) {
+            $release = self::claimKeys($keys, false);
             try {
                 foreach ($sources as $source) {
                     self::assertSourceAvailable($source);
@@ -125,7 +143,7 @@ class MobileVariantInterlock
                 if ($accounts->contains($gita)) {
                     self::assertTargetAvailable($gita, $product, $shop);
                 }
-                $verify = $postgres ? self::postgresOwnershipCheck($connection, $sources) : null;
+                $verify = $postgres ? self::postgresOwnershipCheck($connection, $keys) : null;
                 return $write($verify);
             } finally {
                 $release();

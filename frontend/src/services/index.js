@@ -116,10 +116,10 @@ export const mobileVariantService = {
     return api.post(mobileVariantRuns, payload, mobileVariantTimeout)
   },
   source(productId) {
-    return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}`)
+    return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}`, { skipAuthRedirect: true })
   },
   show(runId) {
-    return api.get(`${mobileVariantRuns}/${encodeURIComponent(runId)}`)
+    return api.get(`${mobileVariantRuns}/${encodeURIComponent(runId)}`, { skipAuthRedirect: true })
   },
   step(runId) {
     // Preparation can scan all three accounts with a three-minute budget each.

@@ -169,6 +169,7 @@ class MobileVariantRunApiTest extends TestCase
         $id = $this->postJson(self::URL, $draft)->assertOk()->json('data.run_id');
         $url = self::URL.'/'.$id;
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'stock_recording');
+        app(MobileVariantShopeeGateway::class)->shouldReceive('prepare')->once()->andReturn([]);
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'agni_submitting');
         $this->travel(25)->hours();
         Storage::disk('local')->assertExists('mobile-variant-assets/'.$asset);
@@ -242,11 +243,16 @@ class MobileVariantRunApiTest extends TestCase
         };
         $shopee = $this->mock(MobileVariantShopeeGateway::class);
         $shopee->shouldReceive('snapshot')->once()->andReturnUsing($snapshot);
+        $shopee->shouldReceive('checkGitaSource')->once()->with('22', '11', '100', '101', 'BLUE', $draft['variation_values']);
         $shopee->shouldReceive('prepareUpload')->once()->andReturn(function () {
             Http::post('https://test.invalid/upload');
             throw new \Illuminate\Http\Client\ConnectionException('Synthetic upload timeout.');
         });
-        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->once()->andReturnUsing($snapshot);
+        $tiktokGateway = $this->mock(MobileVariantTiktokGateway::class);
+        $tiktokGateway->shouldReceive('snapshot')->once()->andReturnUsing(function () use ($snapshot) {
+            return $snapshot() + ['addition_contract' => ['ambiguous_fields' => [], 'reason' => null, 'pre_sale' => null]];
+        });
+        $tiktokGateway->shouldReceive('assertAdditionContract')->once();
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.phase', 'tiktok_preparing')
             ->assertJsonPath('data.accounts.'.$gita.'.status', 'submitted_unverified');
         $this->travel(25)->hours();

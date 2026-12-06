@@ -37,6 +37,8 @@ class MobileVariantAgniPlanTest extends TestCase
 
     private bool $readUnavailable = false;
 
+    private bool $twoTiers = false;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -98,9 +100,12 @@ class MobileVariantAgniPlanTest extends TestCase
                     'item_id' => 100, 'item_name' => 'Catalog', 'item_sku' => '', 'has_model' => true,
                 ]]],
                 'get_model_list' => [
-                    'tier_variation' => [['name' => 'Color', 'option_list' => [['option' => $this->existingOption]]]],
+                    'tier_variation' => [
+                        ['name' => 'Color', 'option_list' => [['option' => $this->existingOption]]],
+                        ...($this->twoTiers ? [['name' => 'Size', 'option_list' => [['option' => 'S']]]] : []),
+                    ],
                     'model' => [[
-                        'model_id' => 101, 'tier_index' => [0], 'model_sku' => $this->existingSku,
+                        'model_id' => 101, 'tier_index' => $this->twoTiers ? [0, 0] : [0], 'model_sku' => $this->existingSku,
                         'price_info' => [['original_price' => 50000]],
                         'stock_info_v2' => ['seller_stock' => [['stock' => 5]]],
                     ]],
@@ -142,6 +147,37 @@ class MobileVariantAgniPlanTest extends TestCase
         $this->assertDatabaseHas('mobile_variant_attempts', [
             'run_id' => $id, 'account_key' => self::AGNI, 'mutation_kind' => 'upload_image', 'outcome' => 'verified',
         ]);
+    }
+
+    public static function openingBalances(): array
+    {
+        return [[0], [7]];
+    }
+
+    #[DataProvider('openingBalances')]
+    public function test_incomplete_add_options_are_correctable_before_opening_stock_or_upload(int $quantity): void
+    {
+        $this->twoTiers = true;
+        $key = (string) Str::uuid();
+        $asset = app(MobileVariantImages::class)->store(UploadedFile::fake()->image('variant.png', 300, 300), $key);
+        $service = app(MobileVariantRunService::class);
+        $color = ['name' => 'Color', 'value' => 'Blue'];
+        $id = $service->start(['request_key' => $key, 'operation' => 'add', 'source_product_id' => '100',
+            'seller_sku' => 'NEW', 'variation_values' => [$color], 'prices' => ['agni' => 24], 'initial_stock' => $quantity,
+            'images' => ['agni' => $asset['asset_id']]])['run_id'];
+        $service->step($id);
+        $blocked = $service->step($id);
+        $this->assertDatabaseCount('stock_master', 0);
+        $this->assertDatabaseCount('stock_adjustments', 0);
+        $this->assertNoWritesOrPlanAttempts();
+        $this->assertSame('blocked', $blocked['phase']);
+        $this->assertSame(['variation_values'], $blocked['required_fields']);
+        $service->correct($id, ['variation_values' => [$color, ['name' => 'Size', 'value' => 'S']]]);
+        $service->step($id);
+        $this->assertSame('agni_submitting', $service->step($id)['phase']);
+        $this->assertDatabaseHas('stock_master', ['internal_sku' => 'NEW', 'stock_qty' => $quantity]);
+        $this->assertDatabaseCount('stock_adjustments', $quantity > 0 ? 1 : 0);
+        $this->assertNoWritesOrPlanAttempts();
     }
 
     public static function uploadPreflightFailures(): array

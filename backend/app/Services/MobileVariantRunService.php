@@ -110,6 +110,7 @@ class MobileVariantRunService
 
     private const CORRECTION_PHASES = [
         'seller_sku' => 'prepare', 'variation_values' => 'prepare',
+        'sku_measurements' => 'tiktok_preparing',
         'images.agni' => 'agni_submitting', 'images.gita' => 'gita_preparing', 'images.tiktok' => 'tiktok_preparing',
     ];
 
@@ -136,6 +137,11 @@ class MobileVariantRunService
                 $this->images->validateForDraft([$asset], $run->request_key);
                 $draft['images'][$channel] = $asset;
                 unset($state['plan']['accounts'][$account]['status'], $state['plan']['accounts'][$account]['reason']);
+            } elseif ($field === 'sku_measurements') {
+                $allowed = array_flip($state['correction']['fields']);
+                abort_if(array_diff_key($allowed, $input) || array_diff_key($input, $allowed), 422, 'Field koreksi tidak sesuai.');
+                $draft = array_replace($draft, $input);
+                unset($state['plan']['accounts'][self::ACCOUNT_KEYS[2]]['status']);
             } else {
                 abort_unless(array_keys($input) === [$field], 422, 'Field koreksi tidak sesuai.');
                 $draft[$field] = $input[$field];
@@ -168,7 +174,7 @@ class MobileVariantRunService
             return null;
         }
         $account = match ($field) {
-            'images.gita' => self::ACCOUNT_KEYS[1], 'images.tiktok' => self::ACCOUNT_KEYS[2], default => self::ACCOUNT_KEYS[0],
+            'images.gita' => self::ACCOUNT_KEYS[1], 'images.tiktok', 'sku_measurements' => self::ACCOUNT_KEYS[2], default => self::ACCOUNT_KEYS[0],
         };
         return $this->canCorrectAccount($run->id, $state, $account) ? $field : null;
     }
@@ -198,6 +204,7 @@ class MobileVariantRunService
             return $this->show($runId);
         }
         $lease = app(MarketplaceStockMirrorLease::class);
+        $releaseTarget = null;
         try {
             try {
                 $lease->acquire();
@@ -222,12 +229,29 @@ class MobileVariantRunService
                 if (in_array($run->phase, ['agni_submitting', 'agni_planning'], true)) {
                     return $this->advanceAgniPlan($run, $state, $lease, $claim);
                 }
+                $contractError = $contractField = null;
                 if ($run->phase === 'prepare') {
                     $state['plan'] = $this->preparePlan($state['input']);
+                } elseif ($run->operation === 'add') {
+                    // Check the current source contract before creating the physical stock owner.
+                    try {
+                        app(MobileVariantShopeeGateway::class)->prepare(self::ACCOUNT_KEYS[0], $state['input'], $state['source_pin']);
+                    } catch (MobileVariantCorrectionRequired $e) {
+                        $contractField = $e->fields[0];
+                        $contractError = $e->getMessage();
+                    } catch (DomainException|\RuntimeException|HttpClientException $e) {
+                        if ($e instanceof QueryException || $e instanceof MarketplaceOperationBusy) {
+                            throw $e;
+                        }
+                        if ($this->retryableAgniRead($e)) {
+                            return $this->show($run->id);
+                        }
+                        $contractError = 'Kontrak produk atau varian Agni tidak sesuai.';
+                    }
                 }
                 $lease->renew();
 
-                return DB::transaction(function () use ($run, $state, $claim) {
+                return DB::transaction(function () use ($run, $state, $claim, $contractError, $contractField, &$releaseTarget) {
                     $query = DB::table('mobile_variant_runs')->where('id', $run->id);
                     $locked = $query->lockForUpdate()->firstOrFail();
                     if ($locked->phase !== $run->phase || ! $claim->isOwnedByCurrentProcess()) {
@@ -235,8 +259,14 @@ class MobileVariantRunService
                     }
                     $stocks = app(MobileVariantStockMaster::class);
                     $plan = $state['plan'];
+                    $gita = $plan['accounts'][self::ACCOUNT_KEYS[1]];
+                    if ($run->phase === 'prepare' && isset($gita['shop_id'], $gita['product_id'])) {
+                        // A matching parent SKU can establish the destination before either listing exists.
+                        $releaseTarget = MobileVariantInterlock::claimGitaTarget($gita['shop_id'], $gita['product_id']);
+                    }
                     $status = 'running';
                     try {
+                        abort_if($contractError !== null, 409, $contractError ?? '');
                         if ($run->phase === 'prepare') {
                             $stocks->assertReady($plan);
                             $state['source_pin'] = $plan['source'] + ['variant' => $plan['source_variant']];
@@ -254,7 +284,7 @@ class MobileVariantRunService
                         $status = $phase = 'blocked';
                         $state['message'] = $e->getMessage();
                         $reason = $plan['source']['reason'] ?? $state['message'];
-                        $field = match ($reason) {
+                        $field = $contractField ?? match ($reason) {
                             'SKU dimiliki varian lain.', 'SKU sudah digunakan.', 'SKU telah dimiliki stok lain.' => 'seller_sku',
                             'Kombinasi variasi sudah digunakan.' => 'variation_values',
                             default => null,
@@ -271,6 +301,9 @@ class MobileVariantRunService
                     return $this->show($run->id);
                 }, 3);
             } finally {
+                if ($releaseTarget !== null) {
+                    $releaseTarget();
+                }
                 $lease->release();
             }
         } finally {
@@ -304,6 +337,9 @@ class MobileVariantRunService
             abort_if(($target['action'] ?? 'blocked') === 'blocked', 409, $target['reason'] ?? "Identitas {$label} tidak sesuai.");
             $budget = new MobileVariantScanBudget();
             $draft['verified_source'] = ['shop_id' => $source['shop_id'], 'variant_id' => $source['variant_id']];
+            if (! $tiktok) {
+                $draft['verified_source']['variation_values'] = $state['agni_plan']['variation_values'] ?? $draft['variation_values'];
+            }
             $snapshot = $tiktok ? $gateway->snapshot($draft, $budget) : $gateway->snapshot($account, $draft, $budget);
             $budget->check();
             // After Agni is linked, use its proven model to resolve the stock owner even for an original add.
@@ -318,6 +354,15 @@ class MobileVariantRunService
             if ($identity['action'] === 'skip') {
                 $lease->renew();
                 return $finish($state, 'skipped', $identity['reason']);
+            }
+            if ($tiktok && $identity['action'] === 'add') {
+                $contract = $snapshot['addition_contract'];
+                if ($contract['reason'] !== null) {
+                    $lease->renew();
+                    $state['plan']['accounts'][$account]['reason'] = $contract['reason'];
+                    return $finish($state, 'blocked', $contract['reason']);
+                }
+                $gateway->assertAdditionContract($draft, $contract);
             }
             $quantity = DB::transaction(fn () => $this->lockedStockQuantity((int) $run->stock_master_id));
             $asset = $draft['images'][$channel] ?? null;
@@ -337,6 +382,10 @@ class MobileVariantRunService
                     return $this->saveTarget($run, $state, $claim, 'blocked');
                 }
                 $assetInput = ['bytes' => $bytes, 'shop_id' => $identity['shop_id']];
+                if (! $tiktok) {
+                    $gateway->checkGitaSource($identity['shop_id'], $source['shop_id'], $source['product_id'],
+                        $source['variant_id'], $draft['seller_sku'], $draft['verified_source']['variation_values']);
+                }
                 $upload = $tiktok ? $gateway->prepareUpload($assetInput) : $gateway->prepareUpload($account, $assetInput);
                 $state[$marker] = now()->toISOString();
                 $lease->renew();
@@ -369,6 +418,14 @@ class MobileVariantRunService
                 $state[$channel.'_fingerprint'] = hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR));
                 $phase = $channel.'_mutating';
             }
+        } catch (MobileVariantCorrectionRequired $e) {
+            $lease->renew();
+            if (! $tiktok || ! $this->canCorrectAccount($run->id, $state, $account)) {
+                return $finish($state, 'blocked', $e->getMessage());
+            }
+            $state['correction'] = ['field' => 'sku_measurements', 'fields' => $e->fields, 'resume' => 'tiktok_preparing'];
+            $state['plan']['accounts'][$account]['status'] = 'blocked';
+            return $this->saveTarget($run, $state, $claim, 'blocked');
         } catch (DomainException|\RuntimeException|HttpClientException $e) {
             if ($e instanceof QueryException || $e instanceof MarketplaceOperationBusy) {
                 throw $e;
@@ -448,6 +505,10 @@ class MobileVariantRunService
                 };
                 $result = ['outcome' => $outcome, 'result' => $sameVariant ? $fresh : []];
             }
+        } elseif (($plan['action'] ?? null) === 'add' && ! isset($plan['addition_contract'])) {
+            // Unsent plans from older workers may have copied arbitrary sibling measurements.
+            $lease->renew();
+            return $this->saveTarget($run, $state, $claim, 'tiktok_preparing');
         } else {
             $result = $attempts->dispatch($run->id, $account, 'partial_edit', 1,
                 function () use ($run, $state, $plan, $gateway, $lease, $claim, &$coordinationLost) {
@@ -615,7 +676,9 @@ class MobileVariantRunService
     private function withGitaSource(array $plan, array $state): array
     {
         $source = $state['plan']['source'] ?? [];
-        return $plan + ['source_product_id' => $source['product_id'] ?? null, 'source_shop_id' => $source['shop_id'] ?? null];
+        return $plan + ['source_product_id' => $source['product_id'] ?? null, 'source_shop_id' => $source['shop_id'] ?? null,
+            'source_variant_id' => $source['variant_id'] ?? null,
+            'source_variation_values' => $state['agni_plan']['variation_values'] ?? $state['input']['variation_values'] ?? []];
     }
 
     private function waitForShopeeReadback(stdClass $run, array $state, Lock $claim, string $account): array
@@ -1068,7 +1131,8 @@ class MobileVariantRunService
                     'Snapshot akun tidak lengkap.', 'Relasi produk tidak sesuai.', 'Pemilik stok varian sumber tidak ditemukan.',
                     'ID varian ambigu.', 'Kombinasi variasi sudah digunakan.', 'Identitas varian tidak sesuai.',
                     'SKU sudah digunakan.', 'SKU dimiliki varian lain.', 'Produk varian tidak diketahui.',
-                    'Produk tujuan tidak ditemukan.', 'Relasi varian dimiliki stok lain.', self::AGNI_STOCK_CHANGED], true)
+                    'Produk tujuan tidak ditemukan.', 'Relasi varian dimiliki stok lain.', self::AGNI_STOCK_CHANGED,
+                    MobileVariantTiktokGateway::UNSUPPORTED_PRESALE], true)
                     ? $row['reason'] : 'Periksa kembali data varian toko.';
             }
             if (($public['status'] ?? null) === 'blocked' && in_array($row['reason_code'] ?? null, ['marketplace_rejected', 'preflight_blocked'], true)) {
@@ -1097,6 +1161,7 @@ class MobileVariantRunService
         $message = match (true) {
             $field === 'seller_sku' => 'Periksa kembali SKU varian.',
             $field === 'variation_values' => 'Periksa kembali kombinasi variasi.',
+            $field === 'sku_measurements' => 'Lengkapi ukuran paket untuk SKU TikTok baru.',
             $field !== null => 'Pilih kembali gambar varian untuk toko ini.',
             ($state['message'] ?? null) === self::AGNI_IMAGE_UNCONFIRMED => self::AGNI_IMAGE_UNCONFIRMED,
             $run->status === 'under_review' => 'Perubahan varian sedang ditinjau TikTok.',
@@ -1117,7 +1182,7 @@ class MobileVariantRunService
             'source_variant_id' => $run->source_variant_id,
             'operation' => $run->operation,
             'stock_master_id' => isset($run->stock_master_id) ? (int) $run->stock_master_id : null,
-            'required_fields' => $field === null ? [] : [$field],
+            'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field === null ? [] : [$field]),
             'accounts' => $accounts ?: (object) [],
             'message' => $message ?? match ($run->phase) {
                 'stock_recording' => 'Identitas varian telah diperiksa.',

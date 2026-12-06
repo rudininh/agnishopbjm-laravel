@@ -9,6 +9,7 @@ class MobileVariantInput
     public function normalize(array $input): array
     {
         $decimalId = ['string', 'max:64', 'regex:/^[0-9]+$/D'];
+        $measurement = ['numeric', 'gt:0', 'regex:/^(?=.{1,20}$)[0-9]+(?:\.[0-9]+)?$/D'];
         $integer = static function (string $attribute, mixed $value, \Closure $fail): void {
             if (! is_int($value) && (! is_string($value) || ! ctype_digit($value))) {
                 $fail('Nilai harus berupa bilangan bulat.');
@@ -20,7 +21,7 @@ class MobileVariantInput
             'operation' => ['required', 'in:add,edit'],
             'source_product_id' => ['required', ...$decimalId],
             'source_variant_id' => ['required_if:operation,edit', 'missing_if:operation,add', ...$decimalId],
-            'seller_sku' => ['required', 'string', 'max:255'],
+            'seller_sku' => ['required', 'string', 'max:100'],
             'variation_values' => ['required', 'array', 'list', 'min:1', 'max:2'],
             'variation_values.*' => ['required', 'array:name,value'],
             'variation_values.*.name' => ['required', 'string'],
@@ -32,8 +33,14 @@ class MobileVariantInput
             'initial_stock' => ['required_if:operation,add', 'missing_if:operation,edit', $integer, 'integer', 'min:0'],
             'images' => ['sometimes', 'array:agni,gita,tiktok'],
             'images.*' => ['nullable', 'uuid'],
-            'sku_weight' => ['sometimes', 'array'],
-            'sku_dimensions' => ['sometimes', 'array'],
+            'sku_weight' => ['sometimes', 'required', 'array:value,unit', 'required_array_keys:value,unit'],
+            'sku_weight.value' => ['required_with:sku_weight', ...$measurement],
+            'sku_weight.unit' => ['required_with:sku_weight', 'in:GRAM,KILOGRAM'],
+            'sku_dimensions' => ['sometimes', 'required', 'array:length,width,height,unit', 'required_array_keys:length,width,height,unit'],
+            'sku_dimensions.length' => ['required_with:sku_dimensions', ...$measurement],
+            'sku_dimensions.width' => ['required_with:sku_dimensions', ...$measurement],
+            'sku_dimensions.height' => ['required_with:sku_dimensions', ...$measurement],
+            'sku_dimensions.unit' => ['required_with:sku_dimensions', 'in:CENTIMETER,INCH'],
             'account_key' => ['missing'],
             'source_account' => ['missing'],
             'target_account' => ['missing'],

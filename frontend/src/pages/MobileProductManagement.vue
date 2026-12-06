@@ -232,9 +232,9 @@
 
           <!-- Variants List -->
           <div class="variants-section">
-            <button v-if="variantLocked || runner.state.run" type="button" ref="statusButton" class="btn-primary"
+            <button v-if="auth.isAuthenticated && (variantLocked || runner.state.run)" type="button" ref="statusButton" class="btn-primary"
               :disabled="runner.state.busy" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
-            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
+            <button v-else-if="auth.isAuthenticated" type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
             <h3>Varian Produk ({{ selectedProductData.variants.length }})</h3>
             <p v-if="!selectedProductData.variants.length" class="catalog-note">Produk Shopee Agni ini belum memiliki data varian yang dapat dibandingkan.</p>
             
@@ -262,7 +262,7 @@
                 </button>
               </div>
 
-              <button type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || updating || !!runner.state.run"
+              <button v-if="auth.isAuthenticated" type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || updating || !!runner.state.run"
                 @click="openEditor(variant, $event.currentTarget)">Edit Varian</button>
               <div class="variant-marketplace-comparisons">
                 <div v-for="account in comparisonAccounts" :key="account.key" :class="['variant-comparison', variantComparison(variant, account.key).tone]">
@@ -290,10 +290,10 @@
                   <span class="detail-label">Stok Shopee Agni:</span>
                   <span class="detail-value">{{ variant.stock ?? '—' }} unit</span>
                 </div>
-                <p class="stock-master-notice">Untuk mengubah stok, gunakan panel Stock Master di atas. Form ini hanya untuk harga.</p>
+                <p v-if="auth.isAuthenticated" class="stock-master-notice">Untuk mengubah stok, gunakan panel Stock Master di atas. Form ini hanya untuk harga.</p>
 
                 <!-- Edit Form -->
-                <div class="edit-form">
+                <div v-if="auth.isAuthenticated" class="edit-form">
                   <div class="form-group">
                     <label>Harga Jual:</label>
                     <input 
@@ -352,10 +352,12 @@ import MobileVariantEditor from '../components/MobileVariantEditor.vue'
 import { mobileVariantService } from '@/services'
 import { createVariantRunner } from './mobileVariantEditorState'
 import api from '@/services/api'
+import { useAuthStore } from '@/stores/authStore'
 import { createAdjustmentPayload, formatDeliveryState } from './mobileStockMasterState'
 import { destinationSummary, variantComparison } from './mobileCatalogComparisonState'
 
 // State
+const auth = useAuthStore()
 const loading = ref(false)
 const loadingMore = ref(false)
 const updating = ref(false)
@@ -558,9 +560,14 @@ const selectProduct = async (product, launcher) => {
       })
       
       expandedVariants.value = []
-      try { await runner.value.resume(productId) }
-      catch { /* The editor offers a GET-only status check when recovery fails. */ }
-      if (runner.value.state.run || variantLocked.value) openEditor(null)
+      if (auth.isAuthenticated) {
+        const token = auth.token
+        try { await runner.value.resume(productId) }
+        catch (err) {
+          if (err.response?.status === 401 && auth.token === token) auth.logout()
+        }
+      }
+      if (auth.isAuthenticated && (runner.value.state.run || variantLocked.value)) openEditor(null)
       else await nextTick(() => closeButton.value?.focus())
     } else {
       error.value = response.data.message || 'Gagal memuat detail produk'
@@ -628,7 +635,7 @@ const toggleVariant = (variantId) => {
 }
 
 const updateVariant = async (variant) => {
-  if (variantLocked.value || updating.value || editorOpen.value) return
+  if (!auth.isAuthenticated || variantLocked.value || updating.value || editorOpen.value) return
   try {
     updating.value = true
     const formData = editForm[variant.variant_id]

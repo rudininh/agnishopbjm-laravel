@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { loadComponent, mount, tick } from './vueRendererSupport.js'
+import { createPinia, setActivePinia } from 'pinia'
+import { useAuthStore } from '../src/stores/authStore.js'
+import { createServer } from 'vite'
 
 const product = { product_id: '12', product_name: 'Kemeja', price_min: 12000, variants: [
   { variant_id: '22', variant_name: 'Merah', seller_sku: 'K-M', price: 13000, stock: 9 },
@@ -11,7 +14,12 @@ const run = (status, phase, extra = {}) => ({ run_id: 'saved', source_product_id
 const asset = '123e4567-e89b-12d3-a456-426614174000'
 const cachedUrl = 'https://cdn.example.test/catalog/photo.jpg'
 const cachedProduct = { ...product, variants: [{ ...product.variants[0], image_url: cachedUrl }] }
-async function detail(t, overrides = {}, detailProduct = product) {
+async function detail(t, overrides = {}, detailProduct = product, token = 'operator') {
+  const previousStorage = globalThis.localStorage
+  if (!previousStorage) globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
+  t.after(() => { if (!previousStorage) delete globalThis.localStorage })
+  setActivePinia(createPinia())
+  useAuthStore().setToken(token)
   const api = { get: async url => ({ data: { success: true, data: url.endsWith('detail') ? detailProduct : [detailProduct],
     pagination: { current_page: 1, last_page: 1 } } }), source: async () => response(null), ...overrides }
   const view = mount(await loadComponent('../src/pages/MobileProductManagement.vue', api), {})
@@ -36,6 +44,39 @@ function fill(view, name, value) {
   else el.props['onUpdate:modelValue'](value)
 }
 const submit = view => view.all().find(el => el.type === 'form' && el.props.class === 'variant-form').props.onSubmit({ preventDefault() {} })
+
+test('guests can inspect product details without looking up a protected run', async t => {
+  let lookups = 0
+  const view = await detail(t, { source: async () => { lookups++; return response(null) } }, product, null)
+  assert.equal(lookups, 0)
+  assert.match(view.text(view.root), /Kemeja/)
+  assert.equal(view.button('Tambah Varian'), undefined)
+  const row = view.all().find(el => el.props.class === 'variant-header')
+  row.props.onClick()
+  await tick()
+  assert.match(view.text(view.root), /Harga Jual/)
+  assert.equal(view.all().find(el => el.props.class === 'edit-form'), undefined)
+})
+
+test('an expired session during run recovery leaves the public catalog route and detail open', async t => {
+  const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
+  t.after(() => server.close())
+  const { mobileVariantService } = await server.ssrLoadModule('/src/services/index.js')
+  const { default: api } = await server.ssrLoadModule('/src/services/api.js')
+  const previousWindow = globalThis.window
+  globalThis.window = { location: { pathname: '/mobile/kelola-produk', href: '/mobile/kelola-produk' } }
+  t.after(() => { globalThis.window = previousWindow })
+  let lookups = 0
+  api.defaults.adapter = config => {
+    lookups++
+    return Promise.reject(Object.assign(new Error('Expired'), { config, response: { status: 401 } }))
+  }
+  const view = await detail(t, { source: id => mobileVariantService.source(id) })
+  assert.equal(lookups, 1)
+  assert.equal(window.location.href, '/mobile/kelola-produk')
+  assert.match(view.text(view.root), /Kemeja/)
+  assert.equal(view.button('Status proses varian'), undefined)
+})
 
 test('adding a two-level variant submits zero stock, independent prices and uploaded photo IDs then steps serially', async t => {
   let input

@@ -74,6 +74,7 @@ class MobileVariantSourcePrepareTest extends TestCase
         $this->snapshots([], function () use ($id) {
             $this->assertSame('prepare', app(MobileVariantRunService::class)->step($id)['phase']);
         }, $qty === 0 ? new \Illuminate\Http\Client\ConnectionException('Target unavailable') : null);
+        app(MobileVariantShopeeGateway::class)->shouldReceive('prepare')->once()->andReturn([]);
         $service = app(MobileVariantRunService::class);
         $prepared = $service->step($id);
         $this->assertSame('stock_recording', $prepared['phase']);
