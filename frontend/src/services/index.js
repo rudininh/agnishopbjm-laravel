@@ -118,12 +118,18 @@ export const mobileVariantService = {
   source(productId) {
     return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}`, { skipAuthRedirect: true })
   },
+  tiers(productId) {
+    return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}/tiers`, { skipAuthRedirect: true })
+  },
   show(runId) {
     return api.get(`${mobileVariantRuns}/${encodeURIComponent(runId)}`, { skipAuthRedirect: true })
   },
   step(runId) {
-    // Preparation can scan all three accounts with a three-minute budget each.
-    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/step`, undefined, { timeout: 600000 })
+    // Account scans can use 180 + 180 + 360 seconds in one preparation step.
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/step`, undefined, { timeout: 900000 })
+  },
+  retryAgni(runId) {
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/retry-agni`, undefined, mobileVariantTimeout)
   },
   correct(runId, payload) {
     return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/correct`, payload, mobileVariantTimeout)

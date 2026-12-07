@@ -63,6 +63,84 @@ class MobileVariantRunApiTest extends TestCase
         return json_decode(DB::table('mobile_variant_runs')->where('id', $id)->value('state'), true, flags: JSON_THROW_ON_ERROR);
     }
 
+    public function test_public_tier_endpoint_returns_current_agni_definitions(): void
+    {
+        $expected = ['tiers' => [['name' => 'Warna']], 'variants' => []];
+        $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('tierDefinitions')
+            ->once()->with('100')->andReturn($expected);
+
+        $this->getJson(self::URL.'/source/100/tiers')->assertOk()->assertExactJson(['data' => $expected]);
+    }
+
+    public function test_blocked_unsent_agni_run_reopens_without_repeating_initial_stock_or_upload(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        $pin = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => null, 'action' => 'add', 'variant' => null];
+        $plan = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100', 'variant_id' => null,
+            'stock' => 4, 'mutations' => ['update_tier_variation' => ['item_id' => 100], 'add_model' => ['item_id' => 100]]];
+        $state = $this->state($id) + [
+            'plan' => ['source' => $pin, 'accounts' => [self::AGNI => ['action' => 'add', 'status' => 'blocked',
+                'reason_code' => 'preflight_blocked', 'reason' => 'Perubahan varian Agni tidak dapat dikirim.']]],
+            'source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'agni_plan' => $plan, 'agni_fingerprint' => hash('sha256', json_encode($plan)),
+            'agni_kinds' => ['update_tier_variation', 'add_model'], 'agni_cursor' => 0,
+            'agni_image_id' => 'uploaded', 'agni_stock_qty' => 4,
+            'message' => 'Perubahan varian Agni tidak dapat dikirim.',
+        ];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'blocked', 'status' => 'blocked',
+            'stock_master_id' => $stock, 'state' => json_encode($state)]);
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => null]);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => self::AGNI, 'mutation_kind' => 'upload_image', 'sequence' => 1,
+            'attempted_at' => now(), 'outcome' => 'verified']);
+
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->update(['outcome' => 'submitted_unverified']);
+        $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.can_retry_agni', false);
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->update(['outcome' => 'verified']);
+        $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.can_retry_agni', true);
+        $this->postJson(self::URL.'/'.$id.'/retry-agni')->assertOk()
+            ->assertJsonPath('data.phase', 'agni_mutating')->assertJsonPath('data.status', 'running');
+        $this->assertSame($id, DB::table('mobile_variant_guards')->where('source_product_id', '100')->value('run_id'));
+        $this->assertDatabaseCount('stock_adjustments', 0);
+        $this->assertDatabaseCount('mobile_variant_attempts', 1);
+        $this->postJson(self::URL.'/'.$id.'/retry-agni')->assertConflict();
+        Http::assertNothingSent();
+    }
+
+    public function test_old_incomplete_tiktok_snapshot_is_refreshed_after_agni_links(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        [$agni, $gita, $tiktok] = MobileVariantRunService::ACCOUNT_KEYS;
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $agni,
+            'channel' => 'shopee', 'remote_product_id' => '100', 'remote_variant_id' => '101',
+            'remote_identity_hash' => hash('sha256', 'tiktok-refresh'), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        $pin = ['account_key' => $agni, 'shop_id' => '11', 'product_id' => '100', 'variant_id' => null,
+            'action' => 'add', 'variant' => null];
+        $source = ['account_key' => $agni, 'shop_id' => '11', 'product_id' => '100', 'variant_id' => '101',
+            'action' => 'add', 'status' => 'verified'];
+        $state = $this->state($id) + ['source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'plan' => ['source' => $source, 'accounts' => [$agni => $source,
+                $gita => ['action' => 'skip', 'status' => 'skipped'],
+                $tiktok => ['account_key' => $tiktok, 'shop_id' => null, 'product_id' => null,
+                    'variant_id' => null, 'action' => 'blocked', 'reason' => 'Snapshot akun tidak lengkap.']]]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'tiktok_preparing',
+            'status' => 'running', 'stock_master_id' => $stock, 'state' => json_encode($state)]);
+        $gateway = $this->mock(MobileVariantTiktokGateway::class);
+        $gateway->shouldReceive('snapshot')->once()->andReturn(['shop_id' => '22', 'product_id' => '200',
+            'variants' => [], 'sku_owners' => [], 'addition_contract' => [
+                'ambiguous_fields' => [], 'reason' => null, 'pre_sale' => null]]);
+        $gateway->shouldReceive('assertAdditionContract')->once();
+        $gateway->shouldReceive('prepare')->once()->andReturn(['account_key' => $tiktok,
+            'product_id' => '200', 'variant_id' => null]);
+
+        $this->postJson(self::URL.'/'.$id.'/step')->assertOk()->assertJsonPath('data.phase', 'tiktok_mutating');
+        $this->assertSame('add', $this->state($id)['plan']['accounts'][$tiktok]['action']);
+        Http::assertNothingSent();
+    }
+
     public function test_mutation_routes_are_public_and_reject_identity_parameters(): void
     {
         $url = self::URL.'/'.Str::uuid();

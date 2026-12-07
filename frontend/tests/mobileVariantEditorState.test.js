@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createVariantDraft, createVariantRunner } from '../src/pages/mobileVariantEditorState.js'
+import { buildVariantSku, createVariantDraft, createVariantRunner } from '../src/pages/mobileVariantEditorState.js'
 
 const product = { product_id: '9007199254741011', price_min: 15000 }
 const variant = { variant_id: '89', seller_sku: 'LAMA', price: '17000', stock: 23, image_url: '/cached/variant.jpg' }
@@ -26,6 +26,37 @@ test('adds at zero stock and defaults both targets to the Agni price and photo',
   assert.deepEqual(draft.prices, { agni: 15000, gita: 15000, tiktok: 15000 })
   draft.setPhoto('agni', 'photo-a')
   assert.deepEqual(draft.photos, { agni: 'photo-a', gita: 'photo-a', tiktok: 'photo-a' })
+})
+
+test('builds seller SKU from one or two variation values using the Shopee template', () => {
+  assert.equal(buildVariantSku('100', [{ value: 'Biru' }]), 'INT-100-BIRU')
+  assert.equal(buildVariantSku('100', [{ value: 'Rose Gold' }, { value: 'M/XL' }]), 'INT-100-ROSE-GOLD-M-XL')
+  assert.equal(buildVariantSku('100', [{ value: '***' }]), 'INT-100-X')
+  assert.equal(buildVariantSku('100', [{ value: 'A/' }, { value: 'B' }]), 'INT-100-A-B')
+  assert.equal(buildVariantSku('100', [{ value: 'ß' }]), 'INT-100-X')
+  assert.equal(buildVariantSku('100', [{ value: '' }]), '')
+})
+
+test('add draft refreshes generated SKU until the operator edits it', () => {
+  const draft = createVariantDraft(product)
+  draft.updateSkuFromTiers([{ value: 'Biru' }])
+  assert.equal(draft.sellerSku, 'INT-9007199254741011-BIRU')
+  draft.updateSkuFromTiers([{ value: 'Merah' }])
+  assert.equal(draft.sellerSku, 'INT-9007199254741011-MERAH')
+  draft.setSellerSku('CUSTOM')
+  draft.updateSkuFromTiers([{ value: 'Hijau' }])
+  assert.equal(draft.sellerSku, 'CUSTOM')
+})
+
+test('edit keeps the existing SKU until a variation value changes, then follows the template', () => {
+  const draft = createVariantDraft(product, variant)
+  draft.updateSkuFromTiers([{ value: 'Merah' }])
+  assert.equal(draft.sellerSku, 'LAMA')
+  draft.updateSkuFromTiers([{ value: 'Rose Gold' }], true)
+  assert.equal(draft.sellerSku, 'INT-9007199254741011-ROSE-GOLD')
+  draft.setSellerSku('MANUAL')
+  draft.updateSkuFromTiers([{ value: 'Biru' }], true)
+  assert.equal(draft.sellerSku, 'MANUAL')
 })
 
 test('keeps explicit destination overrides when Agni changes', () => {

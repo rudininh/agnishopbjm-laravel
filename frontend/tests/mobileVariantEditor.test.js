@@ -21,7 +21,10 @@ async function detail(t, overrides = {}, detailProduct = product, token = 'opera
   setActivePinia(createPinia())
   useAuthStore().setToken(token)
   const api = { get: async url => ({ data: { success: true, data: url.endsWith('detail') ? detailProduct : [detailProduct],
-    pagination: { current_page: 1, last_page: 1 } } }), source: async () => response(null), ...overrides }
+    pagination: { current_page: 1, last_page: 1 } } }), source: async () => response(null),
+    tiers: async () => response({ tiers: [{ name: 'Warna' }], variants: {
+      '22': [{ name: 'Warna', value: 'Merah' }],
+    } }), ...overrides }
   const view = mount(await loadComponent('../src/pages/MobileProductManagement.vue', api), {})
   t.after(() => view.app.unmount())
   await tick()
@@ -63,6 +66,35 @@ test('editor entry is visible before selecting a product and each card explains 
   assert.ok(view.all().some(el => el.type === 'a' && el.props.href === '#agni-product-search'))
 })
 
+test('new variant uses live Agni tier names and fills SKU from entered values', async t => {
+  const view = await detail(t, { tiers: async () => response({ tiers: [{ name: 'Warna' }, { name: 'Ukuran' }], variants: {} }) })
+  await click(view, 'Tambah Varian'); await tick()
+  assert.equal(field(view, 'tier-name-0'), undefined)
+  assert.equal(field(view, 'tier-name-1'), undefined)
+  assert.match(view.text(view.root), /Warna/)
+  assert.match(view.text(view.root), /Ukuran/)
+  fill(view, 'tier-value-0', 'Rose Gold')
+  fill(view, 'tier-value-1', 'M/XL')
+  await tick()
+  assert.equal(field(view, 'seller_sku').props.value, 'INT-12-ROSE-GOLD-M-XL')
+  fill(view, 'seller_sku', 'CUSTOM')
+  fill(view, 'tier-value-1', 'L')
+  await tick()
+  assert.equal(field(view, 'seller_sku').props.value, 'CUSTOM')
+})
+
+test('failed Agni tier read blocks saving instead of guessing tier names', async t => {
+  let writes = 0
+  const view = await detail(t, { tiers: async () => { throw new Error('Shopee tidak tersedia') },
+    start: async () => { writes++ } })
+  await click(view, 'Tambah Varian'); await tick()
+  assert.match(view.text(view.root), /Shopee tidak tersedia/)
+  assert.equal(field(view, 'tier-name-0'), undefined)
+  assert.equal(view.button('Simpan varian').props.disabled, true)
+  await submit(view); await tick()
+  assert.equal(writes, 0)
+})
+
 test('a stale browser token does not redirect the public editor route', async t => {
   const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
   t.after(() => server.close())
@@ -84,19 +116,40 @@ test('a stale browser token does not redirect the public editor route', async t 
   assert.ok(!view.all().some(el => el.type === 'a' && el.props.href === '/login'))
 })
 
+test('variant step waits through the complete three-account catalog budget', async t => {
+  const previousStorage = globalThis.localStorage
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
+  t.after(() => { globalThis.localStorage = previousStorage })
+  setActivePinia(createPinia())
+  const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
+  t.after(() => server.close())
+  const { mobileVariantService } = await server.ssrLoadModule('/src/services/index.js')
+  const { default: api } = await server.ssrLoadModule('/src/services/api.js')
+  const previous = api.defaults.adapter
+  t.after(() => { api.defaults.adapter = previous })
+  let timeout
+  api.defaults.adapter = config => {
+    timeout = config.timeout
+    return Promise.resolve({ data: { data: {} }, status: 200, config })
+  }
+
+  await mobileVariantService.step('test-run')
+  assert.ok(timeout >= 900000, `step timeout ${timeout}ms is shorter than the catalog budget`)
+})
+
 test('adding a two-level variant submits zero stock, independent prices and uploaded photo IDs then steps serially', async t => {
   let input
   const calls = []
   const view = await detail(t, {
     source: async () => { calls.push('lookup'); return response(null) },
+    tiers: async () => response({ tiers: [{ name: 'Warna' }, { name: 'Ukuran' }], variants: {} }),
     upload: async () => { calls.push('upload'); return response({ asset_id: asset }) },
     start: async payload => { calls.push('start'); input = payload; return response(run('draft', 'prepare')) },
     step: async () => { calls.push('step'); return response(run('completed', 'completed')) },
   })
   await click(view, 'Tambah Varian'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Biru')
-  await click(view, 'Tambah tingkat variasi'); await tick()
-  fill(view, 'tier-name-1', 'Ukuran'); fill(view, 'tier-value-1', 'M')
+  fill(view, 'tier-value-0', 'Biru')
+  fill(view, 'tier-value-1', 'M')
   fill(view, 'seller_sku', 'K-BM')
   fill(view, 'price-gita', '15000'); fill(view, 'price-agni', '14000')
   const photo = field(view, 'image-agni')
@@ -117,7 +170,7 @@ test('editing from the variant row retains identity and omits stock and unreques
   assert.match(view.text(view.root), /SKU lama.*K-M/)
   assert.equal(field(view, 'initial_stock'), undefined)
   assert.equal(field(view, 'sku_weight'), undefined)
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'tier-value-0', 'Merah')
   fill(view, 'seller_sku', 'NEW')
   await submit(view); await tick()
   assert.equal(input.source_variant_id, '22')
@@ -165,7 +218,7 @@ test('SKU measurements appear only when the product contract requests them', asy
   const view = await detail(t, { start: async payload => { input = payload; return response(run('blocked', 'blocked')) } },
     { ...product, required_fields: ['sku_weight', 'sku_dimensions'] })
   await click(view, 'Tambah Varian'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Kuning'); fill(view, 'seller_sku', 'SKU')
+  fill(view, 'tier-value-0', 'Kuning'); fill(view, 'seller_sku', 'SKU')
   fill(view, 'sku_weight', '125'); fill(view, 'length', '12'); fill(view, 'width', '9'); fill(view, 'height', '4')
   await submit(view); await tick()
   assert.deepEqual(input.sku_weight, { value: '125', unit: 'GRAM' })
@@ -178,7 +231,7 @@ test('one save finishes consecutive successful Shopee mutations within a single 
   const view = await detail(t, { start: async () => response(run('running', 'agni_mutating')),
     step: async () => response(++steps < 3 ? run('running', 'agni_mutating') : run('completed', 'completed')) })
   await click(view, 'Edit Varian'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'tier-value-0', 'Merah')
   await submit(view); await tick()
   assert.equal(steps, 3)
   assert.ok(view.button('Selesai'))
@@ -192,7 +245,7 @@ test('a correction requires a replacement upload even when the expired draft pho
     correct: async () => { writes++; return response(run('completed', 'completed')) },
   })
   await click(view, 'Edit Varian'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'tier-value-0', 'Merah')
   await field(view, 'image-agni').props.onChange({ target: { files: [new Blob(['img'], { type: 'image/png' })] } }); await tick()
   await submit(view); await tick()
   await submit(view); await tick()
@@ -213,13 +266,13 @@ test('an uncertain start requires GET recovery and an explicit stale draft reset
     },
   })
   await click(view, 'Edit Varian'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'tier-value-0', 'Merah')
   await field(view, 'image-agni').props.onChange({ target: { files: [new Blob(['img'], { type: 'image/png' })] } }); await tick()
   await submit(view); await tick()
   await click(view, 'Periksa status'); await tick()
   assert.equal(lookups, 2); assert.equal(inputs.length, 1)
   await click(view, 'Buang draf lama'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'tier-value-0', 'Merah')
   await submit(view); await tick()
   assert.notEqual(inputs[1].request_key, inputs[0].request_key)
   assert.equal(Object.hasOwn(inputs[1], 'images'), false)
@@ -252,7 +305,7 @@ test('cached Agni photo is uploaded once and inherited without replacing an expl
     start: async data => { payload = data; return response(run('completed', 'completed')) },
   }, cachedProduct)
   await click(view, 'Edit Varian'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'tier-value-0', 'Merah')
   await field(view, 'image-gita').props.onChange({target: {files: [new Blob(['override'], {type:'image/png'})]}})
   await submit(view); await tick()
   assert.deepEqual(reads, [cachedUrl])
@@ -267,7 +320,7 @@ test('an inaccessible cached photo requires a manual upload before saving', asyn
     start: async data => { payloads.push(data); return response(run('completed', 'completed')) },
   }, cachedProduct)
   await click(view, 'Edit Varian'); await tick()
-  fill(view, 'tier-name-0', 'Warna'); fill(view, 'tier-value-0', 'Merah')
+  fill(view, 'tier-value-0', 'Merah')
   await submit(view); await tick()
   assert.equal(payloads.length, 0)
   assert.match(view.text(view.root), /unggah.*foto.*Agni/i)
@@ -282,4 +335,18 @@ test('blocked preflight action without a status shows the reason and action need
   }}))})
   const row = view.all().find(el => el.type === 'li' && view.text(el).includes('SKU sudah digunakan.'))
   assert.match(view.text(row), /Perlu tindakan/)
+})
+
+test('blocked unsent Agni run offers explicit reopening before marketplace steps', async t => {
+  let retries = 0
+  let steps = 0
+  const blocked = run('blocked', 'blocked', { can_retry_agni: true, stock_master_id: 5,
+    accounts: { 'shopee-agnishopbjm': { status: 'blocked', reason_code: 'preflight_blocked' } } })
+  const view = await detail(t, { source: async () => response(blocked),
+    retryAgni: async () => { retries++; return response(run('running', 'agni_mutating')) },
+    step: async () => { steps++; return response(run('completed', 'completed')) } })
+  await click(view, 'Buka kembali proses Agni'); await tick()
+  assert.equal(retries, 1)
+  assert.equal(steps, 0)
+  assert.ok(view.button('Lanjutkan proses'))
 })

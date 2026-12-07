@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Services\MobileVariantImages;
 use App\Services\MobileVariantRunService;
+use App\Services\MobileVariantShopeeGateway;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
@@ -80,5 +81,15 @@ class MobileVariantController extends Controller
     public function source(string $productId): JsonResponse
     {
         return response()->json(['data' => $this->service->source($productId)]);
+    }
+
+    public function tiers(string $productId, MobileVariantShopeeGateway $gateway): JsonResponse
+    {
+        return response()->json(['data' => $gateway->tierDefinitions($productId)]);
+    }
+
+    public function retryAgni(string $runId): JsonResponse
+    {
+        return response()->json(['data' => $this->service->retryAgni($runId)]);
     }
 }

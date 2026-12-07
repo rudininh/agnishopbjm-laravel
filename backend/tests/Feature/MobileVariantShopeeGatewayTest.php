@@ -337,6 +337,52 @@ class MobileVariantShopeeGatewayTest extends TestCase
         $this->assertSame([['model_id' => 101, 'tier_index' => [1, 0]], ['model_id' => 102, 'tier_index' => [0, 1]]], $tier['model_list']);
     }
 
+    public function test_tier_preflight_accepts_reordered_unchanged_models(): void
+    {
+        $gateway = $this->gateway('shared');
+        $draft = array_replace($this->draft(), [
+            'operation' => 'edit', 'source_variant_id' => '101',
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue'], ['name' => 'Size', 'value' => 'S']],
+        ]);
+        $plan = $gateway->prepare('shopee-agnishopbjm', $draft, $this->identity('101'));
+        $this->changeReadback = function (&$tiers, &$models) { $models = array_reverse($models); };
+
+        $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_tier_variation']);
+
+        $this->assertSame(1, $this->attempts);
+    }
+
+    public function test_agni_tier_definitions_return_live_names_and_edit_values(): void
+    {
+        $gateway = $this->gateway('shared');
+
+        $this->assertSame([
+            'tiers' => [['name' => 'Color'], ['name' => 'Size']],
+            'variants' => ['101' => [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'S']],
+                '102' => [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'M']]],
+        ], $gateway->tierDefinitions('100'));
+        $this->assertSame(0, $this->attempts);
+    }
+
+    public function test_tier_preflight_rejects_changed_planned_model_after_reordering(): void
+    {
+        $gateway = $this->gateway('shared');
+        $draft = array_replace($this->draft(), [
+            'operation' => 'edit', 'source_variant_id' => '101',
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue'], ['name' => 'Size', 'value' => 'S']],
+        ]);
+        $plan = $gateway->prepare('shopee-agnishopbjm', $draft, $this->identity('101'));
+        $plan['mutations']['update_tier_variation']['model_list'][1]['tier_index'] = [1, 1];
+        $this->changeReadback = function (&$tiers, &$models) { $models = array_reverse($models); };
+
+        $this->expectException(\DomainException::class);
+        try {
+            $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_tier_variation']);
+        } finally {
+            $this->assertSame(0, $this->attempts);
+        }
+    }
+
     public function test_submit_rejects_model_id_outside_the_pinned_plan(): void
     {
         $gateway = $this->gateway();

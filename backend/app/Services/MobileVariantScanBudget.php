@@ -6,18 +6,18 @@ use Carbon\CarbonImmutable;
 
 final class MobileVariantScanBudget
 {
-    // Three account scans share one 900-second lease. Reserve time for in-flight
-    // transport calls, identity checks, and persisting the result.
+    // Account scans share one 900-second lease; TikTok may need two product
+    // versions for each catalog item, so its scan receives a larger share.
     private const SECONDS = 180;
     public const EXHAUSTED = 'Batas waktu pemeriksaan katalog tercapai. Identitas akun belum terbukti.';
 
     private CarbonImmutable $deadline;
     private float $monotonicDeadline;
 
-    public function __construct()
+    public function __construct(int $seconds = self::SECONDS)
     {
-        $this->deadline = now()->toImmutable()->addSeconds(self::SECONDS);
-        $this->monotonicDeadline = hrtime(true) / 1e9 + self::SECONDS;
+        $this->deadline = now()->toImmutable()->addSeconds($seconds);
+        $this->monotonicDeadline = hrtime(true) / 1e9 + $seconds;
     }
 
     public function expired(): bool

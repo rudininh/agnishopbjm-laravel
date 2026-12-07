@@ -108,6 +108,73 @@ class MobileVariantRunService
         return $run === null ? null : $this->snapshot($run);
     }
 
+    public function retryAgni(string $runId): array
+    {
+        abort_unless(Str::isUuid($runId), 404);
+        $runId = strtolower($runId);
+        $original = DB::table('mobile_variant_runs')->where('id', $runId)->first();
+        abort_unless($original, 404, 'Proses varian tidak ditemukan.');
+        $releaseAdmission = null;
+        try {
+            return DB::transaction(function () use ($runId, $original, &$releaseAdmission) {
+                $guard = MobileVariantInterlock::lockSource($original->source_product_id);
+                abort_unless($guard->run_id === null, 409, 'Produk ini memiliki proses varian lain.');
+                $releaseAdmission = MobileVariantInterlock::claimSources([$original->source_product_id], shared: true);
+                $run = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->firstOrFail();
+                $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                abort_unless($run->source_product_id === $original->source_product_id
+                    && $this->canRetryAgni($run, $state), 409, 'Proses Agni ini tidak dapat dilanjutkan ulang.');
+                $attempts = DB::table('mobile_variant_attempts')->where('run_id', $runId)
+                    ->get(['account_key', 'mutation_kind', 'outcome']);
+                abort_unless($attempts->count() === 1 && $attempts[0]->account_key === self::ACCOUNT_KEYS[0]
+                    && $attempts[0]->mutation_kind === 'upload_image' && $attempts[0]->outcome === 'verified',
+                    409, 'Percobaan marketplace sudah tercatat. Periksa statusnya.');
+                abort_if(DB::table('marketplace_listings')->where('stock_master_id', $run->stock_master_id)->exists(),
+                    409, 'Relasi stok sudah berubah.');
+                $this->assertStockUnchanged($this->lockedStockQuantity((int) $run->stock_master_id), $state['agni_stock_qty']);
+                $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] = 'running';
+                unset($state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason'],
+                    $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason_code'], $state['message']);
+                DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->update(['run_id' => $runId]);
+                DB::table('mobile_variant_runs')->where('id', $runId)->update(['phase' => 'agni_mutating',
+                    'status' => 'running', 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+
+                return $this->show($runId);
+            }, 3);
+        } finally {
+            if ($releaseAdmission !== null) $releaseAdmission();
+        }
+    }
+
+    private function canRetryAgni(stdClass $run, array $state): bool
+    {
+        $plan = $state['agni_plan'] ?? null;
+        $source = $state['plan']['source'] ?? null;
+        $pin = $state['source_pin'] ?? null;
+        $stateMatches = $run->operation === 'add' && $run->phase === 'blocked' && $run->status === 'blocked'
+            && $run->stock_master_id !== null && ($state['agni_cursor'] ?? null) === 0
+            && ($state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason_code'] ?? null) === 'preflight_blocked'
+            && ($state['agni_kinds'][0] ?? null) === 'update_tier_variation'
+            && is_array($plan) && ($state['agni_kinds'] ?? null) === array_keys($plan['mutations'] ?? [])
+            && ($plan['product_id'] ?? null) === $run->source_product_id
+            && ($plan['stock'] ?? null) === ($state['agni_stock_qty'] ?? null)
+            && is_string($state['agni_image_id'] ?? null) && $state['agni_image_id'] !== ''
+            && is_array($source) && is_array($pin) && ($pin['product_id'] ?? null) === $run->source_product_id
+            && ($plan['shop_id'] ?? null) === ($pin['shop_id'] ?? null)
+            && hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR)) === ($state['source_fingerprint'] ?? null)
+            && hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR)) === ($state['agni_fingerprint'] ?? null);
+        if (! $stateMatches) return false;
+
+        $attempts = DB::table('mobile_variant_attempts')->where('run_id', $run->id)
+            ->get(['account_key', 'mutation_kind', 'outcome']);
+        $stock = DB::table('stock_master')->where('id', $run->stock_master_id)->value('stock_qty');
+        return $attempts->count() === 1 && $attempts[0]->account_key === self::ACCOUNT_KEYS[0]
+            && $attempts[0]->mutation_kind === 'upload_image' && $attempts[0]->outcome === 'verified'
+            && $stock !== null && (int) $stock === $state['agni_stock_qty']
+            && ! DB::table('marketplace_listings')->where('stock_master_id', $run->stock_master_id)->exists()
+            && DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') === null;
+    }
+
     private const CORRECTION_PHASES = [
         'seller_sku' => 'prepare', 'variation_values' => 'prepare',
         'sku_measurements' => 'tiktok_preparing',
@@ -319,6 +386,8 @@ class MobileVariantRunService
         $agni = self::ACCOUNT_KEYS[0];
         $account = self::ACCOUNT_KEYS[$tiktok ? 2 : 1];
         $target = $state['plan']['accounts'][$account] ?? [];
+        $refreshIncomplete = ($target['action'] ?? null) === 'blocked'
+            && in_array($target['reason'] ?? null, ['Snapshot akun tidak lengkap.', MobileVariantScanBudget::EXHAUSTED], true);
         $source = $state['plan']['source'];
         $draft = $state['input'];
         $gateway = $tiktok ? app(MobileVariantTiktokGateway::class) : app(MobileVariantShopeeGateway::class);
@@ -334,8 +403,9 @@ class MobileVariantRunService
         }
         try {
             $this->assertLinkedSource($run, $state);
-            abort_if(($target['action'] ?? 'blocked') === 'blocked', 409, $target['reason'] ?? "Identitas {$label} tidak sesuai.");
-            $budget = new MobileVariantScanBudget();
+            abort_if(($target['action'] ?? 'blocked') === 'blocked' && ! $refreshIncomplete,
+                409, $target['reason'] ?? "Identitas {$label} tidak sesuai.");
+            $budget = new MobileVariantScanBudget($tiktok ? 360 : 180);
             $draft['verified_source'] = ['shop_id' => $source['shop_id'], 'variant_id' => $source['variant_id']];
             if (! $tiktok) {
                 $draft['verified_source']['variation_values'] = $state['agni_plan']['variation_values'] ?? $draft['variation_values'];
@@ -348,8 +418,13 @@ class MobileVariantRunService
                 $agni => ['variants' => [['id' => $source['variant_id'], 'seller_sku' => $state['source_pin']['variant']['seller_sku'] ?? $draft['seller_sku']]]],
                 $account => $snapshot,
             ])['accounts'][$account];
-            foreach (['action', 'shop_id', 'product_id', 'variant_id'] as $field) {
-                abort_unless($identity[$field] === $target[$field], 409, "Identitas produk atau varian {$label} berubah.");
+            abort_if($identity['action'] === 'blocked', 409, $identity['reason'] ?? "Identitas {$label} tidak sesuai.");
+            if ($refreshIncomplete) {
+                $state['plan']['accounts'][$account] = $target = $identity;
+            } else {
+                foreach (['action', 'shop_id', 'product_id', 'variant_id'] as $field) {
+                    abort_unless($identity[$field] === $target[$field], 409, "Identitas produk atau varian {$label} berubah.");
+                }
             }
             if ($identity['action'] === 'skip') {
                 $lease->renew();
@@ -1059,7 +1134,7 @@ class MobileVariantRunService
         $snapshots = [];
         $expired = [];
         foreach (self::ACCOUNT_KEYS as $key) {
-            $budget = new MobileVariantScanBudget();
+            $budget = new MobileVariantScanBudget($key === self::ACCOUNT_KEYS[2] ? 360 : 180);
             try {
                 $snapshots[$key] = $key === self::ACCOUNT_KEYS[2]
                     ? app(MobileVariantTiktokGateway::class)->snapshot($draft, $budget)
@@ -1182,6 +1257,7 @@ class MobileVariantRunService
             'source_variant_id' => $run->source_variant_id,
             'operation' => $run->operation,
             'stock_master_id' => isset($run->stock_master_id) ? (int) $run->stock_master_id : null,
+            'can_retry_agni' => $this->canRetryAgni($run, $state),
             'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field === null ? [] : [$field]),
             'accounts' => $accounts ?: (object) [],
             'message' => $message ?? match ($run->phase) {

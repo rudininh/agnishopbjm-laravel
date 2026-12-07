@@ -26,6 +26,20 @@ class MobileVariantShopeeGateway
         return $this->accountSnapshot($accountKey, $shop, $sourceId, $draft['verified_source']['shop_id'] ?? null, $read, $budget);
     }
 
+    public function tierDefinitions(string $productId): array
+    {
+        $id = $this->id($productId);
+        $product = $this->product($this->transport->prepareShopeeVariantRead(self::AGNI, $this->shop(self::AGNI)), $id);
+        $this->need($product['tiers'] !== [] && ! in_array($product['base']['item_status'] ?? null,
+            ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Tingkat variasi produk Agni tidak tersedia.');
+        $standard = $product['tier_key'] === 'standardise_tier_variation';
+
+        return [
+            'tiers' => array_map(fn (array $tier) => ['name' => $this->tierName($tier, $standard)], $product['tiers']),
+            'variants' => array_map(fn (array $variant) => $variant['variation_values'], $product['variants']),
+        ];
+    }
+
     private function accountSnapshot(string $accountKey, string $shop, string $sourceId, ?string $sourceShop,
         Closure $read, ?MobileVariantScanBudget $budget, array $knownProducts = []): array
     {
@@ -208,7 +222,7 @@ class MobileVariantShopeeGateway
         if ($kind === 'update_tier_variation') {
             $this->need($this->tierState($product) === ($plan['tier_before'] ?? null), 'Tier Shopee berubah sebelum pengiriman.');
             $expected = $this->planTiers($product, $plan['variation_values'], $modelId, $plan['image_id']);
-            $this->need(($body['model_list'] ?? null) === $expected['retained']
+            $this->need($this->sameModelList($body['model_list'] ?? null, $expected['retained'])
                 && ($body[$product['tier_key']] ?? null) === $expected['tiers'], 'Tier atau model Shopee pada rencana berubah.');
         } elseif ($kind === 'add_model') {
             $tier = $this->planTiers($product, $plan['variation_values'], null, $plan['image_id']);
@@ -630,6 +644,18 @@ class MobileVariantShopeeGateway
         $changed = $tiers !== $product['tiers'] || ($modelId !== null && $product['models'][$modelId]['tier_index'] !== $indexes);
 
         return compact('changed', 'tiers', 'retained', 'indexes', 'values') + ['image_tier' => $imageTier];
+    }
+
+    private function sameModelList(mixed $planned, array $expected): bool
+    {
+        if (! is_array($planned) || ! array_is_list($planned) || count($planned) !== count($expected)) {
+            return false;
+        }
+        $byId = fn (array $left, array $right) => strcmp((string) $left['model_id'], (string) $right['model_id']);
+        usort($planned, $byId);
+        usort($expected, $byId);
+
+        return $planned === $expected;
     }
 
     private function optionImage(array $product, int $tier, int $index): ?string

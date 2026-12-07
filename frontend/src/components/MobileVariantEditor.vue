@@ -22,18 +22,18 @@
       <fieldset :disabled="busy">
         <legend>{{ run ? 'Koreksi varian' : 'Identitas varian' }}</legend>
         <template v-if="!run || required.includes('variation_values')">
-          <p>Masukkan nama dan nilai untuk satu atau dua tingkat variasi sesuai produk Agni.</p>
+          <p>Nama tingkat mengikuti produk Shopee Agni. Isi nilai pilihan untuk tiap tingkat.</p>
           <p v-if="variant?.variant_name">Varian saat ini: {{ variant.variant_name }}</p>
+          <p v-if="tierLoading">Membaca tingkat variasi Agni…</p>
+          <p v-if="tierError" role="alert">{{ tierError }} <button type="button" @click="loadTierDefinitions">Coba lagi</button></p>
           <div v-for="(tier, index) in tiers" :key="index" class="tier">
-            <label>Nama tingkat {{ index + 1 }}<input v-model.trim="tier.name" :name="'tier-name-' + index" required /></label>
-            <label>Nilai pilihan {{ index + 1 }}<input v-model.trim="tier.value" :name="'tier-value-' + index" required /></label>
+            <span>Nama tingkat {{ index + 1 }}: <strong>{{ tier.name }}</strong></span>
+            <label>Nilai pilihan {{ index + 1 }}<input :value="tier.value" :name="'tier-value-' + index" required @input="setTierValue(index, $event.target.value)" /></label>
           </div>
-          <button type="button" v-if="tiers.length === 1" @click="tiers.push({ name: '', value: '' })">Tambah tingkat variasi</button>
-          <button type="button" v-else @click="tiers.pop()">Hapus tingkat kedua</button>
         </template>
         <template v-if="!run || required.includes('seller_sku')">
           <p v-if="draft.operation === 'edit'">SKU lama: {{ draft.oldSellerSku || 'Belum tersedia' }}</p>
-          <label>SKU penjual<input v-model.trim="draft.sellerSku" name="seller_sku" maxlength="255" required /></label>
+          <label>SKU penjual<input :value="draft.sellerSku" name="seller_sku" maxlength="100" required @input="draft.setSellerSku($event.target.value)" /></label>
         </template>
         <label v-if="!run && draft.operation === 'add'">Stok awal Stock Master
           <input v-model.number="draft.initialStock" name="initial_stock" type="number" min="0" step="1" required />
@@ -63,9 +63,10 @@
         </label>
         <img v-if="draft.photos[channel.key]" :src="draft.photos[channel.key]" :alt="'Foto varian ' + channel.label" />
       </fieldset>
-      <button type="submit" class="save" :disabled="busy || !supportedCorrection">{{ run ? 'Simpan koreksi' : 'Simpan varian' }}</button>
+      <button type="submit" class="save" :disabled="busy || !supportedCorrection || (needsTiers && !tierReady)">{{ run ? 'Simpan koreksi' : 'Simpan varian' }}</button>
     </form>
     <button v-if="state.needsStatusCheck || uncertain" type="button" :disabled="busy" @click="checkStatus">Periksa status</button>
+    <button v-else-if="run?.can_retry_agni" type="button" :disabled="busy" @click="perform(() => runner.retryAgni())">Buka kembali proses Agni</button>
     <button v-else-if="canAdvance" type="button" :disabled="busy" @click="perform(advance)">Lanjutkan proses</button>
     <p v-if="busy" role="status">Memproses permintaan…</p>
     <button v-if="terminal" type="button" :disabled="busy" @click="finish">Selesai</button>
@@ -74,7 +75,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { mobileVariantService } from '@/services'
 import { createVariantDraft, createVariantRunner } from '../pages/mobileVariantEditorState'
 
@@ -101,23 +102,44 @@ const terminal = computed(() => !state.needsStatusCheck && !required.value.lengt
 const uncertain = computed(() => ['submitted_unverified', 'under_review'].includes(run.value?.status))
 const canAdvance = computed(() => !state.needsStatusCheck && !required.value.length && ['draft', 'running'].includes(run.value?.status))
 const showForm = computed(() => !state.needsStatusCheck && !state.canDiscardDraft && (!run.value || required.value.length))
+const needsTiers = computed(() => showForm.value && (!run.value || required.value.includes('variation_values')))
 const supportedCorrection = computed(() => !run.value || required.value.every(key =>
   ['seller_sku', 'variation_values', 'sku_weight', 'sku_dimensions', ...channels.map(ch => 'images.' + ch.key)].includes(key)))
 const photoChannels = computed(() => channels.filter(ch => !run.value || required.value.includes('images.' + ch.key)))
 const title = computed(() => run.value ? 'Proses varian tiga toko' : props.variant ? 'Edit Varian' : 'Tambah Varian')
 const draft = ref(createVariantDraft(props.product, props.variant))
-const tiers = ref(initialTiers())
+const tiers = ref([])
+const tierLoading = ref(false)
+const tierReady = ref(false)
+const tierError = ref('')
 const weight = ref('')
 const dimensions = reactive({ length: '', width: '', height: '' })
 const staged = new Map()
 const replacements = new Map()
 let mounted = true
 
-function initialTiers() {
-  const values = props.variant?.variation_values
-  return Array.isArray(values) && values.length && values.length <= 2
-    ? values.map(({ name, value }) => ({ name, value }))
-    : [{ name: '', value: '' }]
+async function loadTierDefinitions() {
+  if (tierLoading.value) return
+  tierLoading.value = true
+  tierReady.value = false
+  tierError.value = ''
+  try {
+    const data = (await mobileVariantService.tiers(props.product.product_id)).data.data
+    if (!Array.isArray(data?.tiers) || data.tiers.length < 1 || data.tiers.length > 2
+      || data.tiers.some(tier => typeof tier.name !== 'string' || !tier.name.trim())) throw new Error('Tingkat variasi Agni tidak lengkap.')
+    if (!mounted) return
+    const current = data.variants?.[String(props.variant?.variant_id)] ?? []
+    tiers.value = data.tiers.map(({ name }, index) => ({ name, value: current[index]?.name === name ? current[index].value : '' }))
+    draft.value.updateSkuFromTiers(tiers.value)
+    tierReady.value = true
+  } catch (err) {
+    if (mounted) tierError.value = err.response?.data?.message || err.message || 'Tingkat variasi Agni gagal dibaca.'
+  } finally { tierLoading.value = false }
+}
+function setTierValue(index, value) {
+  const changed = tiers.value[index].value !== value
+  tiers.value[index].value = value
+  draft.value.updateSkuFromTiers(tiers.value, changed)
 }
 function outcome(account) {
   const row = run.value.accounts?.[account]
@@ -142,7 +164,8 @@ function discard() {
   if (!runner.reset()) return
   clearAssets()
   draft.value = createVariantDraft(props.product, props.variant)
-  tiers.value = initialTiers()
+  tiers.value = []
+  loadTierDefinitions()
   weight.value = ''
   Object.assign(dimensions, { length: '', width: '', height: '' })
   message.value = ''
@@ -229,7 +252,7 @@ async function advance() {
 }
 function save() {
   return perform(async () => {
-    if (!showForm.value || !supportedCorrection.value) return
+    if (!showForm.value || !supportedCorrection.value || (needsTiers.value && !tierReady.value)) return
     if (!run.value) await stageCachedPhoto()
     if (!mounted) return
     const input = fields()
@@ -260,6 +283,7 @@ onMounted(() => {
   heading.value?.focus()
   if (!props.runner) perform(() => runner.resume(props.product.product_id))
 })
+watch(needsTiers, needed => { if (needed && !tierReady.value && !tierLoading.value) loadTierDefinitions() }, { immediate: true })
 onBeforeUnmount(() => { mounted = false; clearAssets() })
 </script>
 

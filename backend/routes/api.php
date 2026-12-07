@@ -255,8 +255,10 @@ Route::prefix('mobile')->group(function () {
     Route::post('variant-assets', [MobileVariantController::class, 'uploadAsset']);
     Route::post('variant-runs', [MobileVariantController::class, 'start']);
     Route::get('variant-runs/source/{productId}', [MobileVariantController::class, 'source'])->whereNumber('productId');
+    Route::get('variant-runs/source/{productId}/tiers', [MobileVariantController::class, 'tiers'])->whereNumber('productId');
     Route::get('variant-runs/{runId}', [MobileVariantController::class, 'show'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/step', [MobileVariantController::class, 'step'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/retry-agni', [MobileVariantController::class, 'retryAgni'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/correct', [MobileVariantController::class, 'correct'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/assets', [MobileVariantController::class, 'replacementAsset'])->whereUuid('runId');
     Route::post('products/update-stock-price', [MobileProductController::class, 'updateStockPrice']);

@@ -2,6 +2,13 @@ import { shallowReactive } from 'vue'
 
 const TARGETS = ['gita', 'tiktok']
 const STORAGE_PREFIX = 'mobile-variant-editor:'
+export function buildVariantSku(itemId, tiers) {
+  if (!Array.isArray(tiers) || tiers.length === 0 || tiers.some(tier => !String(tier.value ?? '').trim())) return ''
+  const fragment = tiers.map(tier => String(tier.value).trim()).join(' / ').replace(/[a-z]/g, letter => letter.toUpperCase())
+    .replace(/[^A-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'X'
+  return `INT-${String(itemId).trim()}-${fragment}`
+}
+
 const ASSET_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 function isAssetId(value) {
@@ -22,6 +29,7 @@ export function createVariantDraft(product, variant = null) {
   const photo = variant?.image_url ?? null
   const priceOverrides = new Set()
   const photoOverrides = new Set()
+  let skuOverridden = false
 
   function setChannel(values, overrides, channel, value) {
     values[channel] = value
@@ -43,6 +51,13 @@ export function createVariantDraft(product, variant = null) {
     prices: { agni: price, gita: price, tiktok: price },
     photos: { agni: photo, gita: photo, tiktok: photo },
     initialStock: variant ? null : 0,
+    setSellerSku(value) {
+      this.sellerSku = value
+      skuOverridden = true
+    },
+    updateSkuFromTiers(tiers, changed = false) {
+      if ((this.operation === 'add' || changed) && !skuOverridden) this.sellerSku = buildVariantSku(this.productId, tiers)
+    },
     setPrice(channel, value) {
       setChannel(this.prices, priceOverrides, channel, value)
     },
@@ -206,6 +221,13 @@ export function createVariantRunner(api, storage) {
       return serialise('step', async () => {
         const runId = requireRun()
         return submit(async () => acceptRun((await api.step(runId)).data.data))
+      })
+    },
+    retryAgni() {
+      return serialise('retry-agni', async () => {
+        const runId = requireRun()
+        if (!state.run.can_retry_agni) throw new Error('Proses Agni ini tidak dapat dibuka kembali.')
+        return submit(async () => acceptRun((await api.retryAgni(runId)).data.data))
       })
     },
     correct(payload) {
