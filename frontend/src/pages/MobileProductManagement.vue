@@ -15,8 +15,7 @@
           <span>Shopee AgniShopBJM</span><span>Shopee GitaCollectionBJM</span><span>TikTok AgniShopBJM</span>
         </div>
       </div>
-      <a v-if="auth.isAuthenticated" class="variant-entry-action" href="#agni-product-search">Pilih produk Agni ↓</a>
-      <a v-else class="variant-entry-action" href="/login">Login untuk kelola varian</a>
+      <a class="variant-entry-action" href="#agni-product-search">Pilih produk Agni ↓</a>
     </section>
 
     <details class="mobile-access-guide">
@@ -36,7 +35,7 @@
           <code>{{ lanAccessUrl }}</code>.
         </li>
         <li>Jika suatu saat alamat tersebut berubah, cari IP komputer melalui Command Prompt dengan menjalankan <code>ipconfig</code>, lalu gunakan nilai IPv4 Address pada jaringan yang sedang dipakai.</li>
-        <li>Login dengan akun admin untuk mulai mencari dan memperbarui produk.</li>
+        <li>Pilih produk Agni untuk melihat varian, mengubah harga, atau memulai proses varian tiga marketplace.</li>
       </ol>
     </details>
 
@@ -246,10 +245,9 @@
 
           <!-- Variants List -->
           <div class="variants-section">
-            <p v-if="!auth.isAuthenticated" class="variant-login-note">Login sebagai admin untuk menambah atau mengedit varian pada tiga marketplace. <a href="/login">Login untuk kelola varian</a></p>
-            <button v-if="auth.isAuthenticated && (variantLocked || runner.state.run)" type="button" ref="statusButton" class="btn-primary"
+            <button v-if="variantLocked || runner.state.run" type="button" ref="statusButton" class="btn-primary"
               :disabled="runner.state.busy" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
-            <button v-else-if="auth.isAuthenticated" type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
+            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
             <h3>Varian Produk ({{ selectedProductData.variants.length }})</h3>
             <p v-if="!selectedProductData.variants.length" class="catalog-note">Produk Shopee Agni ini belum memiliki data varian yang dapat dibandingkan.</p>
             
@@ -277,7 +275,7 @@
                 </button>
               </div>
 
-              <button v-if="auth.isAuthenticated" type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || updating || !!runner.state.run"
+              <button type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || updating || !!runner.state.run"
                 @click="openEditor(variant, $event.currentTarget)">Edit Varian</button>
               <div class="variant-marketplace-comparisons">
                 <div v-for="account in comparisonAccounts" :key="account.key" :class="['variant-comparison', variantComparison(variant, account.key).tone]">
@@ -305,10 +303,10 @@
                   <span class="detail-label">Stok Shopee Agni:</span>
                   <span class="detail-value">{{ variant.stock ?? '—' }} unit</span>
                 </div>
-                <p v-if="auth.isAuthenticated" class="stock-master-notice">Untuk mengubah stok, gunakan panel Stock Master di atas. Form ini hanya untuk harga.</p>
+                <p class="stock-master-notice">Untuk mengubah stok, gunakan panel Stock Master di atas. Form ini hanya untuk harga.</p>
 
                 <!-- Edit Form -->
-                <div v-if="auth.isAuthenticated" class="edit-form">
+                <div class="edit-form">
                   <div class="form-group">
                     <label>Harga Jual:</label>
                     <input 
@@ -367,12 +365,10 @@ import MobileVariantEditor from '../components/MobileVariantEditor.vue'
 import { mobileVariantService } from '@/services'
 import { createVariantRunner } from './mobileVariantEditorState'
 import api from '@/services/api'
-import { useAuthStore } from '@/stores/authStore'
 import { createAdjustmentPayload, formatDeliveryState } from './mobileStockMasterState'
 import { destinationSummary, variantComparison } from './mobileCatalogComparisonState'
 
 // State
-const auth = useAuthStore()
 const loading = ref(false)
 const loadingMore = ref(false)
 const updating = ref(false)
@@ -575,14 +571,9 @@ const selectProduct = async (product, launcher) => {
       })
       
       expandedVariants.value = []
-      if (auth.isAuthenticated) {
-        const token = auth.token
-        try { await runner.value.resume(productId) }
-        catch (err) {
-          if (err.response?.status === 401 && auth.token === token) auth.logout()
-        }
-      }
-      if (auth.isAuthenticated && (runner.value.state.run || variantLocked.value)) openEditor(null)
+      try { await runner.value.resume(productId) }
+      catch { /* The editor keeps the saved request and offers a status check. */ }
+      if (runner.value.state.run || variantLocked.value) openEditor(null)
       else await nextTick(() => closeButton.value?.focus())
     } else {
       error.value = response.data.message || 'Gagal memuat detail produk'
@@ -650,7 +641,7 @@ const toggleVariant = (variantId) => {
 }
 
 const updateVariant = async (variant) => {
-  if (!auth.isAuthenticated || variantLocked.value || updating.value || editorOpen.value) return
+  if (variantLocked.value || updating.value || editorOpen.value) return
   try {
     updating.value = true
     const formData = editForm[variant.variant_id]
@@ -770,8 +761,6 @@ onMounted(() => {
 .variant-entry-action { display: inline-block; border-radius: 9px; padding: 10px 14px; background: #4338ca; color: white; font-weight: 700; text-decoration: none; font-size: 13px; }
 .variant-entry-action:focus-visible { outline: 3px solid #0f172a; outline-offset: 3px; }
 .product-variant-action { display: inline-block; margin-top: 8px; color: #4338ca; font-weight: 700; font-size: 12px; }
-.variant-login-note { background: #eef2ff; border-radius: 8px; padding: 12px; font-size: 13px; line-height: 1.5; }
-.variant-login-note a { color: #3730a3; font-weight: 700; }
 
 .search-section {
   background: white;

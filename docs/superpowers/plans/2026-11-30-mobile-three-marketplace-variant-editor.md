@@ -34,7 +34,7 @@
 | `backend/app/Services/MobileVariantTiktokGateway.php` | Pembacaan live/review, payload, unggah, mutasi, dan verifikasi TikTok. |
 | `backend/app/Services/MarketplaceStockMirrorTransport.php` | Closure mutasi Shopee yang membekukan konteks akun sebelum attempt marker. |
 | `backend/app/Services/MobileVariantRunService.php` | State machine, koordinasi, attempt permanen, hasil per toko, pemulihan. |
-| `backend/routes/api.php` | Rute editor terautentikasi. |
+| `backend/routes/api.php` | Rute editor mobile tanpa kewajiban login. |
 | `frontend/src/pages/mobileVariantEditorState.js` | Model form dan pengendali request serial yang dapat dipulihkan. |
 | `frontend/src/components/MobileVariantEditor.vue` | Form, koreksi, progres, dan hasil per toko. |
 | `frontend/src/pages/MobileProductManagement.vue` | Tombol tambah/edit dan integrasi editor di detail Agni. |
@@ -57,7 +57,7 @@ Http::assertNothingSent();
 ```
 
 - [ ] **Step 2: Run RED.** `cd backend; php vendor/bin/phpunit tests/Feature/MobileVariantDraftTest.php` harus gagal karena rute/tabel belum ada.
-- [ ] **Step 3: Implement.** Buat `mobile_variant_runs` dengan UUID id, unique request_key, request_hash, source_product_id, nullable source_variant_id, nullable stock_master_id, operation, status, phase, JSON state, timestamps; `mobile_variant_guards` unique source_product_id dan active run_id; `mobile_variant_attempts` berisi UUID, `(run_id, account_key, mutation_kind, sequence)` unik, attempted_at, outcome, dan result JSON; `mobile_variant_assets` berisi UUID, request_key, disk_path, MIME, dimensi, byte count, dan expires_at. Gunakan hash dari input kanonis. Rute GET/POST memerlukan `auth:sanctum`; akun ditetapkan server. Implementasi idempoten memakai transaksi dan lock guard:
+- [ ] **Step 3: Implement.** Buat `mobile_variant_runs` dengan UUID id, unique request_key, request_hash, source_product_id, nullable source_variant_id, nullable stock_master_id, operation, status, phase, JSON state, timestamps; `mobile_variant_guards` unique source_product_id dan active run_id; `mobile_variant_attempts` berisi UUID, `(run_id, account_key, mutation_kind, sequence)` unik, attempted_at, outcome, dan result JSON; `mobile_variant_assets` berisi UUID, request_key, disk_path, MIME, dimensi, byte count, dan expires_at. Gunakan hash dari input kanonis. Berdasarkan pembaruan akses 2026-12-07, rute GET/POST halaman mobile tidak memerlukan login; akun marketplace tetap ditetapkan server. Implementasi idempoten memakai transaksi dan lock guard:
 
 ```php
 if ($existing = DB::table('mobile_variant_runs')->where('request_key', $input['request_key'])->first()) {

@@ -45,19 +45,14 @@ function fill(view, name, value) {
 }
 const submit = view => view.all().find(el => el.type === 'form' && el.props.class === 'variant-form').props.onSubmit({ preventDefault() {} })
 
-test('guests can inspect product details without looking up a protected run', async t => {
+test('visitor can open variant editor and recover status without login', async t => {
   let lookups = 0
   const view = await detail(t, { source: async () => { lookups++; return response(null) } }, product, null)
-  assert.equal(lookups, 0)
+  assert.equal(lookups, 1)
   assert.match(view.text(view.root), /Kemeja/)
   assert.match(view.text(view.root), /Kelola varian di 3 marketplace/)
-  assert.equal(view.button('Tambah Varian'), undefined)
-  assert.ok(view.all().some(el => el.type === 'a' && el.props.href === '/login' && /Login untuk kelola varian/.test(view.text(el))))
-  const row = view.all().find(el => el.props.class === 'variant-header')
-  row.props.onClick()
-  await tick()
-  assert.match(view.text(view.root), /Harga Jual/)
-  assert.equal(view.all().find(el => el.props.class === 'edit-form'), undefined)
+  assert.ok(view.button('Tambah Varian'))
+  assert.ok(!view.all().some(el => el.type === 'a' && el.props.href === '/login'))
 })
 
 test('editor entry is visible before selecting a product and each card explains the next step', async t => {
@@ -68,7 +63,7 @@ test('editor entry is visible before selecting a product and each card explains 
   assert.ok(view.all().some(el => el.type === 'a' && el.props.href === '#agni-product-search'))
 })
 
-test('an expired session during run recovery leaves the public catalog route and detail open', async t => {
+test('a stale browser token does not redirect the public editor route', async t => {
   const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
   t.after(() => server.close())
   const { mobileVariantService } = await server.ssrLoadModule('/src/services/index.js')
@@ -85,7 +80,8 @@ test('an expired session during run recovery leaves the public catalog route and
   assert.equal(lookups, 1)
   assert.equal(window.location.href, '/mobile/kelola-produk')
   assert.match(view.text(view.root), /Kemeja/)
-  assert.equal(view.button('Status proses varian'), undefined)
+  assert.match(view.text(view.root), /Periksa status/)
+  assert.ok(!view.all().some(el => el.type === 'a' && el.props.href === '/login'))
 })
 
 test('adding a two-level variant submits zero stock, independent prices and uploaded photo IDs then steps serially', async t => {

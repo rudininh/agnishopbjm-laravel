@@ -160,11 +160,16 @@ class MobileVariantDraftTest extends TestCase
         $this->postJson(self::URL, $input)->assertOk()->assertJsonPath('data.source_variant_id', '789');
     }
 
-    public function test_all_draft_endpoints_require_authentication(): void
+    public function test_draft_and_status_are_available_without_login(): void
     {
-        $this->postJson(self::URL, $this->input())->assertUnauthorized();
-        $this->getJson(self::URL.'/'.Str::uuid())->assertUnauthorized();
-        $this->getJson(self::URL.'/source/123')->assertUnauthorized();
+        $runId = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $this->getJson(self::URL.'/'.$runId)->assertOk()->assertJsonPath('data.run_id', $runId);
+        $this->getJson(self::URL.'/source/123')->assertOk()->assertJsonPath('data.run_id', $runId);
+        $this->postJson(self::URL.'/'.$runId.'/correct', [])->assertStatus(409);
+        $missing = (string) Str::uuid();
+        $this->postJson(self::URL.'/'.$missing.'/step')->assertNotFound();
+        $this->postJson(self::URL.'/'.$missing.'/correct', [])->assertNotFound();
+        $this->postJson(self::URL.'/'.$missing.'/assets', [])->assertUnprocessable();
     }
 
     private function input(): array

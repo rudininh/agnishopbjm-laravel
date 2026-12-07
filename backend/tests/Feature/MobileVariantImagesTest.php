@@ -29,14 +29,13 @@ class MobileVariantImagesTest extends TestCase
         Http::preventStrayRequests();
     }
 
-    public function test_upload_requires_authentication(): void
+    public function test_upload_is_available_without_login_but_requires_a_valid_image(): void
     {
-        $this->post(self::ASSETS, [], ['Accept' => 'application/json'])->assertUnauthorized();
+        $this->post(self::ASSETS, [], ['Accept' => 'application/json'])->assertUnprocessable();
     }
 
     public function test_jpeg_and_png_are_stored_privately_and_return_only_public_metadata(): void
     {
-        $this->actingAs(User::factory()->create());
         $key = (string) Str::uuid();
 
         foreach (['jpg' => 'image/jpeg', 'png' => 'image/png'] as $extension => $mime) {

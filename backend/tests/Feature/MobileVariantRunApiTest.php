@@ -63,13 +63,12 @@ class MobileVariantRunApiTest extends TestCase
         return json_decode(DB::table('mobile_variant_runs')->where('id', $id)->value('state'), true, flags: JSON_THROW_ON_ERROR);
     }
 
-    public function test_mutations_require_authentication_and_reject_identity_parameters(): void
+    public function test_mutation_routes_are_public_and_reject_identity_parameters(): void
     {
         $url = self::URL.'/'.Str::uuid();
-        foreach (['step', 'correct', 'assets'] as $action) {
-            $this->postJson($url.'/'.$action)->assertUnauthorized();
-        }
-        $this->actingAs(User::factory()->create());
+        $this->postJson($url.'/step')->assertNotFound();
+        $this->postJson($url.'/correct')->assertNotFound();
+        $this->postJson($url.'/assets')->assertUnprocessable();
         $url = self::URL.'/'.$this->postJson(self::URL, $this->input())->json('data.run_id');
         $this->postJson($url.'/step', ['target_product_id' => '123'])->assertUnprocessable();
         $this->postJson($url.'/correct', ['seller_sku' => 'RED'])->assertConflict();

@@ -2,6 +2,8 @@
 
 Status: rancangan disetujui operator pada 2026-11-30. Dokumen ini menunggu tinjauan operator sebelum rencana implementasi dibuat.
 
+Pembaruan akses 2026-12-07: operator meminta semua fitur pada `/mobile/kelola-produk` berjalan tanpa login admin. Form tambah/edit varian, pemulihan proses, unggah gambar, penyesuaian Stock Master, dan perubahan harga dari halaman ini terbuka bagi pengguna lokal. Validasi input, guard produk, attempt marker, dan verifikasi marketplace tetap berlaku.
+
 ## Tujuan dan cakupan
 
 Di `/mobile/kelola-produk`, operator dapat menambah satu varian pada produk Shopee AgniShopBJM atau mengedit satu varian Agni yang sudah ada. Satu penyimpanan memproses Shopee AgniShopBJM, Shopee GitaCollectionBJM, dan TikTok AgniShopBJM dengan hasil terpisah per toko. Produk Agni tetap menjadi daftar dan acuan identitas. SKU serta nilai pilihan varian harus sama di ketiga toko. Harga boleh berbeda: harga Agni menjadi nilai awal harga Gita dan TikTok, lalu keduanya dapat diedit.

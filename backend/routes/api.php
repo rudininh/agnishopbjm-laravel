@@ -238,11 +238,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('orders', [OrderController::class, 'index']);
     Route::get('orders/{order}', [OrderController::class, 'show']);
 
-    Route::prefix('mobile/stock-master')->group(function () {
-        Route::get('search', [MobileProductController::class, 'searchStockMaster']);
-        Route::post('adjustments', [MobileProductController::class, 'adjustStockMaster']);
-        Route::get('adjustments', [MobileProductController::class, 'stockMasterAdjustmentHistory']);
-    });
 });
 Route::get('pos/stock-master-products', [PosController::class, 'stockMasterProducts']);
 Route::post('pos/offline-orders', [PosController::class, 'checkout']);
@@ -252,8 +247,11 @@ Route::prefix('mobile')->group(function () {
     Route::get('products', [MobileProductController::class, 'index']);
     Route::get('products/detail', [MobileProductController::class, 'show']);
     Route::get('products/profit-calculation', [MobileProductController::class, 'profitCalculation']);
-});
-Route::middleware('auth:sanctum')->prefix('mobile')->group(function () {
+    Route::prefix('stock-master')->group(function () {
+        Route::get('search', [MobileProductController::class, 'searchStockMaster']);
+        Route::post('adjustments', [MobileProductController::class, 'adjustStockMaster']);
+        Route::get('adjustments', [MobileProductController::class, 'stockMasterAdjustmentHistory']);
+    });
     Route::post('variant-assets', [MobileVariantController::class, 'uploadAsset']);
     Route::post('variant-runs', [MobileVariantController::class, 'start']);
     Route::get('variant-runs/source/{productId}', [MobileVariantController::class, 'source'])->whereNumber('productId');
@@ -262,5 +260,5 @@ Route::middleware('auth:sanctum')->prefix('mobile')->group(function () {
     Route::post('variant-runs/{runId}/correct', [MobileVariantController::class, 'correct'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/assets', [MobileVariantController::class, 'replacementAsset'])->whereUuid('runId');
     Route::post('products/update-stock-price', [MobileProductController::class, 'updateStockPrice']);
-    Route::post('products/update-cost-price', [MobileProductController::class, 'updateCostPrice']);
 });
+Route::post('mobile/products/update-cost-price', [MobileProductController::class, 'updateCostPrice'])->middleware('auth:sanctum');

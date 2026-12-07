@@ -27,19 +27,16 @@ class MobileStockMasterApiTest extends TestCase
         });
     }
 
-    public function test_authenticated_operator_can_search_adjust_and_read_history(): void
+    public function test_local_user_can_search_adjust_and_read_history_without_login(): void
     {
         $stockMasterId = $this->createStockMaster('MOBILE-API-001', 7);
-        $user = User::factory()->create(['email' => 'operator@example.test']);
 
-        $this->actingAs($user, 'sanctum')
-            ->getJson('/api/mobile/stock-master/search?search=MOBILE-API-001')
+        $this->getJson('/api/mobile/stock-master/search?search=MOBILE-API-001')
             ->assertOk()
             ->assertJsonPath('data.0.id', $stockMasterId)
             ->assertJsonPath('data.0.stock_qty', 7);
 
-        $this->actingAs($user, 'sanctum')
-            ->postJson('/api/mobile/stock-master/adjustments', [
+        $this->postJson('/api/mobile/stock-master/adjustments', [
                 'stock_master_id' => $stockMasterId,
                 'delta' => -2,
                 'reason' => 'sale',
@@ -47,10 +44,9 @@ class MobileStockMasterApiTest extends TestCase
             ])
             ->assertOk()
             ->assertJsonPath('data.after_quantity', 5)
-            ->assertJsonPath('data.operator', 'operator@example.test');
+            ->assertJsonPath('data.operator', null);
 
-        $this->actingAs($user, 'sanctum')
-            ->getJson('/api/mobile/stock-master/adjustments?stock_master_id='.$stockMasterId)
+        $this->getJson('/api/mobile/stock-master/adjustments?stock_master_id='.$stockMasterId)
             ->assertOk()
             ->assertJsonPath('data.0.delta', -2)
             ->assertJsonPath('data.0.after_quantity', 5);
