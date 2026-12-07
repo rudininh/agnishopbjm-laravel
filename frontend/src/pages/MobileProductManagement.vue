@@ -6,6 +6,19 @@
       <p class="subtitle">Katalog Shopee AgniShopBJM</p>
     </header>
 
+    <section class="variant-entry" aria-labelledby="variant-entry-title" :inert="!!selectedProductData">
+      <div>
+        <p class="variant-entry-eyebrow">VARIAN PRODUK</p>
+        <h2 id="variant-entry-title">Kelola varian di 3 marketplace</h2>
+        <p>Pilih produk Shopee Agni di bawah untuk menambah atau mengedit variannya. Harga dan foto Gita serta TikTok dapat berbeda; stok mengikuti Stock Master.</p>
+        <div class="variant-entry-channels" aria-label="Marketplace yang dikelola">
+          <span>Shopee AgniShopBJM</span><span>Shopee GitaCollectionBJM</span><span>TikTok AgniShopBJM</span>
+        </div>
+      </div>
+      <a v-if="auth.isAuthenticated" class="variant-entry-action" href="#agni-product-search">Pilih produk Agni ↓</a>
+      <a v-else class="variant-entry-action" href="/login">Login untuk kelola varian</a>
+    </section>
+
     <details class="mobile-access-guide">
       <summary>Panduan membuka halaman ini di HP</summary>
       <div class="guide-header">
@@ -114,7 +127,7 @@
     </section>
 
     <!-- Search -->
-    <div class="search-section" :inert="!!selectedProductData">
+    <div id="agni-product-search" class="search-section" :inert="!!selectedProductData">
       <div class="search-box">
         <input 
           v-model="searchQuery" 
@@ -166,6 +179,7 @@
             <span>Stok Shopee Agni: {{ product.shopee_stock ?? '—' }}</span>
             <span v-if="product.updated_at"> · Data {{ formatCachedAt(product.updated_at) }}</span>
           </div>
+          <span class="product-variant-action">Buka untuk tambah atau edit varian ›</span>
           <div class="destination-list">
             <div v-for="account in comparisonAccounts" :key="account.key" :class="['destination-card', destinationSummary(product, account.key).tone]">
               <strong>{{ account.label }}</strong>
@@ -232,6 +246,7 @@
 
           <!-- Variants List -->
           <div class="variants-section">
+            <p v-if="!auth.isAuthenticated" class="variant-login-note">Login sebagai admin untuk menambah atau mengedit varian pada tiga marketplace. <a href="/login">Login untuk kelola varian</a></p>
             <button v-if="auth.isAuthenticated && (variantLocked || runner.state.run)" type="button" ref="statusButton" class="btn-primary"
               :disabled="runner.state.busy" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
             <button v-else-if="auth.isAuthenticated" type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
@@ -725,6 +740,38 @@ onMounted(() => {
   opacity: 0.9;
   font-size: 14px;
 }
+
+.variant-entry {
+  margin: 14px 15px;
+  padding: 18px;
+  border-radius: 16px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #1e293b;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.variant-entry-eyebrow {
+  margin: 0 0 4px;
+  color: #4338ca;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .08em;
+}
+
+.variant-entry h2 { margin: 0 0 6px; font-size: 19px; }
+.variant-entry p:not(.variant-entry-eyebrow) { margin: 0; font-size: 13px; line-height: 1.5; }
+.variant-entry-channels { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.variant-entry-channels span { padding: 5px 8px; border-radius: 999px; background: white; font-size: 11px; font-weight: 600; }
+.variant-entry-action { display: inline-block; border-radius: 9px; padding: 10px 14px; background: #4338ca; color: white; font-weight: 700; text-decoration: none; font-size: 13px; }
+.variant-entry-action:focus-visible { outline: 3px solid #0f172a; outline-offset: 3px; }
+.product-variant-action { display: inline-block; margin-top: 8px; color: #4338ca; font-weight: 700; font-size: 12px; }
+.variant-login-note { background: #eef2ff; border-radius: 8px; padding: 12px; font-size: 13px; line-height: 1.5; }
+.variant-login-note a { color: #3730a3; font-weight: 700; }
 
 .search-section {
   background: white;

@@ -50,12 +50,22 @@ test('guests can inspect product details without looking up a protected run', as
   const view = await detail(t, { source: async () => { lookups++; return response(null) } }, product, null)
   assert.equal(lookups, 0)
   assert.match(view.text(view.root), /Kemeja/)
+  assert.match(view.text(view.root), /Kelola varian di 3 marketplace/)
   assert.equal(view.button('Tambah Varian'), undefined)
+  assert.ok(view.all().some(el => el.type === 'a' && el.props.href === '/login' && /Login untuk kelola varian/.test(view.text(el))))
   const row = view.all().find(el => el.props.class === 'variant-header')
   row.props.onClick()
   await tick()
   assert.match(view.text(view.root), /Harga Jual/)
   assert.equal(view.all().find(el => el.props.class === 'edit-form'), undefined)
+})
+
+test('editor entry is visible before selecting a product and each card explains the next step', async t => {
+  const view = await detail(t)
+  assert.match(view.text(view.root), /Kelola varian di 3 marketplace/)
+  const card = view.all().find(el => el.props.class === 'product-card')
+  assert.match(view.text(card), /Buka untuk tambah atau edit varian/)
+  assert.ok(view.all().some(el => el.type === 'a' && el.props.href === '#agni-product-search'))
 })
 
 test('an expired session during run recovery leaves the public catalog route and detail open', async t => {
