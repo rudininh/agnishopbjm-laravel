@@ -76,6 +76,8 @@ class MobileVariantConcurrentStartTest extends TestCase
         try {
             (require database_path('migrations/2026_11_30_000001_create_mobile_variant_tables.php'))->up();
             (require database_path('migrations/2026_12_13_000001_create_mobile_variant_deletion_tables.php'))->up();
+            (require database_path('migrations/2026_12_24_000001_create_mobile_variant_queue.php'))->up();
+            (require database_path('migrations/2026_12_25_000001_queue_mobile_variant_deletions.php'))->up();
             $key = (string) Str::uuid();
             foreach (['first' => $key, 'repeat' => $key, 'other' => (string) Str::uuid()] as $name => $requestKey) {
                 $worker = new Process([PHP_BINARY, base_path('tests/Fixtures/mobile_variant_start_worker.php'), $dir, $name, $requestKey], base_path());
