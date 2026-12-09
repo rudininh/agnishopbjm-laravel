@@ -114,7 +114,7 @@ class MobileVariantAgniLinkTest extends TestCase
         $stockId = $this->completedRun();
         $this->unavailable = true;
         $this->assertSame('agni_mutating', $this->step()['phase']);
-        $this->assertSame(['get_item_base_info'], $this->requests);
+        $this->assertSame(array_fill(0, 3, 'get_item_base_info'), $this->requests);
         $this->assertDatabaseCount('marketplace_listings', 0);
         $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->runId]);
 
@@ -126,7 +126,7 @@ class MobileVariantAgniLinkTest extends TestCase
         $this->assertSame('202', $linked['accounts'][self::AGNI]['variant_id']);
         $this->assertSame('verified', $this->state()['plan']['source']['status']);
         $this->assertSame('tiktok_preparing', $this->step()['phase']);
-        $this->assertSame(['get_item_base_info', 'get_item_base_info', 'get_model_list', ...array_fill(0, 6, 'get_item_list')], $this->requests);
+        $this->assertSame([...array_fill(0, 4, 'get_item_base_info'), 'get_model_list', ...array_fill(0, 6, 'get_item_list')], $this->requests);
         $this->assertDatabaseCount('stock_master', 1);
         $this->assertDatabaseCount('marketplace_listings', 1);
         $this->assertDatabaseCount('stock_adjustments', 1);

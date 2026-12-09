@@ -304,6 +304,15 @@ class MarketplaceStockMirrorTransport
         }
         try {
             $request = Http::timeout($timeout)->acceptJson();
+            // A single transient detail failure would discard a scan of the entire catalog.
+            // Restrict retries to product reads. Writes still use the attempt journal.
+            if ($method === 'GET' && (str_starts_with($path, '/api/v2/product/')
+                || str_starts_with($path, '/product/202309/products/'))) {
+                $request->retry(3, 400, static fn (\Throwable $e) =>
+                    $e instanceof \Illuminate\Http\Client\ConnectionException
+                    || ($e instanceof \Illuminate\Http\Client\RequestException
+                        && in_array($e->response->status(), [408, 429, 500, 502, 503, 504], true)), throw: false);
+            }
             if ($variantEdit) { $request = $request->withOptions(['allow_redirects' => false]); }
             if (! $shopee) {
                 $request = $request->withHeaders(['x-tts-access-token' => $context['token']]);
