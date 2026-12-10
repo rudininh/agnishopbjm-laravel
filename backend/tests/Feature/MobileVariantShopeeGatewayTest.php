@@ -529,6 +529,22 @@ class MobileVariantShopeeGatewayTest extends TestCase
         $this->assertFailedMutationSendsOnce('reject');
     }
 
+    public function test_shopee_rejection_keeps_safe_error_code_and_mutation_name(): void
+    {
+        $gateway = $this->gateway('reject');
+        $plan = $gateway->prepare('shopee-agnishopbjm', $this->draft(), $this->identity());
+
+        try {
+            $gateway->submit('shopee-agnishopbjm', $plan + ['kind' => 'update_tier_variation']);
+            $this->fail('Expected Shopee rejection.');
+        } catch (StockHubAgniSkuRejected $exception) {
+            $this->assertStringContainsString('update_tier_variation', $exception->getMessage());
+            $this->assertStringContainsString('product.invalid', $exception->getMessage());
+            $this->assertStringContainsString('HTTP 400', $exception->getMessage());
+            $this->assertStringNotContainsString('token-', $exception->getMessage());
+        }
+    }
+
     public function test_connection_timeout_sends_once(): void
     {
         $this->assertFailedMutationSendsOnce('timeout');

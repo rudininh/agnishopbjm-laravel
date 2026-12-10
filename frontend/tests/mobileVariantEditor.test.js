@@ -4,6 +4,7 @@ import { loadComponent, mount, tick } from './vueRendererSupport.js'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAuthStore } from '../src/stores/authStore.js'
 import { createServer } from 'vite'
+import { shallowReactive } from 'vue'
 
 const product = { product_id: '12', product_name: 'Kemeja', price_min: 12000, variants: [
   { variant_id: '22', variant_name: 'Merah', seller_sku: 'K-M', price: 13000, stock: 9 },
@@ -335,6 +336,41 @@ test('blocked preflight action without a status shows the reason and action need
   }}))})
   const row = view.all().find(el => el.type === 'li' && view.text(el).includes('SKU sudah digunakan.'))
   assert.match(view.text(row), /Perlu tindakan/)
+})
+
+test('popup shows the persisted step log above shop results after reload', async t => {
+  const saved = run('blocked', 'blocked', { stock_master_id: 7, progress: [
+    { account: null, step: 'stock_recording', status: 'verified', message: 'Stok awal tercatat di Stock Master.' },
+    { account: 'shopee-agnishopbjm', step: 'update_tier_variation', status: 'verified', message: 'Perbarui pilihan variasi — terverifikasi.' },
+    { account: 'shopee-agnishopbjm', step: 'add_model', status: 'rejected', message: 'Tambah model varian — ditolak marketplace.' },
+    { account: 'tiktok-agnishopbjm', step: 'account_snapshot', status: 'blocked', message: 'Pemeriksaan akun tertahan: Snapshot akun tidak lengkap. Belum ada perubahan yang dikirim.' },
+  ], accounts: { 'shopee-agnishopbjm': { status: 'blocked', reason_code: 'marketplace_rejected' } } })
+  const view = await detail(t, { source: async () => response(saved) })
+  const log = view.all().find(el => el.props['aria-label'] === 'Log proses varian')
+  assert.ok(log)
+  const lines = view.text(log)
+  assert.match(lines, /Tambah model varian.*ditolak marketplace/)
+  assert.match(lines, /Belum ada perubahan yang dikirim/)
+  const results = view.all().find(el => el.props['aria-label'] === 'Hasil per toko')
+  assert.ok(view.all().indexOf(log) < view.all().indexOf(results))
+})
+
+test('process log scrolls to the newest outcome when a run changes', async t => {
+  const initial = run('running', 'agni_mutating', { progress: [
+    { account: null, step: 'draft', status: 'verified', message: 'Draf varian dibuat.' },
+  ] })
+  const state = shallowReactive({ run: initial, busy: false, needsStatusCheck: false, canDiscardDraft: false })
+  const view = mount(await loadComponent('../src/components/MobileVariantEditor.vue', {}),
+    { product, runner: { state } })
+  t.after(() => view.app.unmount())
+  await tick()
+  const list = view.all().find(el => el.type === 'ol')
+  list.scrollHeight = 600
+  list.scrollTop = 0
+  state.run = { ...initial, status: 'blocked', phase: 'blocked', progress: [...initial.progress,
+    { account: 'shopee-agnishopbjm', step: 'add_model', status: 'rejected', message: 'Tambah model varian ditolak.' }] }
+  await tick()
+  assert.equal(list.scrollTop, 600)
 })
 
 test('blocked unsent Agni run offers explicit reopening before marketplace steps', async t => {

@@ -63,6 +63,68 @@ class MobileVariantRunApiTest extends TestCase
         return json_decode(DB::table('mobile_variant_runs')->where('id', $id)->value('state'), true, flags: JSON_THROW_ON_ERROR);
     }
 
+    public function test_status_explains_verified_tier_rejected_model_and_unreached_targets_without_raw_receipt(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $state = $this->state($id);
+        $state['plan']['accounts'] = [
+            self::AGNI => ['action' => 'add', 'status' => 'blocked', 'reason_code' => 'marketplace_rejected'],
+            MobileVariantRunService::ACCOUNT_KEYS[1] => ['action' => 'blocked', 'reason' => 'Snapshot akun tidak lengkap.'],
+            MobileVariantRunService::ACCOUNT_KEYS[2] => ['action' => 'blocked', 'reason' => 'Snapshot akun tidak lengkap.'],
+        ];
+        $state['agni_kinds'] = ['update_tier_variation', 'add_model'];
+        $state['agni_cursor'] = 1;
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'blocked', 'status' => 'blocked',
+            'stock_master_id' => 7, 'state' => json_encode($state)]);
+        foreach ([['update_tier_variation', 'verified', []],
+            ['add_model', 'rejected', ['reason' => 'private signed URL https://invalid.test/?token=secret']]] as $index => [$kind, $outcome, $result]) {
+            DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+                'account_key' => self::AGNI, 'mutation_kind' => $kind, 'sequence' => 1,
+                'attempted_at' => now()->addSeconds($index), 'outcome' => $outcome, 'result' => json_encode($result)]);
+        }
+
+        $response = $this->getJson(self::URL.'/'.$id)->assertOk();
+        $entries = $response->json('data.progress');
+        $this->assertSame(['draft', 'account_snapshot', 'account_snapshot', 'stock_recording', 'update_tier_variation', 'add_model'],
+            array_column($entries, 'step'));
+        $this->assertSame(['verified', 'blocked', 'blocked', 'verified', 'verified', 'rejected'],
+            array_column($entries, 'status'));
+        $this->assertStringContainsString('Tambah model', $entries[5]['message']);
+        $this->assertStringNotContainsString('secret', $response->getContent());
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->where('mutation_kind', 'add_model')
+            ->update(['result' => json_encode(['reason' => 'Shopee menolak add_model (kode product.invalid, HTTP 400).'])]);
+        $safe = $this->getJson(self::URL.'/'.$id)->assertOk()->json('data.progress');
+        $this->assertStringContainsString('product.invalid', $safe[5]['message']);
+        Http::assertNothingSent();
+    }
+
+    public function test_status_exposes_account_block_after_verified_upload_and_preflight_block_before_first_mutation(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $state = $this->state($id);
+        $state['plan']['accounts'] = [
+            self::AGNI => ['action' => 'add', 'status' => 'blocked', 'reason_code' => 'preflight_blocked',
+                'reason' => 'Perubahan varian Agni tidak dapat dikirim.'],
+            MobileVariantRunService::ACCOUNT_KEYS[1] => ['action' => 'add', 'status' => 'blocked',
+                'reason' => 'Snapshot akun tidak lengkap.'],
+            MobileVariantRunService::ACCOUNT_KEYS[2] => ['action' => 'edit', 'status' => 'verified'],
+        ];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'blocked', 'status' => 'blocked',
+            'stock_master_id' => 7, 'state' => json_encode($state)]);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => self::AGNI, 'mutation_kind' => 'upload_image', 'sequence' => 1,
+            'attempted_at' => now(), 'outcome' => 'verified', 'result' => '{}']);
+
+        $entries = $this->getJson(self::URL.'/'.$id)->assertOk()->json('data.progress');
+        $this->assertSame(['draft', 'stock_recording', 'upload_image', 'account_result', 'account_result', 'account_result'],
+            array_column($entries, 'step'));
+        $this->assertSame(['verified', 'verified', 'verified', 'blocked', 'blocked', 'verified'],
+            array_column($entries, 'status'));
+        $this->assertStringContainsString('Proses varian tertahan:', $entries[3]['message']);
+        $this->assertStringContainsString('Snapshot akun tidak lengkap.', $entries[4]['message']);
+        Http::assertNothingSent();
+    }
+
     public function test_public_tier_endpoint_returns_current_agni_definitions(): void
     {
         $expected = ['tiers' => [['name' => 'Warna']], 'variants' => []];

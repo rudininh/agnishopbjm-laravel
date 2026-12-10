@@ -308,7 +308,11 @@ class MarketplaceStockMirrorTransport
             if($shopee&&$variantEdit&&$method==='POST'&&($response->successful()||($response->status()>=400&&$response->status()<500))
                 &&is_array($json)&&is_string($json['error']??null)&&trim($json['error'])!==''
                 &&(!array_key_exists('response',$json)||$json['response']===[])) {
-                throw new StockHubAgniSkuRejected('Shopee menolak update SKU. Periksa template dan akun sebelum mencoba permintaan baru.');
+                $error = trim($json['error']);
+                $safeCode = preg_match('/^[a-z][a-z0-9_-]{1,31}\.[a-z0-9_.-]{1,79}$/D', $error) ? $error : null;
+                $kind = basename($path);
+                throw new StockHubAgniSkuRejected('Shopee menolak '.$kind
+                    .($safeCode === null ? '' : ' (kode '.$safeCode.', HTTP '.$response->status().')').'.');
             }
             $errorCode = is_array($json) ? filter_var($json['code'] ?? null, FILTER_VALIDATE_INT) : false;
             $returnedIdentity = is_array($json) && (! empty($json['data']['product_id']) || ! empty($json['data']['id']));

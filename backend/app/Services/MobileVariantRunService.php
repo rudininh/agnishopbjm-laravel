@@ -1228,6 +1228,78 @@ class MobileVariantRunService
         return $accounts;
     }
 
+    private function publicProgress(stdClass $run, array $state, array $accounts): array
+    {
+        $progress = [['account' => null, 'step' => 'draft', 'status' => 'verified', 'message' => 'Draf varian dibuat.']];
+        foreach (self::ACCOUNT_KEYS as $key) {
+            $account = $accounts[$key] ?? null;
+            if (($account['action'] ?? null) !== 'blocked') continue;
+            $reason = $account['reason'] ?? 'Identitas akun belum dapat dipastikan.';
+            $progress[] = ['account' => $key, 'step' => 'account_snapshot', 'status' => 'blocked',
+                'message' => 'Pemeriksaan akun tertahan: '.$reason.' Belum ada perubahan yang dikirim.'];
+        }
+        if (isset($run->stock_master_id)) {
+            $progress[] = ['account' => null, 'step' => 'stock_recording', 'status' => 'verified',
+                'message' => $run->operation === 'add' ? 'Stok awal tercatat di Stock Master.'
+                    : 'Varian memakai stok yang sudah ada di Stock Master.'];
+        }
+        $steps = [
+            'upload_image' => 'Unggah foto varian', 'update_tier_variation' => 'Perbarui pilihan variasi',
+            'add_model' => 'Tambah model varian', 'update_model' => 'Ubah model varian',
+            'update_price' => 'Ubah harga varian', 'update_stock' => 'Ubah stok varian',
+            'partial_edit' => 'Ubah varian TikTok',
+        ];
+        $accountsWithAttempts = [];
+        $accountsWithRejection = [];
+        $attempts = DB::table('mobile_variant_attempts')->where('run_id', $run->id)
+            ->orderBy('attempted_at')->orderBy('id')->get(['account_key', 'mutation_kind', 'outcome', 'result']);
+        foreach (self::ACCOUNT_KEYS as $key) {
+            foreach ($attempts as $attempt) {
+                if ($attempt->account_key !== $key || ! isset($steps[$attempt->mutation_kind])) continue;
+                $accountsWithAttempts[$key] = true;
+                $status = match ($attempt->outcome) {
+                    'verified' => 'verified', 'rejected' => 'rejected',
+                    'submitted_unverified', 'attempted', null => 'submitted_unverified',
+                    default => 'blocked',
+                };
+                if (in_array($status, ['rejected', 'blocked'], true)) $accountsWithRejection[$key] = true;
+                $safeError = null;
+                if ($status === 'rejected' && str_starts_with($key, 'shopee-')) {
+                    $result = json_decode($attempt->result ?? '{}', true);
+                    $reason = is_array($result) ? ($result['reason'] ?? null) : null;
+                    if (is_string($reason) && preg_match('/^Shopee menolak '.preg_quote($attempt->mutation_kind, '/').
+                        ' \(kode ([a-z][a-z0-9_-]{1,31}\.[a-z0-9_.-]{1,79}), HTTP ([1-4][0-9]{2})\)\.$/D', $reason, $matches)) {
+                        $safeError = ' (kode '.$matches[1].', HTTP '.$matches[2].')';
+                    }
+                }
+                $message = $steps[$attempt->mutation_kind].match ($status) {
+                    'verified' => ' — terverifikasi.',
+                    'rejected' => ' — ditolak marketplace'.($safeError ?? '; alasan rinci respons lama tidak tersedia').'.',
+                    'submitted_unverified' => ' — hasil belum pasti, periksa status.',
+                    default => ' — perlu diperiksa.',
+                };
+                $progress[] = ['account' => $key, 'step' => $attempt->mutation_kind,
+                    'status' => $status, 'message' => $message];
+            }
+            $account = $accounts[$key] ?? null;
+            if ($account === null || ($account['action'] ?? null) === 'blocked') continue;
+            $status = $account['status'] ?? null;
+            if ($status === 'blocked' && ! isset($accountsWithRejection[$key])) {
+                $reason = $account['reason'] ?? 'Periksa kembali data varian toko.';
+                $progress[] = ['account' => $key, 'step' => 'account_result', 'status' => 'blocked',
+                    'message' => 'Proses varian tertahan: '.$reason];
+            } elseif ($status === 'skipped' && ! isset($accountsWithAttempts[$key])) {
+                $progress[] = ['account' => $key, 'step' => 'account_result', 'status' => 'skipped',
+                    'message' => 'Produk tujuan dilewati; tidak ada perubahan yang dikirim.'];
+            } elseif ($status === 'verified' && ! isset($accountsWithAttempts[$key])) {
+                $progress[] = ['account' => $key, 'step' => 'account_result', 'status' => 'verified',
+                    'message' => 'Varian telah diverifikasi.'];
+            }
+        }
+
+        return $progress;
+    }
+
     private function snapshot(stdClass $run): array
     {
         $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
@@ -1258,6 +1330,7 @@ class MobileVariantRunService
             'operation' => $run->operation,
             'stock_master_id' => isset($run->stock_master_id) ? (int) $run->stock_master_id : null,
             'can_retry_agni' => $this->canRetryAgni($run, $state),
+            'progress' => $this->publicProgress($run, $state, $accounts),
             'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field === null ? [] : [$field]),
             'accounts' => $accounts ?: (object) [],
             'message' => $message ?? match ($run->phase) {

@@ -1,6 +1,16 @@
 <template>
   <section class="variant-editor" aria-labelledby="variant-editor-title">
     <h3 id="variant-editor-title" ref="heading" tabindex="-1">{{ title }}</h3>
+    <section v-if="run" class="process-log" aria-label="Log proses varian" aria-live="polite">
+      <strong>Rincian proses</strong>
+      <ol ref="logEntries">
+        <li v-for="(entry, index) in run.progress || []" :key="index" :class="entry.status">
+          <span class="log-state">[{{ logStatus(entry.status) }}]</span>
+          <span><b v-if="accountLabel(entry.account)">{{ accountLabel(entry.account) }} · </b>{{ entry.message }}</span>
+        </li>
+        <li v-if="busy" class="running"><span class="log-state">[PROSES]</span><span>{{ currentStep }}</span></li>
+      </ol>
+    </section>
     <p v-if="run" role="status">{{ run.message }}</p>
     <ul v-if="run" class="results" aria-label="Hasil per toko">
       <li v-for="channel in channels" :key="channel.key">
@@ -75,7 +85,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { mobileVariantService } from '@/services'
 import { createVariantDraft, createVariantRunner } from '../pages/mobileVariantEditorState'
 
@@ -90,13 +100,23 @@ const channels = [
 ]
 const labels = { verified: 'Terverifikasi', skipped: 'Dilewati', blocked: 'Perlu tindakan', running: 'Sedang diproses',
   under_review: 'Menunggu peninjauan', submitted_unverified: 'Hasil belum pasti' }
+const logLabels = { verified: 'OK', rejected: 'DITOLAK', blocked: 'TERTAHAN', skipped: 'LEWATI', submitted_unverified: 'CEK' }
+const phaseLabels = { prepare: 'Memeriksa identitas tiga toko…', stock_recording: 'Mencatat stok awal…',
+  agni_submitting: 'Menyiapkan foto Shopee Agni…', agni_planning: 'Menyiapkan perubahan Shopee Agni…',
+  agni_mutating: 'Mengirim atau memverifikasi perubahan Shopee Agni…',
+  gita_preparing: 'Memeriksa produk Shopee Gita…', gita_planning: 'Menyiapkan perubahan Shopee Gita…',
+  gita_mutating: 'Mengirim atau memverifikasi perubahan Shopee Gita…',
+  tiktok_preparing: 'Memeriksa produk TikTok…', tiktok_planning: 'Menyiapkan perubahan TikTok…',
+  tiktok_mutating: 'Mengirim atau memverifikasi perubahan TikTok…' }
 const maxImageBytes = 5 * 1024 * 1024
 const sides = { length: 'Panjang', width: 'Lebar', height: 'Tinggi' }
 const message = ref('')
 const heading = ref(null)
+const logEntries = ref(null)
 const working = ref(false)
 const busy = computed(() => working.value || state.busy)
 const run = computed(() => state.run)
+const currentStep = computed(() => phaseLabels[run.value?.phase] || 'Memperbarui status proses…')
 const required = computed(() => (run.value ? run.value.required_fields : props.product.required_fields) ?? [])
 const terminal = computed(() => !state.needsStatusCheck && !required.value.length && ['partial', 'completed', 'blocked'].includes(run.value?.status))
 const uncertain = computed(() => ['submitted_unverified', 'under_review'].includes(run.value?.status))
@@ -146,6 +166,8 @@ function outcome(account) {
   if (row?.reason_code === 'marketplace_rejected') return 'Ditolak marketplace'
   return labels[row?.status] || ({ skip: labels.skipped, blocked: labels.blocked })[row?.action] || 'Belum diproses'
 }
+function accountLabel(account) { return channels.find(channel => channel.account === account)?.label || '' }
+function logStatus(status) { return logLabels[status] || 'INFO' }
 async function perform(action) {
   if (busy.value) return
   working.value = true
@@ -284,6 +306,10 @@ onMounted(() => {
   if (!props.runner) perform(() => runner.resume(props.product.product_id))
 })
 watch(needsTiers, needed => { if (needed && !tierReady.value && !tierLoading.value) loadTierDefinitions() }, { immediate: true })
+watch(() => [run.value?.progress, busy.value, currentStep.value], async () => {
+  await nextTick()
+  if (logEntries.value) logEntries.value.scrollTop = logEntries.value.scrollHeight
+}, { flush: 'post', immediate: true })
 onBeforeUnmount(() => { mounted = false; clearAssets() })
 </script>
 
@@ -291,6 +317,13 @@ onBeforeUnmount(() => { mounted = false; clearAssets() })
 .variant-editor { display: grid; gap: .9rem; color: #253247; overflow-wrap: anywhere; }
 .variant-editor h3, .variant-editor p, .results { margin: 0; }
 .variant-editor h3 { font-size: 1.3rem; }
+.process-log { display: grid; gap: .4rem; padding: .75rem; border-radius: .55rem; background: #152235; color: #eef5ff; font: .78rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.process-log ol { list-style: none; display: grid; gap: .3rem; max-height: 230px; overflow: auto; margin: 0; padding: 0; }
+.process-log li { display: flex; gap: .6rem; overflow-wrap: anywhere; }
+.process-log b { font-weight: 600; }
+.log-state { flex: 0 0 75px; color: #8fe5b4; }
+.process-log .rejected .log-state, .process-log .blocked .log-state { color: #ffb7a5; }
+.process-log .submitted_unverified .log-state, .process-log .running .log-state { color: #f5d88c; }
 .variant-editor p, .results { font-size: .92rem; line-height: 1.5; }
 .variant-form, fieldset, label, .results { display: grid; gap: .6rem; min-width: 0; }
 fieldset { border: 1px solid #cad4e2; border-radius: .65rem; padding: .85rem; }
