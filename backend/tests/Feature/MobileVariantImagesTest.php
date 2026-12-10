@@ -171,6 +171,17 @@ class MobileVariantImagesTest extends TestCase
         $this->assertSame($images, $this->savedImages($runId));
     }
 
+    public function test_waiting_queue_photo_survives_cleanup_and_is_usable_after_a_day(): void
+    {
+        $this->postJson('/api/mobile/variant-queue', $this->draft((string) Str::uuid(), []))->assertStatus(202);
+        $key = (string) Str::uuid();
+        $asset = $this->stage($key, 'waiting.png');
+        $this->postJson('/api/mobile/variant-queue', $this->draft($key, ['agni' => $asset]))->assertStatus(202);
+        $this->travel(2)->days();
+        $this->stage((string) Str::uuid(), 'other.png');
+        $this->assertNotEmpty(app(MobileVariantImages::class)->readForUpload($asset, $key));
+    }
+
     private function upload(string $key, UploadedFile $file): \Illuminate\Testing\TestResponse
     {
         return $this->post(self::ASSETS, ['request_key' => $key, 'image' => $file], ['Accept' => 'application/json']);
