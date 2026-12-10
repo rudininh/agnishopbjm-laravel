@@ -89,7 +89,7 @@ class MobileVariantImages
             ->find(strtolower($assetId));
 
         abort_if($asset === null, 404);
-        abort_unless(now()->lt($asset->expires_at) || ($allowActiveRecovery && $this->isReferencedByActiveRun($asset)), 404);
+        abort_unless(now()->lt($asset->expires_at) || $this->isReferencedByActiveRun($asset, ! $allowActiveRecovery), 404);
         $bytes = Storage::disk(self::DISK)->get($asset->disk_path);
         abort_if($bytes === null, 404);
         if (! $allowActiveRecovery) {
@@ -141,13 +141,18 @@ class MobileVariantImages
             });
     }
 
-    private function isReferencedByActiveRun(stdClass $asset): bool
+    private function isReferencedByActiveRun(stdClass $asset, bool $queuedOnly = false): bool
     {
-        $state = DB::table('mobile_variant_guards as guards')
-            ->join('mobile_variant_runs as runs', 'runs.id', '=', 'guards.run_id')
+        $state = DB::table('mobile_variant_runs as runs')
+            ->leftJoin('mobile_variant_guards as guards', 'runs.id', '=', 'guards.run_id')
             ->where('runs.request_key', $asset->request_key)
+            ->where(fn ($query) => $query->whereNotNull('guards.run_id')->orWhere('runs.status', 'queued')
+                ->orWhere(fn ($draft) => $draft->where('runs.status', 'blocked')
+                    ->where('runs.state->correction->field', 'seller_sku')->whereNull('runs.stock_master_id')))
             ->value('runs.state');
 
-        return in_array($asset->id, json_decode($state ?? '{}', true)['input']['images'] ?? [], true);
+        $data = json_decode($state ?? '{}', true);
+        return (! $queuedOnly || ! empty($data['queued_by_server']))
+            && in_array($asset->id, $data['input']['images'] ?? [], true);
     }
 }
