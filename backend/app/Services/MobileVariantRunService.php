@@ -175,6 +175,109 @@ class MobileVariantRunService
             && DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') === null;
     }
 
+    public function repairAgniModel(string $runId, array $input): array
+    {
+        abort_unless(Str::isUuid($runId), 404);
+        abort_unless(count($input) === 2 && array_key_exists('price', $input)
+            && array_key_exists('sku_weight', $input), 422, 'Field koreksi Agni tidak sesuai.');
+        $data = Validator::make($input, [
+            'price' => ['required', 'integer', 'min:1'],
+            'sku_weight' => ['required', 'array:value,unit', 'required_array_keys:value,unit'],
+            'sku_weight.value' => ['required', 'numeric', 'gt:0', 'regex:/^(?=.{1,20}$)[0-9]+(?:\.[0-9]+)?$/D'],
+            'sku_weight.unit' => ['required', 'in:GRAM,KILOGRAM'],
+        ])->validate();
+        $data = ['price' => (int) $data['price'], 'sku_weight' => [
+            'value' => trim((string) $data['sku_weight']['value']), 'unit' => $data['sku_weight']['unit'],
+        ]];
+        $payloadHash = hash('sha256', json_encode($data, JSON_THROW_ON_ERROR));
+        $runId = strtolower($runId);
+        $original = DB::table('mobile_variant_runs')->where('id', $runId)->first();
+        abort_unless($original, 404, 'Proses varian tidak ditemukan.');
+        $releaseAdmission = null;
+        try {
+            return DB::transaction(function () use ($runId, $original, $data, $payloadHash, &$releaseAdmission) {
+                $guard = MobileVariantInterlock::lockSource($original->source_product_id);
+                $releaseAdmission = MobileVariantInterlock::claimSources([$original->source_product_id], shared: true);
+                $run = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->firstOrFail();
+                $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                if ($run->phase !== 'blocked' && ($state['agni_repair_payload_hash'] ?? null) === $payloadHash) {
+                    return $this->snapshot($run);
+                }
+                abort_unless($guard->run_id === null && $run->source_product_id === $original->source_product_id,
+                    409, 'Produk ini memiliki proses varian lain.');
+                $sequence = $this->agniModelRepairSequence($run, $state);
+                abort_unless($sequence !== null, 409, 'Percobaan Agni belum aman untuk dikoreksi.');
+                $draft = $state['input'];
+                $oldPrice = $draft['prices']['agni'];
+                foreach (['gita', 'tiktok'] as $channel) {
+                    if ($draft['prices'][$channel] === $oldPrice) $draft['prices'][$channel] = $data['price'];
+                }
+                $draft['prices']['agni'] = $data['price'];
+                $draft['sku_weight'] = $data['sku_weight'];
+                $state['input'] = $this->input->normalize($draft);
+                $state['agni_repair_sequence'] = $sequence;
+                $state['agni_repair_payload_hash'] = $payloadHash;
+                $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] = 'running';
+                unset($state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason'],
+                    $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason_code'], $state['message']);
+                DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->update(['run_id' => $runId]);
+                DB::table('mobile_variant_runs')->where('id', $runId)->update(['phase' => 'agni_planning',
+                    'status' => 'running', 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+
+                return $this->show($runId);
+            }, 3);
+        } finally {
+            if ($releaseAdmission !== null) $releaseAdmission();
+        }
+    }
+
+    private function agniModelRepairSequence(stdClass $run, array $state): ?int
+    {
+        if (! isset($run->stock_master_id)) return null;
+        $account = $state['plan']['accounts'][self::ACCOUNT_KEYS[0]] ?? [];
+        $plan = $state['agni_plan'] ?? null;
+        $pin = $state['source_pin'] ?? null;
+        if ($run->operation !== 'add' || $run->phase !== 'blocked' || $run->status !== 'blocked'
+            || ! in_array($account['reason_code'] ?? null, ['marketplace_rejected', 'preflight_blocked'], true)
+            || (($account['reason_code'] ?? null) === 'preflight_blocked' && ! isset($state['agni_repair_sequence']))
+            || ($state['agni_kinds'][$state['agni_cursor'] ?? -1] ?? null) !== 'add_model'
+            || ! is_array($plan) || ! is_array($pin) || ($plan['product_id'] ?? null) !== $run->source_product_id
+            || (($state['plan']['source'] ?? []) + ['variant' => $state['plan']['source_variant'] ?? null]) !== $pin
+            || ($plan['stock'] ?? null) !== ($state['agni_stock_qty'] ?? null)
+            || ($state['agni_kinds'] ?? null) !== array_keys($plan['mutations'] ?? [])
+            || hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR)) !== ($state['agni_fingerprint'] ?? null)
+            || hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR)) !== ($state['source_fingerprint'] ?? null)
+            || ($pin['product_id'] ?? null) !== $run->source_product_id
+            || ($plan['shop_id'] ?? null) !== ($pin['shop_id'] ?? null)
+            || ! is_string($state['agni_image_id'] ?? null) || $state['agni_image_id'] === ''
+            || DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') !== null
+            || DB::table('marketplace_listings')->where('stock_master_id', $run->stock_master_id)->exists()) {
+            return null;
+        }
+        $stock = DB::table('stock_master')->where('id', $run->stock_master_id)->value('stock_qty');
+        if ($stock === null || (int) $stock !== $state['agni_stock_qty']) return null;
+        $attempts = DB::table('mobile_variant_attempts')->where('run_id', $run->id)->get();
+        $latestModel = null;
+        $verifiedImage = $verifiedTier = false;
+        foreach ($attempts as $attempt) {
+            if ($attempt->account_key !== self::ACCOUNT_KEYS[0]) return null;
+            if ($attempt->mutation_kind === 'upload_image' && $attempt->sequence === 1 && $attempt->outcome === 'verified') {
+                $verifiedImage = true;
+            } elseif ($attempt->mutation_kind === 'update_tier_variation' && $attempt->sequence === 1
+                && $attempt->outcome === 'verified') {
+                $verifiedTier = true;
+            } elseif ($attempt->mutation_kind === 'add_model' && $attempt->outcome === 'rejected') {
+                if ($latestModel === null || $attempt->sequence > $latestModel) $latestModel = $attempt->sequence;
+            } else {
+                return null;
+            }
+        }
+        if (! $verifiedImage || (in_array('update_tier_variation', $state['agni_kinds'], true) && ! $verifiedTier)
+            || $latestModel === null || $latestModel < 1 || $latestModel >= 100) return null;
+
+        return $latestModel + 1;
+    }
+
     private const CORRECTION_PHASES = [
         'seller_sku' => 'prepare', 'variation_values' => 'prepare',
         'sku_measurements' => 'tiktok_preparing',
@@ -783,7 +886,7 @@ class MobileVariantRunService
         $plan = $gita ? $this->withGitaSource($state['gita_plan'], $state) : $state['agni_plan'];
         $gateway = app(MobileVariantShopeeGateway::class);
         $attempts = app(MobileVariantAttemptService::class);
-        $sequence = 1;
+        $sequence = ! $gita && $kind === 'add_model' ? ($state['agni_repair_sequence'] ?? 1) : 1;
         $verify = fn () => $gateway->verifyMutation($account, $plan, $kind);
         $exists = DB::table('mobile_variant_attempts')->where([
             'run_id' => $run->id, 'account_key' => $account, 'mutation_kind' => $kind, 'sequence' => $sequence,
@@ -986,6 +1089,8 @@ class MobileVariantRunService
                 $plan = $gateway->prepare(self::ACCOUNT_KEYS[0], $draft + [
                     'stock' => $quantity, 'image_id' => $state['agni_image_id'] ?? null,
                 ], $identity);
+                abort_if(isset($state['agni_repair_sequence']) && array_keys($plan['mutations']) !== ['add_model'],
+                    409, 'Opsi varian Agni berubah. Periksa kembali produk sebelum mencoba lagi.');
                 $next = [
                     'agni_plan' => $plan, 'agni_kinds' => array_keys($plan['mutations']), 'agni_cursor' => 0,
                     'agni_fingerprint' => hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR)),
@@ -1031,6 +1136,10 @@ class MobileVariantRunService
                 if ($message === self::AGNI_IMAGE_UNCONFIRMED) {
                     $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] = 'submitted_unverified';
                 } elseif (! isset($state['correction'])) {
+                    if (isset($state['agni_repair_sequence'])) {
+                        $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] = 'blocked';
+                        $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason_code'] = 'preflight_blocked';
+                    }
                     DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
                 }
             }
@@ -1207,6 +1316,7 @@ class MobileVariantRunService
                     'ID varian ambigu.', 'Kombinasi variasi sudah digunakan.', 'Identitas varian tidak sesuai.',
                     'SKU sudah digunakan.', 'SKU dimiliki varian lain.', 'Produk varian tidak diketahui.',
                     'Produk tujuan tidak ditemukan.', 'Relasi varian dimiliki stok lain.', self::AGNI_STOCK_CHANGED,
+                    'Opsi varian Agni berubah. Periksa kembali produk sebelum mencoba lagi.',
                     MobileVariantTiktokGateway::UNSUPPORTED_PRESALE], true)
                     ? $row['reason'] : 'Periksa kembali data varian toko.';
             }
@@ -1252,7 +1362,8 @@ class MobileVariantRunService
         $accountsWithAttempts = [];
         $accountsWithRejection = [];
         $attempts = DB::table('mobile_variant_attempts')->where('run_id', $run->id)
-            ->orderBy('attempted_at')->orderBy('id')->get(['account_key', 'mutation_kind', 'outcome', 'result']);
+            ->orderBy('attempted_at')->orderBy('sequence')->orderBy('id')
+            ->get(['account_key', 'mutation_kind', 'sequence', 'outcome', 'result']);
         foreach (self::ACCOUNT_KEYS as $key) {
             foreach ($attempts as $attempt) {
                 if ($attempt->account_key !== $key || ! isset($steps[$attempt->mutation_kind])) continue;
@@ -1272,7 +1383,8 @@ class MobileVariantRunService
                         $safeError = ' (kode '.$matches[1].', HTTP '.$matches[2].')';
                     }
                 }
-                $message = $steps[$attempt->mutation_kind].match ($status) {
+                $sequence = $attempt->sequence > 1 ? ' (percobaan '.$attempt->sequence.')' : '';
+                $message = $steps[$attempt->mutation_kind].$sequence.match ($status) {
                     'verified' => ' — terverifikasi.',
                     'rejected' => ' — ditolak marketplace'.($safeError ?? '; alasan rinci respons lama tidak tersedia').'.',
                     'submitted_unverified' => ' — hasil belum pasti, periksa status.',
@@ -1284,7 +1396,8 @@ class MobileVariantRunService
             $account = $accounts[$key] ?? null;
             if ($account === null || ($account['action'] ?? null) === 'blocked') continue;
             $status = $account['status'] ?? null;
-            if ($status === 'blocked' && ! isset($accountsWithRejection[$key])) {
+            if ($status === 'blocked' && (! isset($accountsWithRejection[$key])
+                || ($account['reason_code'] ?? null) === 'preflight_blocked')) {
                 $reason = $account['reason'] ?? 'Periksa kembali data varian toko.';
                 $progress[] = ['account' => $key, 'step' => 'account_result', 'status' => 'blocked',
                     'message' => 'Proses varian tertahan: '.$reason];
@@ -1305,6 +1418,7 @@ class MobileVariantRunService
         $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
         $field = $this->correctionField($run, $state);
         $accounts = $this->publicAccounts($state);
+        $canRepairAgni = $this->agniModelRepairSequence($run, $state) !== null;
         $message = match (true) {
             $field === 'seller_sku' => 'Periksa kembali SKU varian.',
             $field === 'variation_values' => 'Periksa kembali kombinasi variasi.',
@@ -1330,6 +1444,9 @@ class MobileVariantRunService
             'operation' => $run->operation,
             'stock_master_id' => isset($run->stock_master_id) ? (int) $run->stock_master_id : null,
             'can_retry_agni' => $this->canRetryAgni($run, $state),
+            'can_repair_agni' => $canRepairAgni,
+            'agni_repair' => $canRepairAgni
+                ? ['price' => $state['input']['prices']['agni'], 'sku_weight' => $state['input']['sku_weight'] ?? null] : null,
             'progress' => $this->publicProgress($run, $state, $accounts),
             'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field === null ? [] : [$field]),
             'accounts' => $accounts ?: (object) [],

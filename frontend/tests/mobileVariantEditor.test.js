@@ -386,3 +386,36 @@ test('blocked unsent Agni run offers explicit reopening before marketplace steps
   assert.equal(steps, 0)
   assert.ok(view.button('Lanjutkan proses'))
 })
+
+test('rejected Agni model offers price and weight correction on the saved run', async t => {
+  const calls = []
+  const saved = run('blocked', 'blocked', { can_repair_agni: true,
+    agni_repair: { price: 100000, sku_weight: null }, stock_master_id: 7,
+    accounts: { 'shopee-agnishopbjm': { status: 'blocked', reason_code: 'marketplace_rejected' } } })
+  const view = await detail(t, {
+    source: async () => response(saved),
+    repairAgni: async (id, payload) => {
+      calls.push(['repair', id, payload])
+      return response(run('running', 'agni_planning', { stock_master_id: 7 }))
+    },
+    step: async () => { calls.push(['step']); return response(run('completed', 'completed')) },
+  })
+  assert.equal(field(view, 'repair-price')?.value, 100000)
+  assert.ok(field(view, 'repair-weight'))
+  fill(view, 'repair-price', '9999')
+  fill(view, 'repair-weight', '80')
+  await tick()
+  await view.all().find(el => el.type === 'form' && view.text(el).includes('Perbaiki model Shopee Agni'))
+    .props.onSubmit({ preventDefault() {} }); await tick()
+  assert.deepEqual(calls, [['repair', 'saved', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }], ['step']])
+})
+
+test('a repairable rejected run keeps legacy price edits locked after closing the editor', async t => {
+  const saved = run('blocked', 'blocked', { can_repair_agni: true,
+    agni_repair: { price: 100000, sku_weight: null } })
+  const view = await detail(t, { source: async () => response(saved) })
+  await click(view, 'Tutup editor'); await tick()
+  view.all().find(el => el.props.class === 'variant-header').props.onClick()
+  await tick()
+  assert.equal(view.button('💾 Simpan').props.disabled, true)
+})

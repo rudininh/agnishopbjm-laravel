@@ -24,6 +24,19 @@
     </p>
     <p v-if="message" role="alert">{{ message }}</p>
     <p v-if="state.needsStatusCheck">Periksa status tersimpan sebelum melanjutkan.</p>
+    <form v-if="run?.can_repair_agni" class="variant-form" @submit.prevent="repairAgniModel">
+      <fieldset :disabled="busy">
+        <legend>Perbaiki model Shopee Agni</legend>
+        <p>Stok awal dan foto sudah tercatat. Isi harga yang benar dan berat SKU. Harga Gita dan TikTok yang masih sama dengan harga Agni lama akan ikut berubah.</p>
+        <label>Harga Shopee Agni (Rp)
+          <input v-model.number="repairPrice" name="repair-price" type="number" min="1" step="1" required />
+        </label>
+        <label>Berat SKU (gram)
+          <input v-model="repairWeight" name="repair-weight" type="number" min="0.001" step="any" required />
+        </label>
+      </fieldset>
+      <button type="submit" class="save" :disabled="busy || !repairReady">Perbaiki model Agni</button>
+    </form>
     <template v-if="state.canDiscardDraft">
       <p>Ada identitas draf lama untuk produk ini. Buang draf untuk memulai pengisian baru.</p>
       <button type="button" :disabled="busy" @click="discard">Buang draf lama</button>
@@ -118,7 +131,8 @@ const busy = computed(() => working.value || state.busy)
 const run = computed(() => state.run)
 const currentStep = computed(() => phaseLabels[run.value?.phase] || 'Memperbarui status proses…')
 const required = computed(() => (run.value ? run.value.required_fields : props.product.required_fields) ?? [])
-const terminal = computed(() => !state.needsStatusCheck && !required.value.length && ['partial', 'completed', 'blocked'].includes(run.value?.status))
+const terminal = computed(() => !state.needsStatusCheck && !run.value?.can_repair_agni && !required.value.length
+  && ['partial', 'completed', 'blocked'].includes(run.value?.status))
 const uncertain = computed(() => ['submitted_unverified', 'under_review'].includes(run.value?.status))
 const canAdvance = computed(() => !state.needsStatusCheck && !required.value.length && ['draft', 'running'].includes(run.value?.status))
 const showForm = computed(() => !state.needsStatusCheck && !state.canDiscardDraft && (!run.value || required.value.length))
@@ -133,6 +147,10 @@ const tierLoading = ref(false)
 const tierReady = ref(false)
 const tierError = ref('')
 const weight = ref('')
+const repairPrice = ref('')
+const repairWeight = ref('')
+const repairReady = computed(() => Number.isSafeInteger(Number(repairPrice.value)) && Number(repairPrice.value) > 0
+  && Number.isFinite(Number(repairWeight.value)) && Number(repairWeight.value) > 0)
 const dimensions = reactive({ length: '', width: '', height: '' })
 const staged = new Map()
 const replacements = new Map()
@@ -290,6 +308,14 @@ function save() {
     await advance()
   })
 }
+function repairAgniModel() {
+  return perform(async () => {
+    if (!run.value?.can_repair_agni || !repairReady.value) return
+    await runner.repairAgni({ price: Number(repairPrice.value),
+      sku_weight: { value: String(repairWeight.value), unit: 'GRAM' } })
+    await advance()
+  })
+}
 function checkStatus() {
   return perform(async () => {
     const previous = run.value
@@ -306,6 +332,13 @@ onMounted(() => {
   if (!props.runner) perform(() => runner.resume(props.product.product_id))
 })
 watch(needsTiers, needed => { if (needed && !tierReady.value && !tierLoading.value) loadTierDefinitions() }, { immediate: true })
+watch(() => run.value?.agni_repair, repair => {
+  if (run.value?.can_repair_agni && repair) {
+    repairPrice.value = repair.price
+    repairWeight.value = repair.sku_weight?.unit === 'GRAM' ? repair.sku_weight.value
+      : repair.sku_weight?.unit === 'KILOGRAM' ? String(Number(repair.sku_weight.value) * 1000) : ''
+  }
+}, { immediate: true })
 watch(() => [run.value?.progress, busy.value, currentStep.value], async () => {
   await nextTick()
   if (logEntries.value) logEntries.value.scrollTop = logEntries.value.scrollHeight

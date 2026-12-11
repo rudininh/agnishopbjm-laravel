@@ -223,6 +223,13 @@ export function createVariantRunner(api, storage) {
         return submit(async () => acceptRun((await api.step(runId)).data.data))
       })
     },
+    repairAgni(payload) {
+      return serialise('repair-agni', async () => {
+        const runId = requireRun()
+        if (!state.run.can_repair_agni) throw new Error('Proses Agni ini tidak dapat dikoreksi.')
+        return submit(async () => acceptRun((await api.repairAgni(runId, payload)).data.data))
+      })
+    },
     retryAgni() {
       return serialise('retry-agni', async () => {
         const runId = requireRun()

@@ -131,6 +131,9 @@ export const mobileVariantService = {
   retryAgni(runId) {
     return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/retry-agni`, undefined, mobileVariantTimeout)
   },
+  repairAgni(runId, payload) {
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/repair-agni`, payload, mobileVariantTimeout)
+  },
   correct(runId, payload) {
     return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/correct`, payload, mobileVariantTimeout)
   },

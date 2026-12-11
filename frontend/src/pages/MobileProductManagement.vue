@@ -388,7 +388,8 @@ let detailLauncher
 let editorLauncher
 const variantLocked = computed(() => {
   const state = runner.value?.state
-  return !!state && (state.busy || state.needsStatusCheck || state.canDiscardDraft || state.run?.required_fields?.length > 0
+  return !!state && (state.busy || state.needsStatusCheck || state.canDiscardDraft || state.run?.can_repair_agni
+    || state.run?.required_fields?.length > 0
     || (!!state.run && !['partial', 'completed', 'blocked'].includes(state.run.status)))
 })
 const expandedVariants = ref([])

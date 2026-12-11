@@ -78,6 +78,15 @@ class MobileVariantController extends Controller
         }
     }
 
+    public function repairAgni(Request $request, string $runId): JsonResponse
+    {
+        try {
+            return response()->json(['data' => $this->service->repairAgniModel($runId, $request->all())]);
+        } catch (ValidationException) {
+            return response()->json(['message' => 'Harga atau berat koreksi Agni tidak valid.'], 422);
+        }
+    }
+
     public function source(string $productId): JsonResponse
     {
         return response()->json(['data' => $this->service->source($productId)]);

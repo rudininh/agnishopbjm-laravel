@@ -152,6 +152,53 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->assertDatabaseCount('marketplace_listings', 0);
     }
 
+    public function test_repaired_model_uses_new_attempt_after_fresh_get_without_reposting_tier_or_stock(): void
+    {
+        $modelPosts = 0;
+        $this->fakeShopee(function (string $kind) use (&$modelPosts): mixed {
+            $this->assertSame('add_model', $kind);
+            if (++$modelPosts === 1) return Http::response(['error' => 'product.invalid', 'response' => []], 400);
+            $this->showNewModel(60000, 0.08);
+            return Http::response(['error' => '', 'response' => []]);
+        });
+        $this->startRejectedModelScenario();
+        $this->assertSame('blocked', $this->step()['phase']);
+        $this->assertSame(['add_model'], $this->posts);
+
+        $this->postJson('/api/mobile/variant-runs/'.$this->runId.'/repair-agni',
+            ['price' => 60000, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']])
+            ->assertOk()->assertJsonPath('data.phase', 'agni_planning');
+        $this->assertSame('agni_mutating', $this->step()['phase']);
+        $this->assertSame(['add_model'], $this->state()['agni_kinds']);
+        $this->assertSame(60000, $this->state()['agni_plan']['mutations']['add_model']['model_list'][0]['original_price']);
+        $this->assertSame(0.08, $this->state()['agni_plan']['mutations']['add_model']['model_list'][0]['weight']);
+        $this->assertSame(1, $this->step()['phase'] === 'agni_mutating' ? $this->state()['agni_cursor'] : -1);
+        $this->assertSame(['add_model', 'add_model'], $this->posts);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->runId,
+            'mutation_kind' => 'add_model', 'sequence' => 1, 'outcome' => 'rejected']);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->runId,
+            'mutation_kind' => 'add_model', 'sequence' => 2, 'outcome' => 'verified']);
+        $this->assertDatabaseHas('stock_master', ['id' => 1, 'stock_qty' => 4]);
+        $this->assertDatabaseCount('stock_master', 1);
+    }
+
+    public function test_repair_refuses_to_post_if_selected_tier_disappears_before_replanning(): void
+    {
+        $this->fakeShopee(fn (string $kind) => Http::response(['error' => 'product.invalid', 'response' => []], 400));
+        $this->startRejectedModelScenario();
+        $this->step();
+        $this->postJson('/api/mobile/variant-runs/'.$this->runId.'/repair-agni',
+            ['price' => 60000, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']])->assertOk();
+        $this->options = [['option' => 'Red']];
+        $blocked = $this->step();
+        $this->assertSame('blocked', $blocked['phase']);
+        $this->assertSame('blocked', $blocked['accounts'][self::AGNI]['status']);
+        $this->assertTrue($blocked['can_repair_agni']);
+        $this->assertStringContainsString('Opsi varian Agni berubah', end($blocked['progress'])['message']);
+        $this->assertSame(['add_model'], $this->posts);
+        $this->assertDatabaseCount('mobile_variant_attempts', 3);
+    }
+
     public function test_timeout_recovers_by_get_and_overlap_sees_committed_attempt_without_posting(): void
     {
         $transactionLevel = null;
@@ -353,13 +400,40 @@ class MobileVariantAgniDispatchTest extends TestCase
         });
     }
 
-    private function showNewModel(): void
+    private function showNewModel(int $price = 70000, ?float $weight = null): void
     {
         $this->models[] = [
             'model_id' => 202, 'tier_index' => [1], 'model_sku' => 'NEW',
-            'price_info' => [['original_price' => 70000]],
+            'price_info' => [['original_price' => $price]],
             'stock_info_v2' => ['seller_stock' => [['stock' => 4]]],
+        ] + ($weight === null ? [] : ['weight' => $weight]);
+    }
+
+    private function startRejectedModelScenario(): void
+    {
+        $this->startPlannedRun();
+        $this->options[] = ['option' => 'Blue', 'image' => ['image_id' => 'uploaded']];
+        $run = DB::table('mobile_variant_runs')->where('id', $this->runId)->first();
+        $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+        $pin = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => null, 'action' => 'add', 'reason' => null, 'variant' => null];
+        $state['input'] = [
+            'request_key' => $run->request_key, 'operation' => 'add', 'source_product_id' => '100',
+            'seller_sku' => 'NEW', 'initial_stock' => 4,
+            'prices' => ['agni' => 70000, 'gita' => 70000, 'tiktok' => 70000],
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']],
         ];
+        $state['plan']['source'] = $pin;
+        $state['source_pin'] = $pin;
+        $state['source_fingerprint'] = hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR));
+        $state['agni_cursor'] = 1;
+        $state['agni_image_id'] = 'uploaded';
+        DB::table('mobile_variant_runs')->where('id', $this->runId)->update(['state' => json_encode($state, JSON_THROW_ON_ERROR)]);
+        foreach (['upload_image', 'update_tier_variation'] as $kind) {
+            DB::table('mobile_variant_attempts')->insert(['id' => Str::uuid(), 'run_id' => $this->runId,
+                'account_key' => self::AGNI, 'mutation_kind' => $kind, 'sequence' => 1,
+                'attempted_at' => now(), 'outcome' => 'verified']);
+        }
     }
 
     private function startPlannedRun(string $operation = 'add'): void
