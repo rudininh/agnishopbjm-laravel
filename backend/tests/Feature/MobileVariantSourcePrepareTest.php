@@ -49,7 +49,8 @@ class MobileVariantSourcePrepareTest extends TestCase
         ])['run_id'];
     }
 
-    private function snapshots(array $variants, ?callable $duringRead = null, ?\Exception $targetFailure = null): void
+    private function snapshots(array $variants, ?callable $duringRead = null, ?\Exception $targetFailure = null,
+        ?\Exception $tiktokFailure = null): void
     {
         [$agni, $gita] = MobileVariantRunService::ACCOUNT_KEYS;
         $gateway = $this->mock(MobileVariantShopeeGateway::class);
@@ -63,7 +64,9 @@ class MobileVariantSourcePrepareTest extends TestCase
             });
         $gateway->shouldReceive('snapshot')->once()->with($gita, \Mockery::type('array'), \Mockery::type(\App\Services\MobileVariantScanBudget::class))
             ->andThrow($targetFailure ?? new DomainException('Ambiguous target'));
-        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->once()
+        $tiktok = $this->mock(MobileVariantTiktokGateway::class);
+        if ($tiktokFailure) $tiktok->shouldReceive('snapshot')->once()->andThrow($tiktokFailure);
+        else $tiktok->shouldReceive('snapshot')->once()
             ->andReturn(['shop_id' => '3', 'product_id' => null, 'variants' => [], 'sku_owners' => []]);
     }
 
@@ -100,6 +103,38 @@ class MobileVariantSourcePrepareTest extends TestCase
         $this->assertSame('blocked', $service->step($id)['status']);
         $this->assertSame('blocked', $service->step($id)['status']);
         $this->assertDatabaseCount('stock_master', 0);
+    }
+
+    public function test_known_target_snapshot_failures_explain_deleted_gita_parent_and_invalid_tiktok_package(): void
+    {
+        $id = $this->runDraft(['initial_stock' => 0]);
+        $this->snapshots([], null, new DomainException('Produk Gita yang terkait telah dihapus.'),
+            new DomainException('Kontrak paket SKU TikTok tidak valid.'));
+
+        $prepared = app(MobileVariantRunService::class)->step($id);
+        $this->assertSame('stock_recording', $prepared['phase']);
+        $this->assertSame('Produk Gita yang terkait telah dihapus.',
+            $prepared['accounts'][MobileVariantRunService::ACCOUNT_KEYS[1]]['reason']);
+        $this->assertSame('Kontrak paket SKU TikTok tidak valid.',
+            $prepared['accounts'][MobileVariantRunService::ACCOUNT_KEYS[2]]['reason']);
+        $this->assertStringContainsString('Produk Gita yang terkait telah dihapus.', $prepared['progress'][1]['message']);
+        $this->assertStringContainsString('Kontrak paket SKU TikTok tidak valid.', $prepared['progress'][2]['message']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_stock_master_sku_conflict_explains_why_a_unique_seller_sku_is_required(): void
+    {
+        DB::table('stock_master')->insert(['internal_sku' => 'NEW', 'stock_qty' => 10]);
+        $id = $this->runDraft(['initial_stock' => 0]);
+        $this->snapshots([]);
+
+        $blocked = app(MobileVariantRunService::class)->step($id);
+        $this->assertSame('blocked', $blocked['phase']);
+        $this->assertSame(['seller_sku'], $blocked['required_fields']);
+        $this->assertSame('SKU penjual sudah dipakai produk lain di Stock Master. Isi SKU yang unik.', $blocked['message']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        Http::assertNothingSent();
     }
 
     public function test_expired_source_scan_is_persisted_and_cannot_open_stock_on_reload(): void

@@ -423,6 +423,20 @@ test('blocked unsent Agni run offers explicit reopening before marketplace steps
   assert.ok(view.button('Lanjutkan proses'))
 })
 
+test('pre-stock source retry says it rereads Agni and does not advance automatically', async t => {
+  let retries = 0
+  let steps = 0
+  const blocked = run('blocked', 'blocked', { can_retry_agni: true, stock_master_id: null,
+    accounts: { 'shopee-agnishopbjm': { action: 'blocked', reason: 'Snapshot akun tidak lengkap.' } } })
+  const view = await detail(t, { source: async () => response(blocked),
+    retryAgni: async () => { retries++; return response(run('running', 'prepare')) },
+    step: async () => { steps++; return response(run('completed', 'completed')) } })
+  await click(view, 'Periksa ulang katalog Agni'); await tick()
+  assert.equal(retries, 1)
+  assert.equal(steps, 0)
+  assert.ok(view.button('Lanjutkan proses'))
+})
+
 test('continue shows an expired Agni token notice and stops the automatic step loop', async t => {
   let steps = 0
   const waiting = run('running', 'agni_planning', { stock_master_id: 7 })

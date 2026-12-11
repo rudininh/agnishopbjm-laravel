@@ -385,6 +385,85 @@ class MobileVariantRunApiTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_pre_stock_incomplete_agni_snapshot_can_reopen_same_run_without_any_marketplace_attempt(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $state = $this->state($id);
+        $state['plan'] = ['source' => ['account_key' => self::AGNI, 'action' => 'blocked',
+            'reason' => 'Snapshot akun tidak lengkap.'], 'accounts' => [
+                self::AGNI => ['account_key' => self::AGNI, 'action' => 'blocked',
+                    'reason' => 'Snapshot akun tidak lengkap.']]];
+        $state['message'] = 'Identitas sumber belum pasti.';
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'blocked',
+            'status' => 'blocked', 'state' => json_encode($state)]);
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => null]);
+
+        $url = self::URL.'/'.$id;
+        $this->getJson($url)->assertJsonPath('data.can_retry_agni', true)
+            ->assertJsonPath('data.message', 'Pemeriksaan katalog Agni belum lengkap. Periksa ulang katalog Agni.');
+        $this->postJson($url.'/retry-agni')->assertOk()
+            ->assertJsonPath('data.phase', 'prepare')->assertJsonPath('data.status', 'running');
+        $this->assertSame($id, DB::table('mobile_variant_guards')->where('source_product_id', '100')->value('run_id'));
+        $this->assertDatabaseCount('stock_master', 0);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->postJson($url.'/retry-agni')->assertConflict();
+        Http::assertNothingSent();
+    }
+
+    public function test_pre_stock_source_retry_is_hidden_if_a_marketplace_attempt_exists(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $state = $this->state($id);
+        $state['plan'] = ['source' => ['account_key' => self::AGNI, 'action' => 'blocked',
+            'reason' => 'Snapshot akun tidak lengkap.'], 'accounts' => [
+                self::AGNI => ['account_key' => self::AGNI, 'action' => 'blocked',
+                    'reason' => 'Snapshot akun tidak lengkap.']]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'blocked',
+            'status' => 'blocked', 'state' => json_encode($state)]);
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => null]);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => self::AGNI, 'mutation_kind' => 'add_model', 'sequence' => 1,
+            'attempted_at' => now(), 'outcome' => 'submitted_unverified']);
+
+        $url = self::URL.'/'.$id;
+        $this->getJson($url)->assertJsonPath('data.can_retry_agni', false);
+        $this->postJson($url.'/retry-agni')->assertConflict();
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->delete();
+        $state['source_pin'] = ['product_id' => '100'];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['state' => json_encode($state)]);
+        $this->getJson($url)->assertJsonPath('data.can_retry_agni', false);
+        $this->postJson($url.'/retry-agni')->assertConflict();
+        Http::assertNothingSent();
+    }
+
+    public function test_tiktok_package_failure_after_agni_link_keeps_its_specific_safe_reason(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        [$agni, $gita, $tiktok] = MobileVariantRunService::ACCOUNT_KEYS;
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $agni,
+            'channel' => 'shopee', 'remote_product_id' => '100', 'remote_variant_id' => '101',
+            'remote_identity_hash' => hash('sha256', 'tiktok-package-failure'), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        $pin = ['account_key' => $agni, 'shop_id' => '11', 'product_id' => '100', 'variant_id' => null,
+            'action' => 'add', 'variant' => null];
+        $source = ['account_key' => $agni, 'shop_id' => '11', 'product_id' => '100', 'variant_id' => '101',
+            'action' => 'add', 'status' => 'verified'];
+        $state = $this->state($id) + ['source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'plan' => ['source' => $source, 'accounts' => [$agni => $source,
+                $gita => ['action' => 'skip', 'status' => 'skipped'],
+                $tiktok => ['account_key' => $tiktok, 'action' => 'blocked', 'reason' => 'Snapshot akun tidak lengkap.']]]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'tiktok_preparing',
+            'status' => 'running', 'stock_master_id' => $stock, 'state' => json_encode($state)]);
+        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->once()
+            ->andThrow(new \DomainException('Kontrak paket SKU TikTok tidak valid.'));
+
+        $result = $this->postJson(self::URL.'/'.$id.'/step')->assertOk()->json('data');
+        $this->assertSame('completed', $result['phase']);
+        $this->assertSame('Kontrak paket SKU TikTok tidak valid.', $result['accounts'][$tiktok]['reason']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        Http::assertNothingSent();
+    }
+
     public function test_mutation_routes_are_public_and_reject_identity_parameters(): void
     {
         $url = self::URL.'/'.Str::uuid();

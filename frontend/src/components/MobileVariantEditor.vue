@@ -96,7 +96,7 @@
       <button type="submit" class="save" :disabled="busy || !supportedCorrection || (needsTiers && !tierReady)">{{ run ? 'Simpan koreksi' : 'Simpan varian' }}</button>
     </form>
     <button v-if="state.needsStatusCheck || uncertain" type="button" :disabled="busy" @click="checkStatus">Periksa status</button>
-    <button v-else-if="run?.can_retry_agni" type="button" :disabled="busy" @click="perform(() => runner.retryAgni())">Buka kembali proses Agni</button>
+    <button v-else-if="run?.can_retry_agni" type="button" :disabled="busy" @click="perform(() => runner.retryAgni())">{{ run.stock_master_id ? 'Buka kembali proses Agni' : 'Periksa ulang katalog Agni' }}</button>
     <button v-else-if="canAdvance" type="button" :disabled="busy" @click="perform(advance)">Lanjutkan proses</button>
     <p v-if="busy" role="status">Memproses permintaan…</p>
     <button v-if="terminal" type="button" :disabled="busy" @click="finish">Selesai</button>
