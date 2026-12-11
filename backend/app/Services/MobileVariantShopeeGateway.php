@@ -37,7 +37,47 @@ class MobileVariantShopeeGateway
         return [
             'tiers' => array_map(fn (array $tier) => ['name' => $this->tierName($tier, $standard)], $product['tiers']),
             'variants' => array_map(fn (array $variant) => $variant['variation_values'], $product['variants']),
+            'model_defaults' => $this->modelDefaults($product['models']),
         ];
+    }
+
+    private function modelDefaults(array $models): ?array
+    {
+        if ($models === []) return null;
+        $price = $grams = null;
+        foreach ($models as $model) {
+            $rawPrice = data_get($model, 'price_info.0.original_price');
+            if (! is_int($rawPrice) && (! is_string($rawPrice) || ! ctype_digit($rawPrice))) return null;
+            $currentPrice = filter_var($rawPrice, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            $currentGrams = $this->weightInGrams($model['weight'] ?? null);
+            if ($currentPrice === false || $currentGrams === null) return null;
+            if ($price !== null && ($price !== $currentPrice || $grams !== $currentGrams)) return null;
+            $price = $currentPrice;
+            $grams = $currentGrams;
+        }
+
+        return ['price' => $price, 'sku_weight' => ['value' => $grams, 'unit' => 'GRAM'],
+            'source_count' => count($models)];
+    }
+
+    private function weightInGrams(mixed $weight): ?string
+    {
+        if (! is_int($weight) && ! is_float($weight) && ! is_string($weight)) return null;
+        $kilograms = (string) $weight;
+        if (! preg_match('/^(0|[1-9][0-9]*)(?:\.([0-9]+))?$/D', $kilograms, $match)) return null;
+        $fraction = $match[2] ?? '';
+        $digits = $match[1].$fraction;
+        $scale = strlen($fraction) - 3;
+        if ($scale <= 0) {
+            $grams = ltrim($digits.str_repeat('0', -$scale), '0');
+        } else {
+            $digits = str_pad($digits, $scale + 1, '0', STR_PAD_LEFT);
+            $grams = ltrim(substr($digits, 0, -$scale), '0').'.'.rtrim(substr($digits, -$scale), '0');
+            $grams = rtrim($grams, '.');
+        }
+        if ($grams === '' || $grams === '0' || strlen($grams) > 20) return null;
+
+        return str_starts_with($grams, '.') ? '0'.$grams : $grams;
     }
 
     private function accountSnapshot(string $accountKey, string $shop, string $sourceId, ?string $sourceShop,

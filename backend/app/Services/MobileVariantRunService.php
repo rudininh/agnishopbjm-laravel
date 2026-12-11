@@ -193,6 +193,8 @@ class MobileVariantRunService
         $runId = strtolower($runId);
         $original = DB::table('mobile_variant_runs')->where('id', $runId)->first();
         abort_unless($original, 404, 'Proses varian tidak ditemukan.');
+        $stepLock = Cache::lock('mobile-variant-step:'.$runId, 900);
+        abort_unless($stepLock->get(), 409, 'Langkah varian sedang diproses. Periksa status sebelum mengubah harga.');
         $releaseAdmission = null;
         try {
             return DB::transaction(function () use ($runId, $original, $data, $payloadHash, &$releaseAdmission) {
@@ -200,13 +202,15 @@ class MobileVariantRunService
                 $releaseAdmission = MobileVariantInterlock::claimSources([$original->source_product_id], shared: true);
                 $run = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->firstOrFail();
                 $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
-                if ($run->phase !== 'blocked' && ($state['agni_repair_payload_hash'] ?? null) === $payloadHash) {
+                $active = $run->phase !== 'blocked';
+                abort_unless($guard->run_id === ($active ? $runId : null)
+                    && $run->source_product_id === $original->source_product_id,
+                    409, 'Produk ini memiliki proses varian lain.');
+                $sequence = $this->agniModelRepairSequence($run, $state, $active);
+                abort_unless($sequence !== null, 409, 'Percobaan Agni belum aman untuk dikoreksi.');
+                if ($active && ($state['agni_repair_payload_hash'] ?? null) === $payloadHash) {
                     return $this->snapshot($run);
                 }
-                abort_unless($guard->run_id === null && $run->source_product_id === $original->source_product_id,
-                    409, 'Produk ini memiliki proses varian lain.');
-                $sequence = $this->agniModelRepairSequence($run, $state);
-                abort_unless($sequence !== null, 409, 'Percobaan Agni belum aman untuk dikoreksi.');
                 $draft = $state['input'];
                 $oldPrice = $draft['prices']['agni'];
                 foreach (['gita', 'tiktok'] as $channel) {
@@ -228,18 +232,25 @@ class MobileVariantRunService
             }, 3);
         } finally {
             if ($releaseAdmission !== null) $releaseAdmission();
+            $stepLock->release();
         }
     }
 
-    private function agniModelRepairSequence(stdClass $run, array $state): ?int
+    private function agniModelRepairSequence(stdClass $run, array $state, bool $active = false): ?int
     {
         if (! isset($run->stock_master_id)) return null;
         $account = $state['plan']['accounts'][self::ACCOUNT_KEYS[0]] ?? [];
         $plan = $state['agni_plan'] ?? null;
         $pin = $state['source_pin'] ?? null;
-        if ($run->operation !== 'add' || $run->phase !== 'blocked' || $run->status !== 'blocked'
-            || ! in_array($account['reason_code'] ?? null, ['marketplace_rejected', 'preflight_blocked'], true)
-            || (($account['reason_code'] ?? null) === 'preflight_blocked' && ! isset($state['agni_repair_sequence']))
+        if ($run->operation !== 'add'
+            || ($active
+                ? ($run->status !== 'running' || ! in_array($run->phase, ['agni_planning', 'agni_mutating'], true)
+                    || ! isset($state['agni_repair_sequence'])
+                    || ($run->phase === 'agni_mutating'
+                        && (($state['agni_kinds'] ?? null) !== ['add_model'] || ($state['agni_cursor'] ?? null) !== 0)))
+                : ($run->phase !== 'blocked' || $run->status !== 'blocked'
+                    || ! in_array($account['reason_code'] ?? null, ['marketplace_rejected', 'preflight_blocked'], true)
+                    || (($account['reason_code'] ?? null) === 'preflight_blocked' && ! isset($state['agni_repair_sequence']))))
             || ($state['agni_kinds'][$state['agni_cursor'] ?? -1] ?? null) !== 'add_model'
             || ! is_array($plan) || ! is_array($pin) || ($plan['product_id'] ?? null) !== $run->source_product_id
             || (($state['plan']['source'] ?? []) + ['variant' => $state['plan']['source_variant'] ?? null]) !== $pin
@@ -250,7 +261,7 @@ class MobileVariantRunService
             || ($pin['product_id'] ?? null) !== $run->source_product_id
             || ($plan['shop_id'] ?? null) !== ($pin['shop_id'] ?? null)
             || ! is_string($state['agni_image_id'] ?? null) || $state['agni_image_id'] === ''
-            || DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') !== null
+            || DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') !== ($active ? $run->id : null)
             || DB::table('marketplace_listings')->where('stock_master_id', $run->stock_master_id)->exists()) {
             return null;
         }
@@ -275,7 +286,8 @@ class MobileVariantRunService
         if (! $verifiedImage || (in_array('update_tier_variation', $state['agni_kinds'], true) && ! $verifiedTier)
             || $latestModel === null || $latestModel < 1 || $latestModel >= 100) return null;
 
-        return $latestModel + 1;
+        $next = $latestModel + 1;
+        return $active && (int) $state['agni_repair_sequence'] !== $next ? null : $next;
     }
 
     private const CORRECTION_PHASES = [
@@ -1433,6 +1445,7 @@ class MobileVariantRunService
         $field = $this->correctionField($run, $state);
         $accounts = $this->publicAccounts($state);
         $canRepairAgni = $this->agniModelRepairSequence($run, $state) !== null;
+        $canAmendAgni = $this->agniModelRepairSequence($run, $state, true) !== null;
         $message = match (true) {
             $field === 'seller_sku' => 'Periksa kembali SKU varian.',
             $field === 'variation_values' => 'Periksa kembali kombinasi variasi.',
@@ -1459,7 +1472,8 @@ class MobileVariantRunService
             'stock_master_id' => isset($run->stock_master_id) ? (int) $run->stock_master_id : null,
             'can_retry_agni' => $this->canRetryAgni($run, $state),
             'can_repair_agni' => $canRepairAgni,
-            'agni_repair' => $canRepairAgni
+            'can_amend_agni' => $canAmendAgni,
+            'agni_repair' => $canRepairAgni || $canAmendAgni
                 ? ['price' => $state['input']['prices']['agni'], 'sku_weight' => $state['input']['sku_weight'] ?? null] : null,
             'progress' => $this->publicProgress($run, $state, $accounts),
             'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field === null ? [] : [$field]),

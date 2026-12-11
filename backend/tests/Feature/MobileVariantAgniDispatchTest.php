@@ -185,6 +185,35 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->assertDatabaseCount('stock_master', 1);
     }
 
+    public function test_amending_unsent_second_model_replans_only_the_model_with_new_price_and_weight(): void
+    {
+        $this->fakeShopee(fn (string $kind) => Http::response(['error' => 'product.invalid', 'response' => []], 400));
+        $this->startRejectedModelScenario();
+        $this->assertSame('blocked', $this->step()['phase']);
+        $this->postJson('/api/mobile/variant-runs/'.$this->runId.'/repair-agni',
+            ['price' => 60000, 'sku_weight' => ['value' => '100', 'unit' => 'GRAM']])
+            ->assertOk()->assertJsonPath('data.phase', 'agni_planning');
+        $this->assertSame('agni_mutating', $this->step()['phase']);
+        $this->assertSame(['add_model'], $this->state()['agni_kinds']);
+        $this->assertSame(['add_model'], $this->posts);
+
+        $this->postJson('/api/mobile/variant-runs/'.$this->runId.'/repair-agni',
+            ['price' => 9999, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']])
+            ->assertOk()->assertJsonPath('data.phase', 'agni_planning');
+        $this->assertSame(['add_model'], $this->posts);
+        $this->assertDatabaseCount('stock_master', 1);
+        $this->assertDatabaseHas('stock_master', ['id' => 1, 'stock_qty' => 4]);
+        $this->assertDatabaseMissing('mobile_variant_attempts', [
+            'run_id' => $this->runId, 'mutation_kind' => 'add_model', 'sequence' => 2,
+        ]);
+        $this->assertSame('agni_mutating', $this->step()['phase']);
+        $plan = $this->state()['agni_plan'];
+        $this->assertSame(['add_model'], array_keys($plan['mutations']));
+        $this->assertSame(9999, $plan['mutations']['add_model']['model_list'][0]['original_price']);
+        $this->assertSame(0.08, $plan['mutations']['add_model']['model_list'][0]['weight']);
+        $this->assertSame(['add_model'], $this->posts);
+    }
+
     public function test_repair_refuses_to_post_if_selected_tier_disappears_before_replanning(): void
     {
         $this->fakeShopee(fn (string $kind) => Http::response(['error' => 'product.invalid', 'response' => []], 400));

@@ -25,15 +25,18 @@
     </p>
     <p v-if="message" role="alert">{{ message }}</p>
     <p v-if="state.needsStatusCheck">Periksa status tersimpan sebelum melanjutkan.</p>
-    <form v-if="run?.can_repair_agni" class="variant-form" @submit.prevent="repairAgniModel">
+    <form v-if="run?.can_repair_agni || (run?.can_amend_agni && !amendmentSubmitted)" class="variant-form" @submit.prevent="repairAgniModel">
       <fieldset :disabled="busy">
         <legend>Perbaiki model Shopee Agni</legend>
         <p>Stok awal dan foto sudah tercatat. Isi harga yang benar dan berat SKU. Harga Gita dan TikTok yang masih sama dengan harga Agni lama akan ikut berubah.</p>
+        <p v-if="modelDefaults">Rekomendasi dari {{ modelDefaults.source_count }} varian Shopee Agni yang harganya dan beratnya sama.</p>
+        <p v-else-if="!tierLoading && !tierError">Harga dan berat varian Agni tidak seragam. Periksa dan isi harga dan berat secara manual.</p>
+        <p v-if="tierError" role="alert">{{ tierError }} <button type="button" @click="loadTierDefinitions">Coba lagi</button></p>
         <label>Harga Shopee Agni (Rp)
-          <input v-model.number="repairPrice" name="repair-price" type="number" min="1" step="1" required />
+          <input :value="repairPrice" name="repair-price" type="number" min="1" step="1" required @input="setRepairPrice($event.target.value)" />
         </label>
         <label>Berat SKU (gram)
-          <input v-model="repairWeight" name="repair-weight" type="number" min="0.001" step="any" required />
+          <input :value="repairWeight" name="repair-weight" type="number" min="0.001" step="any" required @input="setRepairWeight($event.target.value)" />
         </label>
       </fieldset>
       <button type="submit" class="save" :disabled="busy || !repairReady">Perbaiki model Agni</button>
@@ -62,8 +65,9 @@
         <label v-if="!run && draft.operation === 'add'">Stok awal Stock Master
           <input v-model.number="draft.initialStock" name="initial_stock" type="number" min="0" step="1" required />
         </label>
-        <label v-if="required.includes('sku_weight')">Berat SKU (gram)
-          <input v-model="weight" name="sku_weight" type="number" min="0.001" step="any" required />
+        <label v-if="(!run && draft.operation === 'add') || required.includes('sku_weight')">Berat SKU (gram)
+          <input :value="run ? weight : draft.weight" name="sku_weight" type="number" min="0.001" step="any" required
+            @input="run ? weight = $event.target.value : draft.setWeight($event.target.value)" />
         </label>
         <template v-if="required.includes('sku_dimensions')">
           <label v-for="(label, side) in sides" :key="side">{{ label }} SKU (cm)
@@ -72,6 +76,8 @@
         </template>
       </fieldset>
       <p v-if="!run">Harga dan foto Gita serta TikTok mengikuti Agni sampai Anda mengubahnya untuk toko tersebut.</p>
+      <p v-if="!run && draft.operation === 'add' && modelDefaults">Harga dan berat diisi dari {{ modelDefaults.source_count }} varian Shopee Agni yang seragam. Anda boleh mengubahnya.</p>
+      <p v-if="!run && draft.operation === 'add' && !modelDefaults && !tierLoading && !tierError">Harga dan berat varian Agni tidak seragam. Isi harga dan berat secara manual.</p>
       <p v-if="!run || required.some(key => key.startsWith('images.'))" id="variant-photo-rules">
         Satu foto per toko. JPEG atau PNG, maksimal 5 MiB, lebar dan tinggi masing-masing 300–4000 piksel.
       </p>
@@ -132,10 +138,12 @@ const busy = computed(() => working.value || state.busy)
 const run = computed(() => state.run)
 const currentStep = computed(() => phaseLabels[run.value?.phase] || 'Memperbarui status proses…')
 const required = computed(() => (run.value ? run.value.required_fields : props.product.required_fields) ?? [])
-const terminal = computed(() => !state.needsStatusCheck && !run.value?.can_repair_agni && !required.value.length
+const terminal = computed(() => !state.needsStatusCheck && !run.value?.can_repair_agni && !run.value?.can_amend_agni && !required.value.length
   && ['partial', 'completed', 'blocked'].includes(run.value?.status))
 const uncertain = computed(() => ['submitted_unverified', 'under_review'].includes(run.value?.status))
-const canAdvance = computed(() => !state.needsStatusCheck && !required.value.length && ['draft', 'running'].includes(run.value?.status))
+const amendmentSubmitted = ref(false)
+const canAdvance = computed(() => !state.needsStatusCheck && (!run.value?.can_amend_agni || amendmentSubmitted.value)
+  && !required.value.length && ['draft', 'running'].includes(run.value?.status))
 const showForm = computed(() => !state.needsStatusCheck && !state.canDiscardDraft && (!run.value || required.value.length))
 const needsTiers = computed(() => showForm.value && (!run.value || required.value.includes('variation_values')))
 const supportedCorrection = computed(() => !run.value || required.value.every(key =>
@@ -147,10 +155,16 @@ const tiers = ref([])
 const tierLoading = ref(false)
 const tierReady = ref(false)
 const tierError = ref('')
+const modelDefaults = ref(null)
 const weight = ref('')
 const repairPrice = ref('')
 const repairWeight = ref('')
-const repairReady = computed(() => Number.isSafeInteger(Number(repairPrice.value)) && Number(repairPrice.value) > 0
+let repairPriceOverridden = false
+let repairWeightOverridden = false
+function setRepairPrice(value) { repairPrice.value = value === '' ? '' : Number(value); repairPriceOverridden = true }
+function setRepairWeight(value) { repairWeight.value = value; repairWeightOverridden = true }
+const repairReady = computed(() => tierReady.value && !tierLoading.value && !tierError.value
+  && Number.isSafeInteger(Number(repairPrice.value)) && Number(repairPrice.value) > 0
   && Number.isFinite(Number(repairWeight.value)) && Number(repairWeight.value) > 0)
 const dimensions = reactive({ length: '', width: '', height: '' })
 const staged = new Map()
@@ -162,6 +176,7 @@ async function loadTierDefinitions() {
   tierLoading.value = true
   tierReady.value = false
   tierError.value = ''
+  modelDefaults.value = null
   try {
     const data = (await mobileVariantService.tiers(props.product.product_id)).data.data
     if (!Array.isArray(data?.tiers) || data.tiers.length < 1 || data.tiers.length > 2
@@ -170,6 +185,12 @@ async function loadTierDefinitions() {
     const current = data.variants?.[String(props.variant?.variant_id)] ?? []
     tiers.value = data.tiers.map(({ name }, index) => ({ name, value: current[index]?.name === name ? current[index].value : '' }))
     draft.value.updateSkuFromTiers(tiers.value)
+    modelDefaults.value = data.model_defaults ?? null
+    if (!run.value && draft.value.operation === 'add') draft.value.applyModelDefaults(modelDefaults.value)
+    if ((run.value?.can_repair_agni || run.value?.can_amend_agni) && modelDefaults.value) {
+      if (!repairPriceOverridden) repairPrice.value = modelDefaults.value.price
+      if (!repairWeightOverridden) repairWeight.value = String(modelDefaults.value.sku_weight.value)
+    }
     tierReady.value = true
   } catch (err) {
     if (mounted) tierError.value = err.response?.data?.message || err.message || 'Tingkat variasi Agni gagal dibaca.'
@@ -208,6 +229,7 @@ function discard() {
   tiers.value = []
   loadTierDefinitions()
   weight.value = ''
+  modelDefaults.value = null
   Object.assign(dimensions, { length: '', width: '', height: '' })
   message.value = ''
 }
@@ -266,7 +288,9 @@ function fields() {
   const values = {}
   if (!run.value || required.value.includes('seller_sku')) values.seller_sku = draft.value.sellerSku
   if (!run.value || required.value.includes('variation_values')) values.variation_values = tiers.value.map(tier => ({ ...tier }))
-  if (required.value.includes('sku_weight')) values.sku_weight = { value: String(weight.value), unit: 'GRAM' }
+  if ((!run.value && draft.value.operation === 'add') || required.value.includes('sku_weight')) {
+    values.sku_weight = { value: String(run.value ? weight.value : draft.value.weight), unit: 'GRAM' }
+  }
   if (required.value.includes('sku_dimensions')) values.sku_dimensions = {
     ...Object.fromEntries(Object.entries(dimensions).map(([key, value]) => [key, String(value)])), unit: 'CENTIMETER',
   }
@@ -298,6 +322,11 @@ async function advance() {
 function save() {
   return perform(async () => {
     if (!showForm.value || !supportedCorrection.value || (needsTiers.value && !tierReady.value)) return
+    if (!run.value && draft.value.operation === 'add' && (
+      Object.values(draft.value.prices).some(price => !Number.isSafeInteger(Number(price)) || Number(price) <= 0 || price === '')
+      || !Number.isFinite(Number(draft.value.weight)) || Number(draft.value.weight) <= 0)) {
+      throw new Error('Isi harga dan berat SKU sebelum menyimpan varian.')
+    }
     if (!run.value) await stageCachedPhoto()
     if (!mounted) return
     const input = fields()
@@ -315,9 +344,10 @@ function save() {
 }
 function repairAgniModel() {
   return perform(async () => {
-    if (!run.value?.can_repair_agni || !repairReady.value) return
+    if ((!run.value?.can_repair_agni && !run.value?.can_amend_agni) || !repairReady.value) return
     await runner.repairAgni({ price: Number(repairPrice.value),
       sku_weight: { value: String(repairWeight.value), unit: 'GRAM' } })
+    amendmentSubmitted.value = true
     await advance()
   })
 }
@@ -337,13 +367,21 @@ onMounted(() => {
   if (!props.runner) perform(() => runner.resume(props.product.product_id))
 })
 watch(needsTiers, needed => { if (needed && !tierReady.value && !tierLoading.value) loadTierDefinitions() }, { immediate: true })
+watch(() => Boolean(run.value?.can_repair_agni || run.value?.can_amend_agni), needed => {
+  if (needed && !tierLoading.value) loadTierDefinitions()
+}, { immediate: true })
 watch(() => run.value?.agni_repair, repair => {
-  if (run.value?.can_repair_agni && repair) {
+  if ((run.value?.can_repair_agni || run.value?.can_amend_agni) && repair) {
+    repairPriceOverridden = false
+    repairWeightOverridden = false
     repairPrice.value = repair.price
     repairWeight.value = repair.sku_weight?.unit === 'GRAM' ? repair.sku_weight.value
       : repair.sku_weight?.unit === 'KILOGRAM' ? String(Number(repair.sku_weight.value) * 1000) : ''
   }
 }, { immediate: true })
+watch(() => run.value?.can_amend_agni, canAmend => {
+  if (!canAmend) amendmentSubmitted.value = false
+})
 watch(() => [run.value?.progress, busy.value, currentStep.value], async () => {
   await nextTick()
   if (logEntries.value) logEntries.value.scrollTop = logEntries.value.scrollHeight

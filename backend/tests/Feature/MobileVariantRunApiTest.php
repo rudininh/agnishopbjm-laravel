@@ -9,6 +9,7 @@ use App\Services\MobileVariantTiktokGateway;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
@@ -93,6 +94,25 @@ class MobileVariantRunApiTest extends TestCase
         return [$id, $stock];
     }
 
+    private function activeUnsentAgniRepairRun(): array
+    {
+        [$id, $stock] = $this->rejectedAgniModelRun();
+        $this->postJson(self::URL.'/'.$id.'/repair-agni', [
+            'price' => 100000, 'sku_weight' => ['value' => '100', 'unit' => 'GRAM'],
+        ])->assertOk();
+        $state = $this->state($id);
+        $state['agni_plan']['mutations'] = ['add_model' => ['item_id' => 100,
+            'model_list' => [['original_price' => 100000, 'weight' => 0.1]]]];
+        $state['agni_kinds'] = ['add_model'];
+        $state['agni_cursor'] = 0;
+        $state['agni_fingerprint'] = hash('sha256', json_encode($state['agni_plan']));
+        DB::table('mobile_variant_runs')->where('id', $id)->update([
+            'phase' => 'agni_mutating', 'state' => json_encode($state),
+        ]);
+
+        return [$id, $stock];
+    }
+
     public function test_rejected_agni_model_can_be_corrected_without_repeating_stock_image_or_verified_tier(): void
     {
         [$id, $stock] = $this->rejectedAgniModelRun();
@@ -163,6 +183,65 @@ class MobileVariantRunApiTest extends TestCase
             'price' => 9999, 'sku_weight' => ['unit' => 'GRAM', 'value' => '80'],
         ])->assertOk()->assertJsonPath('data.phase', 'agni_planning');
         $this->assertSame(9999, $this->state($id)['input']['prices']['agni']);
+        Http::assertNothingSent();
+    }
+
+    public function test_active_unsent_agni_model_can_take_uniform_sibling_values_without_replaying_prior_writes(): void
+    {
+        [$id, $stock] = $this->activeUnsentAgniRepairRun();
+        $url = self::URL.'/'.$id.'/repair-agni';
+        $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.can_amend_agni', true)
+            ->assertJsonPath('data.agni_repair.price', 100000);
+
+        $payload = ['price' => 9999, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']];
+        $this->postJson($url, $payload)->assertOk()->assertJsonPath('data.phase', 'agni_planning')
+            ->assertJsonPath('data.stock_master_id', $stock);
+        $state = $this->state($id);
+        $this->assertSame(2, $state['agni_repair_sequence']);
+        $this->assertSame(['agni' => 9999, 'gita' => 9999, 'tiktok' => 9999], $state['input']['prices']);
+        $this->assertSame(['unit' => 'GRAM', 'value' => '80'], $state['input']['sku_weight']);
+        $this->assertDatabaseHas('mobile_variant_guards', ['source_product_id' => '100', 'run_id' => $id]);
+        $this->assertDatabaseHas('stock_master', ['id' => $stock, 'stock_qty' => 4]);
+        $this->assertDatabaseCount('mobile_variant_attempts', 3);
+        $this->postJson($url, $payload)->assertOk()->assertJsonPath('data.phase', 'agni_planning');
+        Http::assertNothingSent();
+    }
+
+    public function test_active_agni_amendment_refuses_started_attempt_stock_drift_wrong_guard_and_busy_step(): void
+    {
+        [$id, $stock] = $this->activeUnsentAgniRepairRun();
+        $url = self::URL.'/'.$id.'/repair-agni';
+        $payload = ['price' => 9999, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']];
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => self::AGNI, 'mutation_kind' => 'add_model', 'sequence' => 2,
+            'attempted_at' => now(), 'outcome' => 'attempted', 'result' => '{}']);
+        $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.can_amend_agni', false);
+        $this->postJson($url, $payload)->assertConflict();
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->where('sequence', 2)->delete();
+        DB::table('stock_master')->where('id', $stock)->update(['stock_qty' => 5]);
+        $this->postJson($url, $payload)->assertConflict();
+        DB::table('stock_master')->where('id', $stock)->update(['stock_qty' => 4]);
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => null]);
+        $this->postJson($url, $payload)->assertConflict();
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => $id]);
+        $lock = Cache::lock('mobile-variant-step:'.$id, 30);
+        $this->assertTrue($lock->get());
+        try { $this->postJson($url, $payload)->assertConflict(); }
+        finally { $lock->release(); }
+        Http::assertNothingSent();
+    }
+
+    public function test_repeating_identical_amendment_after_second_model_attempt_is_a_conflict(): void
+    {
+        [$id] = $this->activeUnsentAgniRepairRun();
+        $url = self::URL.'/'.$id.'/repair-agni';
+        $payload = ['price' => 9999, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']];
+        $this->postJson($url, $payload)->assertOk()->assertJsonPath('data.phase', 'agni_planning');
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => self::AGNI, 'mutation_kind' => 'add_model', 'sequence' => 2,
+            'attempted_at' => now(), 'outcome' => 'submitted_unverified', 'result' => '{}']);
+
+        $this->postJson($url, $payload)->assertConflict();
         Http::assertNothingSent();
     }
 

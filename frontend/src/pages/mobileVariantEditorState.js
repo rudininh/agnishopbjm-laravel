@@ -25,11 +25,13 @@ function validateImages(payload, allowNull) {
 }
 
 export function createVariantDraft(product, variant = null) {
-  const price = Number(variant?.price ?? product.price ?? product.price_min ?? 0)
+  const price = variant ? Number(variant.price ?? product.price ?? product.price_min ?? 0) : ''
   const photo = variant?.image_url ?? null
   const priceOverrides = new Set()
   const photoOverrides = new Set()
   let skuOverridden = false
+  let weightOverridden = false
+  let agniPriceOverridden = false
 
   function setChannel(values, overrides, channel, value) {
     values[channel] = value
@@ -49,6 +51,7 @@ export function createVariantDraft(product, variant = null) {
     sellerSku: variant?.seller_sku ?? '',
     oldSellerSku: variant?.seller_sku ?? '',
     prices: { agni: price, gita: price, tiktok: price },
+    weight: '',
     photos: { agni: photo, gita: photo, tiktok: photo },
     initialStock: variant ? null : 0,
     setSellerSku(value) {
@@ -59,7 +62,22 @@ export function createVariantDraft(product, variant = null) {
       if ((this.operation === 'add' || changed) && !skuOverridden) this.sellerSku = buildVariantSku(this.productId, tiers)
     },
     setPrice(channel, value) {
+      if (channel === 'agni') agniPriceOverridden = true
       setChannel(this.prices, priceOverrides, channel, value)
+    },
+    setWeight(value) {
+      this.weight = value
+      weightOverridden = true
+    },
+    applyModelDefaults(defaults) {
+      if (this.operation !== 'add' || !Number.isSafeInteger(defaults?.price) || defaults.price <= 0
+        || defaults.sku_weight?.unit !== 'GRAM' || !Number.isFinite(Number(defaults.sku_weight.value))
+        || Number(defaults.sku_weight.value) <= 0) return
+      if (!agniPriceOverridden) this.prices.agni = defaults.price
+      for (const target of TARGETS) {
+        if (!priceOverrides.has(target)) this.prices[target] = this.prices.agni
+      }
+      if (!weightOverridden) this.weight = String(defaults.sku_weight.value)
     },
     setPhoto(channel, value) {
       setChannel(this.photos, photoOverrides, channel, value)
@@ -226,7 +244,7 @@ export function createVariantRunner(api, storage) {
     repairAgni(payload) {
       return serialise('repair-agni', async () => {
         const runId = requireRun()
-        if (!state.run.can_repair_agni) throw new Error('Proses Agni ini tidak dapat dikoreksi.')
+        if (!state.run.can_repair_agni && !state.run.can_amend_agni) throw new Error('Proses Agni ini tidak dapat dikoreksi.')
         return submit(async () => acceptRun((await api.repairAgni(runId, payload)).data.data))
       })
     },

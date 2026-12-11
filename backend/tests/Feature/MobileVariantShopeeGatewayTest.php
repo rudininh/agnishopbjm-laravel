@@ -360,7 +360,43 @@ class MobileVariantShopeeGatewayTest extends TestCase
             'tiers' => [['name' => 'Color'], ['name' => 'Size']],
             'variants' => ['101' => [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'S']],
                 '102' => [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'M']]],
+            'model_defaults' => null,
         ], $gateway->tierDefinitions('100'));
+        $this->assertSame(0, $this->attempts);
+    }
+
+    public function test_uniform_agni_models_recommend_their_exact_price_and_gram_weight_without_posting(): void
+    {
+        $this->changeReadback = function (&$tiers, &$models) {
+            $tiers[1]['option_list'] = array_map(fn ($n) => ['option' => (string) $n], range(1, 6));
+            $models = array_map(fn ($n) => [
+                'model_id' => 100 + $n, 'model_sku' => 'SKU-'.$n, 'tier_index' => [0, $n - 1],
+                'price_info' => [['original_price' => 9999]], 'weight' => '0.08',
+            ], range(1, 6));
+        };
+        $result = $this->gateway('shared')->tierDefinitions('100');
+
+        $this->assertSame(['price' => 9999, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM'],
+            'source_count' => 6], $result['model_defaults'] ?? null);
+        $this->assertCount(6, $result['variants']);
+        $this->assertSame(0, $this->attempts);
+    }
+
+    public function test_mixed_or_invalid_sibling_values_require_manual_entry(): void
+    {
+        foreach (['mixed_price', 'mixed_weight', 'missing_weight', 'invalid_price', 'empty'] as $case) {
+            $this->changeReadback = function (&$tiers, &$models) use ($case) {
+                foreach ($models as &$model) {
+                    $model['weight'] = '0.08';
+                }
+                if ($case === 'mixed_price') $models[1]['price_info'] = [['original_price' => 10000]];
+                if ($case === 'mixed_weight') $models[1]['weight'] = '0.1';
+                if ($case === 'missing_weight') unset($models[1]['weight']);
+                if ($case === 'invalid_price') $models[1]['price_info'] = [['original_price' => 0]];
+                if ($case === 'empty') $models = [];
+            };
+            $this->assertNull($this->gateway('shared')->tierDefinitions('100')['model_defaults'] ?? null, $case);
+        }
         $this->assertSame(0, $this->attempts);
     }
 

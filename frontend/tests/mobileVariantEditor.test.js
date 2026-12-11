@@ -84,6 +84,39 @@ test('new variant uses live Agni tier names and fills SKU from entered values', 
   assert.equal(field(view, 'seller_sku').props.value, 'CUSTOM')
 })
 
+test('uniform Agni models fill new variant prices and weight while a Gita override stays independent', async t => {
+  let input
+  const defaults = { price: 9999, sku_weight: { value: '80', unit: 'GRAM' }, source_count: 6 }
+  const view = await detail(t, {
+    tiers: async () => response({ tiers: [{ name: 'Warna' }], variants: {}, model_defaults: defaults }),
+    upload: async () => response({ asset_id: asset }),
+    start: async payload => { input = payload; return response(run('blocked', 'blocked')) },
+  })
+  await click(view, 'Tambah Varian'); await tick()
+  assert.equal(field(view, 'price-agni')?.value, 9999)
+  assert.equal(field(view, 'price-gita')?.value, 9999)
+  assert.equal(field(view, 'sku_weight')?.value, '80')
+  assert.match(view.text(view.root), /6 varian/)
+  fill(view, 'price-gita', '12000')
+  fill(view, 'tier-value-0', 'Biru')
+  await field(view, 'image-agni').props.onChange({ target: { files: [new Blob(['image'], { type: 'image/png' })] } })
+  await submit(view); await tick()
+  assert.deepEqual(input.prices, { agni: 9999, gita: 12000, tiktok: 9999 })
+  assert.deepEqual(input.sku_weight, { value: '80', unit: 'GRAM' })
+})
+
+test('mixed Agni models leave new variant price and weight for manual entry', async t => {
+  let writes = 0
+  const view = await detail(t, { tiers: async () => response({ tiers: [{ name: 'Warna' }], variants: {}, model_defaults: null }),
+    start: async () => { writes++ } })
+  await click(view, 'Tambah Varian'); await tick()
+  assert.equal(field(view, 'price-agni')?.value, '')
+  assert.equal(field(view, 'sku_weight')?.value, '')
+  await submit(view); await tick()
+  assert.equal(writes, 0)
+  assert.match(view.text(view.root), /isi harga dan berat/i)
+})
+
 test('failed Agni tier read blocks saving instead of guessing tier names', async t => {
   let writes = 0
   const view = await detail(t, { tiers: async () => { throw new Error('Shopee tidak tersedia') },
@@ -153,6 +186,7 @@ test('adding a two-level variant submits zero stock, independent prices and uplo
   fill(view, 'tier-value-1', 'M')
   fill(view, 'seller_sku', 'K-BM')
   fill(view, 'price-gita', '15000'); fill(view, 'price-agni', '14000')
+  fill(view, 'sku_weight', '80')
   const photo = field(view, 'image-agni')
   await photo.props.onChange({ target: { files: [new Blob(['image'], { type: 'image/png' })] } }); await tick()
   await submit(view); await tick()
@@ -160,6 +194,7 @@ test('adding a two-level variant submits zero stock, independent prices and uplo
   assert.deepEqual(input.variation_values, [{ name: 'Warna', value: 'Biru' }, { name: 'Ukuran', value: 'M' }])
   assert.equal(input.initial_stock, 0)
   assert.deepEqual(input.prices, { agni: 14000, gita: 15000, tiktok: 14000 })
+  assert.deepEqual(input.sku_weight, { value: '80', unit: 'GRAM' })
   assert.deepEqual(input.images, { agni: asset, gita: asset, tiktok: asset })
   assert.equal(input.seller_sku, 'K-BM')
 })
@@ -220,6 +255,7 @@ test('SKU measurements appear only when the product contract requests them', asy
     { ...product, required_fields: ['sku_weight', 'sku_dimensions'] })
   await click(view, 'Tambah Varian'); await tick()
   fill(view, 'tier-value-0', 'Kuning'); fill(view, 'seller_sku', 'SKU')
+  fill(view, 'price-agni', '12000')
   fill(view, 'sku_weight', '125'); fill(view, 'length', '12'); fill(view, 'width', '9'); fill(view, 'height', '4')
   await submit(view); await tick()
   assert.deepEqual(input.sku_weight, { value: '125', unit: 'GRAM' })
@@ -425,6 +461,60 @@ test('rejected Agni model offers price and weight correction on the saved run', 
   await view.all().find(el => el.type === 'form' && view.text(el).includes('Perbaiki model Shopee Agni'))
     .props.onSubmit({ preventDefault() {} }); await tick()
   assert.deepEqual(calls, [['repair', 'saved', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }], ['step']])
+})
+
+test('rejected Agni model uses fresh uniform sibling values instead of saved wrong values', async t => {
+  const saved = run('blocked', 'blocked', { can_repair_agni: true,
+    agni_repair: { price: 100000, sku_weight: { value: '100', unit: 'GRAM' } } })
+  const view = await detail(t, {
+    source: async () => response(saved),
+    tiers: async () => response({ tiers: [{ name: 'Warna' }], variants: {},
+      model_defaults: { price: 9999, sku_weight: { value: '80', unit: 'GRAM' }, source_count: 6 } }),
+  })
+  assert.equal(field(view, 'repair-price')?.value, 9999)
+  assert.equal(field(view, 'repair-weight')?.value, '80')
+  assert.match(view.text(view.root), /6 varian/)
+})
+
+test('active unsent Agni amendment waits for form submission before any step', async t => {
+  const calls = []
+  const active = run('running', 'agni_mutating', { can_amend_agni: true,
+    agni_repair: { price: 100000, sku_weight: { value: '100', unit: 'GRAM' } } })
+  const view = await detail(t, {
+    source: async () => response(active),
+    tiers: async () => response({ tiers: [{ name: 'Warna' }], variants: {},
+      model_defaults: { price: 9999, sku_weight: { value: '80', unit: 'GRAM' }, source_count: 6 } }),
+    repairAgni: async (_id, payload) => { calls.push(['repair', payload]); return response(run('running', 'agni_planning', {
+      can_amend_agni: true, agni_repair: { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } },
+    })) },
+    step: async () => { calls.push(['step']); return response(run('completed', 'completed')) },
+  })
+  assert.equal(field(view, 'repair-price')?.value, 9999)
+  assert.equal(field(view, 'repair-weight')?.value, '80')
+  assert.equal(view.button('Lanjutkan proses'), undefined)
+  assert.deepEqual(calls, [])
+  await view.all().find(el => el.type === 'form' && view.text(el).includes('Perbaiki model Shopee Agni'))
+    .props.onSubmit({ preventDefault() {} }); await tick()
+  assert.deepEqual(calls, [['repair', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }], ['step']])
+})
+
+test('repair does not submit saved values while the fresh Agni recommendation is loading', async t => {
+  let releaseTiers
+  let repairs = 0
+  const view = await detail(t, {
+    source: async () => response(run('running', 'agni_mutating', { can_amend_agni: true,
+      agni_repair: { price: 100000, sku_weight: { value: '100', unit: 'GRAM' } } })),
+    tiers: () => new Promise(resolve => { releaseTiers = resolve }),
+    repairAgni: async () => { repairs++ },
+  })
+  assert.equal(view.button('Perbaiki model Agni').props.disabled, true)
+  await view.all().find(el => el.type === 'form' && view.text(el).includes('Perbaiki model Shopee Agni'))
+    .props.onSubmit({ preventDefault() {} }); await tick()
+  assert.equal(repairs, 0)
+  releaseTiers(response({ tiers: [{ name: 'Warna' }], variants: {},
+    model_defaults: { price: 9999, sku_weight: { value: '80', unit: 'GRAM' }, source_count: 6 } }))
+  await tick()
+  assert.equal(view.button('Perbaiki model Agni').props.disabled, false)
 })
 
 test('a repairable rejected run keeps legacy price edits locked after closing the editor', async t => {

@@ -19,13 +19,26 @@ function inMemoryStorage() {
   }
 }
 
-test('adds at zero stock and defaults both targets to the Agni price and photo', () => {
+test('new add waits for a proven sibling price and weight while photos follow Agni', () => {
   const draft = createVariantDraft(product)
   assert.equal(draft.operation, 'add')
   assert.equal(draft.initialStock, 0)
-  assert.deepEqual(draft.prices, { agni: 15000, gita: 15000, tiktok: 15000 })
+  assert.deepEqual(draft.prices, { agni: '', gita: '', tiktok: '' })
+  assert.equal(draft.weight, '')
   draft.setPhoto('agni', 'photo-a')
   assert.deepEqual(draft.photos, { agni: 'photo-a', gita: 'photo-a', tiktok: 'photo-a' })
+})
+
+test('uniform sibling defaults fill all prices and weight without replacing manual overrides', () => {
+  const draft = createVariantDraft(product)
+  draft.setPrice('gita', 12000)
+  draft.setWeight('90')
+  draft.applyModelDefaults({ price: 9999, sku_weight: { value: '80', unit: 'GRAM' }, source_count: 6 })
+  assert.deepEqual(draft.prices, { agni: 9999, gita: 12000, tiktok: 9999 })
+  assert.equal(draft.weight, '90')
+  draft.setPrice('agni', 11000)
+  draft.applyModelDefaults({ price: 9999, sku_weight: { value: '80', unit: 'GRAM' }, source_count: 6 })
+  assert.deepEqual(draft.prices, { agni: 11000, gita: 12000, tiktok: 11000 })
 })
 
 test('builds seller SKU from one or two variation values using the Shopee template', () => {
