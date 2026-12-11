@@ -414,7 +414,7 @@ class MobileVariantRunService
                             throw $e;
                         }
                         if ($this->retryableAgniRead($e)) {
-                            return $this->show($run->id);
+                            return $this->retryableAgniSnapshot($run->id, $e);
                         }
                         $contractError = 'Kontrak produk atau varian Agni tidak sesuai.';
                     }
@@ -893,14 +893,16 @@ class MobileVariantRunService
         ])->exists();
         $coordinationLost = false;
         $retryableRead = false;
+        $retryableReadException = null;
         $result = $exists
             ? $attempts->reconcile($run->id, $account, $kind, $sequence, $verify)
             : $attempts->dispatch($run->id, $account, $kind, $sequence,
-                function () use ($gateway, $account, $plan, $kind, $lease, $claim, $run, $state, $gita, &$coordinationLost, &$retryableRead) {
+                function () use ($gateway, $account, $plan, $kind, $lease, $claim, $run, $state, $gita, &$coordinationLost, &$retryableRead, &$retryableReadException) {
                     try {
                         $send = $gateway->prepareSubmission($account, [...$plan, 'kind' => $kind]);
                     } catch (\Throwable $e) {
                         $retryableRead = ! $gita && $this->retryableAgniRead($e);
+                        if ($retryableRead) $retryableReadException = $e;
                         throw $e;
                     }
                     try {
@@ -931,7 +933,9 @@ class MobileVariantRunService
             return $this->saveTarget($run, $state, $claim, $run->phase);
         }
         if ($result['outcome'] === 'not_sent' && ($coordinationLost || $retryableRead)) {
-            return $this->show($run->id);
+            return $retryableRead
+                ? $this->retryableAgniSnapshot($run->id, $retryableReadException)
+                : $this->show($run->id);
         }
         $lease->renew();
 
@@ -1106,7 +1110,7 @@ class MobileVariantRunService
                 throw $e;
             }
             if ($this->retryableAgniRead($e)) {
-                return $this->show($run->id);
+                return $this->retryableAgniSnapshot($run->id, $e);
             }
             $message = 'Data varian Agni tidak dapat dipastikan. Periksa kembali produk dan varian.';
         }
@@ -1158,6 +1162,16 @@ class MobileVariantRunService
     {
         return $exception instanceof MobileVariantIncompleteRead || $exception instanceof HttpClientException
             || ($exception instanceof \RuntimeException && ! $exception instanceof HttpExceptionInterface && ! $exception instanceof QueryException);
+    }
+
+    private function retryableAgniSnapshot(string $runId, ?\Throwable $exception): array
+    {
+        $waiting = $this->show($runId);
+        if ($exception instanceof MarketplaceTokenExpired) {
+            $waiting['step_notice'] = 'Token Shopee Agni kedaluwarsa. Segarkan token di Akun Marketplace, lalu lanjutkan proses.';
+        }
+
+        return $waiting;
     }
 
     private function claimImageUpload(stdClass $run, array $state, Lock $claim, string $channel = 'agni'): bool

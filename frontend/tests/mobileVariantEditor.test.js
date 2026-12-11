@@ -387,6 +387,23 @@ test('blocked unsent Agni run offers explicit reopening before marketplace steps
   assert.ok(view.button('Lanjutkan proses'))
 })
 
+test('continue shows an expired Agni token notice and stops the automatic step loop', async t => {
+  let steps = 0
+  const waiting = run('running', 'agni_planning', { stock_master_id: 7 })
+  const view = await detail(t, {
+    source: async () => response(waiting),
+    step: async () => {
+      steps++
+      return response({ ...waiting, step_notice: 'Segarkan token Shopee Agni, lalu lanjutkan proses.' })
+    },
+  })
+  await click(view, 'Lanjutkan proses'); await tick()
+  assert.equal(steps, 1)
+  assert.match(view.text(view.root), /Segarkan token Shopee Agni, lalu lanjutkan proses/)
+  assert.ok(view.all().some(el => el.props.role === 'alert'
+    && /Segarkan token Shopee Agni/.test(view.text(el))))
+})
+
 test('rejected Agni model offers price and weight correction on the saved run', async t => {
   const calls = []
   const saved = run('blocked', 'blocked', { can_repair_agni: true,

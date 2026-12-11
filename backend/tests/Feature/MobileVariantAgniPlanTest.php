@@ -149,6 +149,27 @@ class MobileVariantAgniPlanTest extends TestCase
         ]);
     }
 
+    public function test_expired_agni_token_during_planning_explains_why_continue_did_not_advance(): void
+    {
+        $requestKey = (string) Str::uuid();
+        $asset = app(MobileVariantImages::class)->store(
+            UploadedFile::fake()->image('variant.png', 300, 300), $requestKey,
+        );
+        $service = app(MobileVariantRunService::class);
+        $id = $this->recordStock(['request_key' => $requestKey, 'images' => ['agni' => $asset['asset_id']]]);
+        $this->assertSame('agni_planning', $service->step($id)['phase']);
+
+        $this->uploadPreflightFailure = 'token';
+        $waiting = $service->step($id);
+        $this->assertSame('agni_planning', $waiting['phase']);
+        $this->assertSame('running', $waiting['status']);
+        $this->assertStringContainsString('Token Shopee Agni kedaluwarsa', $waiting['step_notice'] ?? '');
+        $this->assertArrayNotHasKey('step_notice', $service->show($id));
+        $this->assertDatabaseCount('stock_adjustments', 1);
+        $this->assertDatabaseCount('mobile_variant_attempts', 1);
+        $this->assertCount(1, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
     public static function openingBalances(): array
     {
         return [[0], [7]];

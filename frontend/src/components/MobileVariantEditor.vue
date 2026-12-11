@@ -8,6 +8,7 @@
           <span class="log-state">[{{ logStatus(entry.status) }}]</span>
           <span><b v-if="accountLabel(entry.account)">{{ accountLabel(entry.account) }} · </b>{{ entry.message }}</span>
         </li>
+        <li v-if="run.step_notice" class="blocked"><span class="log-state">[TERTAHAN]</span><span>{{ run.step_notice }}</span></li>
         <li v-if="busy" class="running"><span class="log-state">[PROSES]</span><span>{{ currentStep }}</span></li>
       </ol>
     </section>
@@ -281,6 +282,10 @@ async function advance() {
   while (mounted && canAdvance.value) {
     const previous = run.value.phase
     const next = await runner.step()
+    if (next.step_notice) {
+      message.value = next.step_notice
+      break
+    }
     if (next.phase !== previous) samePhaseSteps = 0
     else {
       // Shopee performs several mutations and final readback under one public phase.

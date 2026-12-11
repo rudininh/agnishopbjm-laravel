@@ -28,6 +28,8 @@ class MobileVariantAgniDispatchTest extends TestCase
 
     private bool $readUnavailable = false;
 
+    private bool $tokenExpired = false;
+
     private ?string $readFailure = null;
 
     private array $options = [['option' => 'Red']];
@@ -60,6 +62,7 @@ class MobileVariantAgniDispatchTest extends TestCase
             ->disableOriginalConstructor()->onlyMethods(['context'])->getMock();
         $transport->method('context')->willReturnCallback(function (string $account): array {
             $this->assertSame(self::AGNI, $account);
+            if ($this->tokenExpired) throw new \App\Services\MarketplaceTokenExpired();
 
             return ['shop_id' => $this->shop, 'token' => 'fake-token', 'config' => [
                 'host' => 'https://agni.invalid', 'partner_key' => 'fake-key', 'partner_id' => 1,
@@ -361,6 +364,20 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->assertSame(1, $this->state()['agni_cursor']);
         $this->assertSame(['add_model'], $this->posts);
         $this->assertDatabaseCount('stock_master', 1);
+    }
+
+    public function test_expired_agni_token_before_model_post_explains_the_pause_without_attempting_a_post(): void
+    {
+        $this->fakeShopee(fn () => Http::response(['error' => 'unexpected_post']));
+        $this->startPlannedRun();
+        $this->tokenExpired = true;
+
+        $waiting = $this->step();
+        $this->assertSame('agni_mutating', $waiting['phase']);
+        $this->assertStringContainsString('Token Shopee Agni kedaluwarsa', $waiting['step_notice'] ?? '');
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $this->assertSame([], $this->posts);
+        $this->assertDatabaseHas('mobile_variant_guards', ['source_product_id' => '100', 'run_id' => $this->runId]);
     }
 
     private function fakeShopee(callable $post, ?callable $coordinate = null): void
