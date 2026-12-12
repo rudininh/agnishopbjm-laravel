@@ -36,6 +36,15 @@ class StockHubTiktokPackageTemplate
         return ['target' => $target, 'product_fields' => $productFields, 'applied' => $target !== $original];
     }
 
+    /** Fill only absent or zero measurements, retaining positive values in their original unit. */
+    public function fillMissing(mixed $current, array $fallback, string $kind): array
+    {
+        if (! $this->matches($fallback, $fallback, $kind)) {
+            throw new \DomainException('Ukuran paket koreksi tidak valid.');
+        }
+        return $this->fill($current, $fallback, $kind);
+    }
+
     private function fill(mixed $contract, array $fallback, string $kind): array
     {
         if ($contract === null || $contract === []) { return $fallback; }

@@ -235,6 +235,39 @@ class MobileVariantTiktokRunTest extends TestCase
         return [['sku_weight'], ['sku_dimensions'], ['both']];
     }
 
+    public function test_zero_tiktok_package_prompts_for_actual_size_before_upload(): void
+    {
+        $zero = ['length' => '0', 'width' => '0', 'height' => '0', 'unit' => 'CENTIMETER'];
+        $this->live['package_dimensions'] = $zero;
+        $this->live['skus'][0]['sku_dimensions'] = $zero;
+        $this->handoff(image: true);
+        $blocked = $this->step();
+        $this->assertSame(['sku_dimensions'], $blocked['required_fields']);
+        $this->assertSame(0, $this->uploads);
+        $this->assertSame([], $this->sent);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        $size = ['length' => '18', 'width' => '14', 'height' => '4', 'unit' => 'CENTIMETER'];
+        $this->assertSame('tiktok_preparing', app(MobileVariantRunService::class)
+            ->correct($this->id, ['sku_dimensions' => $size])['phase']);
+        $this->assertSame('tiktok_planning', $this->step()['phase']);
+        $this->assertSame('tiktok_mutating', $this->step()['phase']);
+        $this->step();
+        $this->assertEquals($size, $this->sent[0]['package_dimensions']);
+        $this->assertEquals($size, $this->sent[0]['skus'][0]['sku_dimensions']);
+        $this->assertEquals($size, $this->sent[0]['skus'][1]['sku_dimensions']);
+    }
+
+    public function test_edit_with_zero_tiktok_package_blocks_before_upload(): void
+    {
+        $this->live['package_dimensions'] = ['length' => '0', 'width' => '0', 'height' => '0', 'unit' => 'CENTIMETER'];
+        $this->handoff('edit', image: true);
+        $result = $this->step();
+        $this->assertSame('blocked', $result['accounts'][self::TIKTOK]['status']);
+        $this->assertSame(0, $this->uploads);
+        $this->assertSame([], $this->sent);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
     #[DataProvider('ambiguousPackages')]
     public function test_new_sku_requires_only_ambiguous_package_fields_before_upload(string $different): void
     {

@@ -76,7 +76,7 @@ class MobileVariantTiktokGateway
             && count($matches) <= 1 && ($matches || ! $titles), 'Relasi produk TikTok tidak pasti.');
         $id = array_values($matches)[0] ?? null;
         $budget?->check();
-        $rows = $id === null ? [] : $this->payload->retained($this->variants->target($id));
+        $rows = $id === null ? [] : $this->payload->retained($this->variants->target($id), true);
         $this->variants->assertTargetShop($shop);
         return ['shop_id' => $shop, 'product_id' => $id, 'sku_owners' => array_values(array_unique($owners, SORT_REGULAR)),
             'addition_contract' => $rows ? $this->additionContract($rows) : null,
@@ -86,18 +86,18 @@ class MobileVariantTiktokGateway
 
     private function additionContract(array $rows): array
     {
-        $ambiguous = [];
-        foreach (['sku_weight', 'sku_dimensions'] as $field) {
-            $reference = $rows[0][$field];
-            ksort($reference, SORT_STRING);
+        $ambiguous = $invalid = [];
+        foreach (['sku_weight' => 'weight', 'sku_dimensions' => 'dimensions'] as $field => $kind) {
+            $reference = $rows[0][$field] ?? null;
+            if (is_array($reference)) { ksort($reference, SORT_STRING); }
+            $different = false;
             foreach ($rows as $row) {
-                $measurement = $row[$field];
-                ksort($measurement, SORT_STRING);
-                if ($measurement !== $reference) {
-                    $ambiguous[] = $field;
-                    break;
-                }
+                $measurement = $row[$field] ?? null;
+                if (is_array($measurement)) { ksort($measurement, SORT_STRING); }
+                if (! $this->validPackage($measurement, $kind)) { $invalid[$field] = $field; }
+                $different = $different || $measurement !== $reference || ! $this->validPackage($measurement, $kind);
             }
+            if ($different) { $ambiguous[] = $field; }
         }
         $presale = null;
         foreach ($rows as $row) {
@@ -105,11 +105,13 @@ class MobileVariantTiktokGateway
                 continue;
             }
             if ($row['pre_sale'] !== ['type' => 'NONE']) {
-                return ['ambiguous_fields' => $ambiguous, 'reason' => self::UNSUPPORTED_PRESALE, 'pre_sale' => null];
+                return ['ambiguous_fields' => $ambiguous, 'invalid_fields' => array_values($invalid),
+                    'reason' => self::UNSUPPORTED_PRESALE, 'pre_sale' => null];
             }
             $presale = ['type' => 'NONE'];
         }
-        return ['ambiguous_fields' => $ambiguous, 'reason' => null, 'pre_sale' => $presale];
+        return ['ambiguous_fields' => $ambiguous, 'invalid_fields' => array_values($invalid),
+            'reason' => null, 'pre_sale' => $presale];
     }
 
     public function assertAdditionContract(array $draft, array $contract): void
@@ -128,7 +130,7 @@ class MobileVariantTiktokGateway
         $this->variants->assertTargetShop($identity['shop_id']);
         $this->assertOwnership($draft, $identity);
         $target = $this->variants->target($identity['product_id']);
-        $before = $rows = $this->payload->retained($target);
+        $before = $rows = $this->payload->retained($target, true);
         $edit = $identity['action'] === 'edit';
         $index = $edit ? array_search($identity['variant_id'], array_column($rows, 'id'), true) : count($rows);
         $this->need($index !== false, 'ID varian TikTok berubah.');
@@ -138,6 +140,25 @@ class MobileVariantTiktokGateway
             $contract = $this->additionContract($rows);
             $this->assertAdditionContract($draft, $contract);
             $identity['addition_contract'] = $contract;
+            $packageFields = [];
+            $packages = new StockHubTiktokPackageTemplate();
+            foreach (['sku_weight' => 'weight', 'sku_dimensions' => 'dimensions'] as $field => $kind) {
+                $provided = $draft[$field] ?? null;
+                foreach ($rows as &$old) {
+                    if ($this->validPackage($old[$field], $kind)) { continue; }
+                    $this->need($this->validPackage($provided, $kind), 'Ukuran paket TikTok harus positif.');
+                    $old[$field] = $packages->fillMissing($old[$field], $provided, $kind);
+                }
+                unset($old);
+                $productField = 'package_'.$kind;
+                if (! $this->validPackage($target[$productField] ?? null, $kind)) {
+                    $candidate = $this->validPackage($provided, $kind) ? $provided : ($rows[0][$field] ?? null);
+                    $this->need($this->validPackage($candidate, $kind), 'Ukuran paket produk TikTok harus positif.');
+                    $packageFields[$productField] = $packages->fillMissing($target[$productField] ?? null, $candidate, $kind);
+                }
+            }
+            $base = $rows[0];
+            $row = $base;
             unset($row['id'], $row['pre_sale']);
             if ($contract['pre_sale'] !== null) {
                 $row['pre_sale'] = $contract['pre_sale'];
@@ -171,7 +192,9 @@ class MobileVariantTiktokGateway
         $validation = $rows;
         if (! $edit) { $validation[$index]['id'] = str_repeat('0', max(array_map('strlen', array_column($before, 'id'))) + 1); }
         $this->payload->retained(['skus' => $validation]);
-        return $identity + ['source_product_id' => $draft['source_product_id'], 'seller_sku' => $row['seller_sku'], 'before' => $before, 'body' => ['save_mode' => 'LISTING', 'skus' => $rows]];
+        return $identity + ['source_product_id' => $draft['source_product_id'], 'seller_sku' => $row['seller_sku'], 'before' => $before,
+            'before_product_packages' => array_intersect_key($target, array_flip(['package_weight', 'package_dimensions'])),
+            'body' => ['save_mode' => 'LISTING', 'skus' => $rows, ...($packageFields ?? [])]];
     }
 
     private function assertOwnership(array $draft, array $identity): void
@@ -199,9 +222,13 @@ class MobileVariantTiktokGateway
     {
         $this->need($plan['account_key'] === self::ACCOUNT, 'Akun TikTok berbeda.');
         $this->variants->assertTargetShop($plan['shop_id']);
-        $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
+        $target = $this->variants->target($plan['product_id']);
+        $this->need($plan['before'] === $this->payload->retained($target, array_key_exists('before_product_packages', $plan))
+            && $this->matchesBeforeProductPackages($plan, $target), 'Varian TikTok berubah sebelum pengiriman.');
         $this->assertOwnership($plan, $plan);
-        $this->need($plan['before'] === $this->payload->retained($this->variants->target($plan['product_id'])), 'Varian TikTok berubah sebelum pengiriman.');
+        $target = $this->variants->target($plan['product_id']);
+        $this->need($plan['before'] === $this->payload->retained($target, array_key_exists('before_product_packages', $plan))
+            && $this->matchesBeforeProductPackages($plan, $target), 'Varian TikTok berubah sebelum pengiriman.');
         $send = $this->variants->prepareEdit($plan['product_id'], $plan['shop_id']);
 
         return fn (): array => $send($plan['body']);
@@ -221,6 +248,16 @@ class MobileVariantTiktokGateway
             $review = $this->products->target($plan['product_id'], true);
             $live = $this->products->target($plan['product_id']);
             $this->variants->assertTargetShop($plan['shop_id']);
+            foreach ([$review, $live] as $product) {
+                foreach (['weight', 'dimensions'] as $kind) {
+                    $field = 'package_'.$kind;
+                    if (isset($plan['body'][$field])) {
+                        $this->need($this->validPackage($product[$field] ?? null, $kind)
+                            && (new StockHubTiktokPackageTemplate())->matches($plan['body'][$field], $product[$field], $kind),
+                            'Ukuran paket produk TikTok belum terverifikasi.');
+                    }
+                }
+            }
             $id = $this->provenId($review, $plan);
             $status = $review['audit']['status'] ?? null;
             if ($id !== null && in_array($status, ['REJECTED','FAILED'], true)) {
@@ -270,5 +307,19 @@ class MobileVariantTiktokGateway
     private function need(bool $condition, string $reason): void
     {
         if (! $condition) { throw new DomainException($reason); }
+    }
+
+    private function validPackage(mixed $value, string $kind): bool
+    {
+        return is_array($value) && (new StockHubTiktokPackageTemplate())->matches($value, $value, $kind);
+    }
+
+    private function matchesBeforeProductPackages(array $plan, array $target): bool
+    {
+        if (! array_key_exists('before_product_packages', $plan)) {
+            return ! isset($plan['body']['package_weight']) && ! isset($plan['body']['package_dimensions']);
+        }
+        return $plan['before_product_packages'] === array_intersect_key($target,
+            array_flip(['package_weight', 'package_dimensions']));
     }
 }

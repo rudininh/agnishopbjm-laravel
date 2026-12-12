@@ -630,6 +630,10 @@ class MobileVariantRunService
                 $lease->renew();
                 return $finish($state, 'skipped', $identity['reason']);
             }
+            if ($tiktok && $identity['action'] === 'edit' && ! empty($snapshot['addition_contract']['invalid_fields'])) {
+                $lease->renew();
+                return $finish($state, 'blocked', 'Ukuran paket SKU TikTok lama belum lengkap. Periksa ukuran di Seller Center.');
+            }
             if ($tiktok && $identity['action'] === 'add') {
                 $contract = $snapshot['addition_contract'];
                 if ($contract['reason'] !== null) {
