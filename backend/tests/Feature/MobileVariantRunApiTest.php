@@ -410,6 +410,66 @@ class MobileVariantRunApiTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_busy_agni_tier_rejection_can_reopen_same_stock_without_replaying_the_attempt(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        $pin = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => null, 'action' => 'add', 'variant' => null];
+        $plan = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => null, 'stock' => 4, 'mutations' => [
+                'update_tier_variation' => ['item_id' => 100], 'add_model' => ['item_id' => 100]]];
+        $state = $this->state($id);
+        $state['plan'] = ['source' => $pin, 'source_variant' => null, 'accounts' => [self::AGNI => [
+            'action' => 'add', 'status' => 'blocked', 'reason_code' => 'marketplace_rejected']]];
+        $state['source_pin'] = $pin;
+        $state['source_fingerprint'] = hash('sha256', json_encode($pin));
+        $state['agni_plan'] = $plan;
+        $state['agni_fingerprint'] = hash('sha256', json_encode($plan));
+        $state['agni_kinds'] = ['update_tier_variation', 'add_model'];
+        $state['agni_cursor'] = 0;
+        $state['agni_stock_qty'] = 4;
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'blocked',
+            'status' => 'blocked', 'stock_master_id' => $stock, 'state' => json_encode($state)]);
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => null]);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => self::AGNI, 'mutation_kind' => 'update_tier_variation', 'sequence' => 1,
+            'attempted_at' => now(), 'outcome' => 'rejected', 'result' => json_encode([
+                'reason' => 'Shopee menolak update_tier_variation (kode product.error_busi, HTTP 200).'])]);
+
+        $url = self::URL.'/'.$id;
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->update(['result' => json_encode([
+            'reason' => 'Shopee menolak update_tier_variation (kode product.invalid, HTTP 200).'])]);
+        $this->getJson($url)->assertJsonPath('data.can_retry_agni', false);
+        $this->postJson($url.'/retry-agni')->assertConflict();
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->update(['result' => json_encode([
+            'reason' => 'Shopee menolak update_tier_variation (kode product.error_busi, HTTP 200).']),
+            'outcome' => 'submitted_unverified']);
+        $this->getJson($url)->assertJsonPath('data.can_retry_agni', false);
+        $this->postJson($url.'/retry-agni')->assertConflict();
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->update(['outcome' => 'rejected']);
+        DB::table('stock_master')->where('id', $stock)->update(['stock_qty' => 5]);
+        $this->getJson($url)->assertJsonPath('data.can_retry_agni', false);
+        $this->postJson($url.'/retry-agni')->assertConflict();
+        DB::table('stock_master')->where('id', $stock)->update(['stock_qty' => 4]);
+        $this->getJson($url)->assertJsonPath('data.can_retry_agni', true);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => self::AGNI, 'mutation_kind' => 'update_tier_variation', 'sequence' => 2,
+            'attempted_at' => now(), 'outcome' => 'rejected', 'result' => json_encode([
+                'reason' => 'Shopee menolak update_tier_variation (kode product.error_busi, HTTP 200).'])]);
+        $this->getJson($url)->assertJsonPath('data.message',
+            'Shopee masih menolak setelah dua percobaan. Periksa produk di Seller Centre, lalu coba lagi saat siap.');
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->where('sequence', 2)->delete();
+        $this->postJson($url.'/retry-agni')->assertOk()->assertJsonPath('data.phase', 'agni_planning')
+            ->assertJsonPath('data.stock_master_id', $stock)
+            ->assertJsonPath('data.message', 'Katalog Agni akan diperiksa ulang sebelum mencoba pilihan variasi.');
+        $this->assertSame(2, $this->state($id)['agni_tier_retry_sequence']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 1);
+        $this->assertDatabaseHas('stock_master', ['id' => $stock, 'stock_qty' => 4]);
+        $this->postJson($url.'/retry-agni')->assertConflict();
+        Http::assertNothingSent();
+    }
+
     public function test_pre_stock_source_retry_is_hidden_if_a_marketplace_attempt_exists(): void
     {
         $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
