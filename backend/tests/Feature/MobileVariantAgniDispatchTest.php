@@ -8,9 +8,11 @@ use App\Services\MobileVariantShopeeGateway;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 
@@ -213,6 +215,75 @@ class MobileVariantAgniDispatchTest extends TestCase
         $this->assertSame(200, $response->status(), $response->getContent());
         $response->assertJsonPath('data.phase', 'agni_planning');
         $this->assertSame(['update_tier_variation', 'update_tier_variation', 'add_model'], $this->posts);
+    }
+
+    public function test_agni_planning_requests_color_photo_before_tier_post_when_existing_colors_have_photos(): void
+    {
+        $this->fakeShopee(fn () => Http::response(['error' => 'product.error_busi']));
+        $this->startPlannedRun();
+        $run = DB::table('mobile_variant_runs')->where('id', $this->runId)->first();
+        $state = json_decode($run->state, true);
+        $pin = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => null, 'action' => 'add', 'reason' => null, 'variant' => null];
+        $state['plan']['source'] = $pin;
+        $state['source_pin'] = $pin;
+        $state['source_fingerprint'] = hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR));
+        $state['input'] = ['request_key' => $run->request_key, 'operation' => 'add',
+            'source_product_id' => '100', 'seller_sku' => 'NEW', 'initial_stock' => 4,
+            'prices' => ['agni' => 70000, 'gita' => 70000, 'tiktok' => 70000],
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']]];
+        $state['agni_tier_retry_sequence'] = 5;
+        DB::table('mobile_variant_runs')->where('id', $this->runId)->update(['phase' => 'agni_planning',
+            'state' => json_encode($state, JSON_THROW_ON_ERROR)]);
+        for ($sequence = 1; $sequence <= 4; $sequence++) {
+            DB::table('mobile_variant_attempts')->insert(['id' => Str::uuid(), 'run_id' => $this->runId,
+                'account_key' => self::AGNI, 'mutation_kind' => 'update_tier_variation', 'sequence' => $sequence,
+                'attempted_at' => now(), 'outcome' => 'rejected',
+                'result' => json_encode(['reason' => 'Shopee menolak update_tier_variation (kode product.error_busi, HTTP 200).'])]);
+        }
+        $this->options[0]['image'] = ['image_id' => 'red-image'];
+        $result = $this->step();
+        $this->assertSame('blocked', $result['phase']);
+        $this->assertSame(['images.agni'], $result['required_fields'], json_encode($result));
+        $this->assertStringContainsString('Unggah foto', $result['message']);
+        $this->assertSame([], $this->posts);
+        $this->assertDatabaseCount('mobile_variant_attempts', 4);
+        Storage::fake('local');
+        $asset = $this->post('/api/mobile/variant-runs/'.$this->runId.'/assets', [
+            'image' => UploadedFile::fake()->image('pelangi.png', 300, 300),
+        ], ['Accept' => 'application/json'])->assertCreated()->json('data.asset_id');
+        $this->postJson('/api/mobile/variant-runs/'.$this->runId.'/correct', ['images' => ['agni' => $asset]])
+            ->assertOk()->assertJsonPath('data.phase', 'agni_submitting');
+        $this->assertTrue($this->state()['agni_tier_image_correction']);
+    }
+
+    public function test_rejected_tier_can_replan_with_only_the_newly_corrected_photo(): void
+    {
+        $this->fakeShopee(fn () => Http::response(['error' => 'product.error_busi']));
+        $this->startPlannedRun();
+        $run = DB::table('mobile_variant_runs')->where('id', $this->runId)->first();
+        $state = json_decode($run->state, true);
+        $pin = ['account_key' => self::AGNI, 'shop_id' => '11', 'product_id' => '100',
+            'variant_id' => null, 'action' => 'add', 'reason' => null, 'variant' => null];
+        $state['plan']['source'] = $state['source_pin'] = $pin;
+        $state['source_fingerprint'] = hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR));
+        $state['input'] = ['request_key' => $run->request_key, 'operation' => 'add',
+            'source_product_id' => '100', 'seller_sku' => 'NEW', 'initial_stock' => 4,
+            'prices' => ['agni' => 70000, 'gita' => 70000, 'tiktok' => 70000],
+            'variation_values' => [['name' => 'Color', 'value' => 'Blue']]];
+        $this->options[0]['image'] = ['image_id' => 'red-image'];
+        $state['agni_plan']['tier_before']['tiers'][0]['option_list'][0]['image'] = ['image_id' => 'red-image'];
+        $state['agni_plan']['mutations']['update_tier_variation']['tier_variation'][0]['option_list'][0]['image'] = ['image_id' => 'red-image'];
+        $state['agni_fingerprint'] = hash('sha256', json_encode($state['agni_plan'], JSON_THROW_ON_ERROR));
+        $state['agni_tier_retry_sequence'] = 2;
+        $state['agni_tier_image_correction'] = true;
+        $state['agni_image_id'] = 'blue-image';
+        DB::table('mobile_variant_runs')->where('id', $this->runId)->update(['phase' => 'agni_planning',
+            'state' => json_encode($state, JSON_THROW_ON_ERROR)]);
+        $planned = $this->step();
+        $this->assertSame('agni_mutating', $planned['phase'], json_encode($planned));
+        $this->assertSame('blue-image', $this->state()['agni_plan']['mutations']['update_tier_variation']['tier_variation'][0]['option_list'][1]['image']['image_id']);
+        $this->assertSame([], $this->posts);
     }
 
     public function test_busy_tier_retry_skips_tier_post_when_fresh_read_proves_the_option_is_already_present(): void

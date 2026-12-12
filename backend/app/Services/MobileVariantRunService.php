@@ -403,6 +403,10 @@ class MobileVariantRunService
                 $this->images->validateForDraft([$asset], $run->request_key);
                 $draft['images'][$channel] = $asset;
                 unset($state['plan']['accounts'][$account]['status'], $state['plan']['accounts'][$account]['reason']);
+                if ($channel === 'agni' && isset($state['agni_tier_retry_sequence'])
+                    && ($state['agni_plan']['image_id'] ?? null) === null) {
+                    $state['agni_tier_image_correction'] = true;
+                }
             } elseif ($field === 'sku_measurements') {
                 $allowed = array_flip($state['correction']['fields']);
                 abort_if(array_diff_key($allowed, $input) || array_diff_key($input, $allowed), 422, 'Field koreksi tidak sesuai.');
@@ -442,7 +446,30 @@ class MobileVariantRunService
         $account = match ($field) {
             'images.gita' => self::ACCOUNT_KEYS[1], 'images.tiktok', 'sku_measurements' => self::ACCOUNT_KEYS[2], default => self::ACCOUNT_KEYS[0],
         };
-        return $this->canCorrectAccount($run->id, $state, $account) ? $field : null;
+        $allowed = ($field === 'images.agni' && $this->canCorrectAgniTierImage($run, $state))
+            || $this->canCorrectAccount($run->id, $state, $account);
+        return $allowed ? $field : null;
+    }
+
+    private function canCorrectAgniTierImage(stdClass $run, array $state): bool
+    {
+        $sequence = $state['agni_tier_retry_sequence'] ?? null;
+        if ($run->operation !== 'add' || ! is_int($sequence) || $sequence < 2
+            || ! isset($run->stock_master_id, $state['agni_plan'], $state['source_pin'])
+            || ($state['agni_plan']['image_id'] ?? null) !== null || isset($state['agni_image_attempted_at'])
+            || DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') !== $run->id
+            || DB::table('marketplace_listings')->where('stock_master_id', $run->stock_master_id)->exists()) return false;
+        $stock = DB::table('stock_master')->where('id', $run->stock_master_id)->value('stock_qty');
+        if ($stock === null || (int) $stock !== ($state['agni_stock_qty'] ?? null)) return false;
+        $attempts = DB::table('mobile_variant_attempts')->where('run_id', $run->id)->orderBy('sequence')->get();
+        if ($attempts->count() !== $sequence - 1) return false;
+        foreach ($attempts as $i => $attempt) {
+            if ($attempt->account_key !== self::ACCOUNT_KEYS[0] || $attempt->mutation_kind !== 'update_tier_variation'
+                || $attempt->sequence !== $i + 1 || $attempt->outcome !== 'rejected'
+                || (json_decode($attempt->result ?? '{}', true)['reason'] ?? null)
+                    !== 'Shopee menolak update_tier_variation (kode product.error_busi, HTTP 200).') return false;
+        }
+        return true;
     }
 
     private function canCorrectAccount(string $runId, array $state, string $account): bool
@@ -1196,12 +1223,15 @@ class MobileVariantRunService
                 $identity = $this->revalidateAgniSource($gateway, $run, $state);
                 $plan = $gateway->prepare(self::ACCOUNT_KEYS[0], $draft + [
                     'stock' => $quantity, 'image_id' => $state['agni_image_id'] ?? null,
-                ], $identity);
+                ], $identity, true);
                 abort_if(isset($state['agni_repair_sequence']) && array_keys($plan['mutations']) !== ['add_model'],
                     409, 'Opsi varian Agni berubah. Periksa kembali produk sebelum mencoba lagi.');
                 $tierApplied = false;
                 if (isset($state['agni_tier_retry_sequence'])) {
-                    $unchanged = $this->sameAgniTierRetryPlan($state['agni_plan'], $plan);
+                    $unchanged = $this->sameAgniTierRetryPlan($state['agni_plan'], $plan)
+                        || (($state['agni_tier_image_correction'] ?? false) === true
+                            && is_string($state['agni_image_id'] ?? null)
+                            && $this->sameAgniTierImageCorrectionPlan($state['agni_plan'], $plan, $state['agni_image_id']));
                     $tierApplied = ! $unchanged && array_keys($plan['mutations']) === ['add_model']
                         && ($plan['mutations']['add_model'] ?? null) === ($state['agni_plan']['mutations']['add_model'] ?? null)
                         && ($gateway->verifyMutation(self::ACCOUNT_KEYS[0], $state['agni_plan'],
@@ -1220,6 +1250,14 @@ class MobileVariantRunService
                 throw $e;
             }
             $message = $e->getMessage();
+        } catch (MobileVariantCorrectionRequired $e) {
+            if ($e->fields === ['images.agni'] && ($this->canCorrectAgniTierImage($run, $state)
+                || $this->canCorrectAccount($run->id, $state, self::ACCOUNT_KEYS[0]))) {
+                $state['correction'] = ['field' => 'images.agni', 'resume' => 'agni_submitting'];
+                $message = $e->getMessage();
+            } else {
+                $message = 'Data varian Agni tidak dapat dipastikan. Periksa kembali produk dan varian.';
+            }
         } catch (DomainException|\RuntimeException|HttpClientException $e) {
             if ($e instanceof QueryException) {
                 throw $e;
@@ -1293,6 +1331,34 @@ class MobileVariantRunService
         sort($fresh['existing_model_ids'], SORT_STRING);
 
         return $old === $fresh;
+    }
+
+    private function sameAgniTierImageCorrectionPlan(array $old, array $fresh, string $imageId): bool
+    {
+        if (($old['image_id'] ?? null) !== null || ($fresh['image_id'] ?? null) !== $imageId
+            || ($fresh['image_tier'] ?? null) !== 0) return false;
+        $key = $old['tier_before']['tier_key'] ?? null;
+        $list = match ($key) {
+            'standardise_tier_variation' => 'variation_option_list',
+            'tier_variation' => 'option_list',
+            default => null,
+        };
+        $index = $old['mutations']['add_model']['model_list'][0]['tier_index'][0] ?? null;
+        if ($list === null || ! is_int($index) || $index < 0) return false;
+        $before = $old['mutations']['update_tier_variation'][$key][0][$list][$index] ?? null;
+        $after = $fresh['mutations']['update_tier_variation'][$key][0][$list][$index] ?? null;
+        if (! is_array($before) || ! is_array($after)) return false;
+        if ($key === 'standardise_tier_variation') {
+            if (isset($before['image_id']) || ($after['image_id'] ?? null) !== $imageId) return false;
+            unset($fresh['mutations']['update_tier_variation'][$key][0][$list][$index]['image_id']);
+        } else {
+            if (isset($before['image']) || ($after['image']['image_id'] ?? null) !== $imageId) return false;
+            unset($fresh['mutations']['update_tier_variation'][$key][0][$list][$index]['image']);
+        }
+        $fresh['image_id'] = null;
+        $fresh['image_tier'] = null;
+
+        return $this->sameAgniTierRetryPlan($old, $fresh);
     }
 
     private function retryableAgniRead(\Throwable $exception): bool
@@ -1597,6 +1663,8 @@ class MobileVariantRunService
             $field === 'seller_sku' => 'Periksa kembali SKU varian.',
             $field === 'variation_values' => 'Periksa kembali kombinasi variasi.',
             $field === 'sku_measurements' => 'Lengkapi ukuran paket untuk SKU TikTok baru.',
+            $field === 'images.agni' && ($state['message'] ?? null) === 'Foto opsi varian Shopee perlu diunggah.'
+                => 'Unggah foto untuk opsi warna baru Shopee Agni, lalu simpan koreksi.',
             $field !== null => 'Pilih kembali gambar varian untuk toko ini.',
             $canRetrySource => 'Pemeriksaan katalog Agni belum lengkap. Periksa ulang katalog Agni.',
             $canRetryBusyTier && $busyTierSequence > 2

@@ -130,7 +130,7 @@ class MobileVariantShopeeGateway
         ];
     }
 
-    public function prepare(string $accountKey, array $draft, array $identity): array
+    public function prepare(string $accountKey, array $draft, array $identity, bool $requireNewOptionImage = false): array
     {
         $channel = $this->channel($accountKey);
         $this->need(($identity['account_key'] ?? null) === $accountKey, 'Identitas akun Shopee tidak sesuai.');
@@ -170,6 +170,13 @@ class MobileVariantShopeeGateway
             $tier = $this->planTiers($product, $draft['variation_values'], $modelId, $image);
         } catch (DomainException $exception) {
             throw new MobileVariantCorrectionRequired(['variation_values'], $exception->getMessage());
+        }
+        if ($requireNewOptionImage && $accountKey === self::AGNI && $action === 'add' && $image === null
+            && $tier['indexes'][0] === count($product['tiers'][0][
+            $product['tier_key'] === 'standardise_tier_variation' ? 'variation_option_list' : 'option_list'])
+            && collect($product['tiers'][0][$product['tier_key'] === 'standardise_tier_variation'
+                ? 'variation_option_list' : 'option_list'])->every(fn ($option, $index) => $this->optionImage($product, 0, $index) !== null)) {
+            throw new MobileVariantCorrectionRequired(['images.'.$channel], 'Foto opsi varian Shopee perlu diunggah.');
         }
         $price = $draft['prices'][$channel] ?? $draft['prices']['agni'] ?? null;
         $this->need(is_int($price) && $price > 0, 'Harga Shopee tidak valid.');

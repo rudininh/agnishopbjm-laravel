@@ -38,6 +38,7 @@ class MobileVariantAgniPlanTest extends TestCase
     private bool $readUnavailable = false;
 
     private bool $twoTiers = false;
+    private bool $existingColorHasImage = false;
 
     protected function setUp(): void
     {
@@ -101,7 +102,8 @@ class MobileVariantAgniPlanTest extends TestCase
                 ]]],
                 'get_model_list' => [
                     'tier_variation' => [
-                        ['name' => 'Color', 'option_list' => [['option' => $this->existingOption]]],
+                        ['name' => 'Color', 'option_list' => [['option' => $this->existingOption]
+                            + ($this->existingColorHasImage ? ['image' => ['image_id' => 'red-image']] : [])]],
                         ...($this->twoTiers ? [['name' => 'Size', 'option_list' => [['option' => 'S']]]] : []),
                     ],
                     'model' => [[
@@ -147,6 +149,20 @@ class MobileVariantAgniPlanTest extends TestCase
         $this->assertDatabaseHas('mobile_variant_attempts', [
             'run_id' => $id, 'account_key' => self::AGNI, 'mutation_kind' => 'upload_image', 'outcome' => 'verified',
         ]);
+    }
+
+    public function test_staged_photo_on_all_photo_product_passes_pre_stock_check_then_uploads(): void
+    {
+        $this->existingColorHasImage = true;
+        $requestKey = (string) Str::uuid();
+        $asset = app(MobileVariantImages::class)->store(
+            UploadedFile::fake()->image('pelangi.png', 300, 300), $requestKey,
+        );
+        $id = $this->recordStock(['request_key' => $requestKey, 'images' => ['agni' => $asset['asset_id']]]);
+        $service = app(MobileVariantRunService::class);
+        $this->assertSame('agni_planning', $service->step($id)['phase']);
+        $this->assertSame('agni_mutating', $service->step($id)['phase']);
+        $this->assertSame('agni-image-123', $this->state($id)['agni_plan']['image_id']);
     }
 
     public function test_expired_agni_token_during_planning_explains_why_continue_did_not_advance(): void

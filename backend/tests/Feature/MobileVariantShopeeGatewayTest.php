@@ -290,6 +290,22 @@ class MobileVariantShopeeGatewayTest extends TestCase
         $this->assertFalse($gateway->verify('shopee-agnishopbjm', $plan)['verified']);
     }
 
+    public function test_new_option_requires_photo_when_every_existing_color_has_photo(): void
+    {
+        $this->changeReadback = function (&$tiers): void {
+            $tiers[0]['variation_option_list'][0]['image_id'] = 'red-image';
+        };
+        $draft = $this->draft();
+        unset($draft['image_id']);
+        try {
+            $this->gateway('standard')->prepare('shopee-agnishopbjm', $draft, $this->identity(), true);
+            $this->fail('New color without a photo was accepted');
+        } catch (\App\Services\MobileVariantCorrectionRequired $e) {
+            $this->assertSame(['images.agni'], $e->fields);
+        }
+        $this->assertSame(0, $this->attempts);
+    }
+
     public function test_edit_pins_model_and_keeps_price_and_stock_independent(): void
     {
         $gateway = $this->gateway();
