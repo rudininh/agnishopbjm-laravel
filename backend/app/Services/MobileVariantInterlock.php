@@ -22,13 +22,14 @@ class MobileVariantInterlock
 
     public static function assertLegacyStartAvailable(string $source): void
     {
-        abort_if(self::lockSource($source)->run_id !== null, 409, self::BUSY);
+        $guard = self::lockSource($source);
+        abort_if($guard->run_id !== null || $guard->delete_run_id !== null, 409, self::BUSY);
     }
 
     public static function assertSourceAvailable(string $product): void
     {
         if (DB::table('mobile_variant_guards')->where('source_product_id', MobileVariantInput::canonicalDecimalId($product))
-            ->whereNotNull('run_id')->exists()) {
+            ->where(fn ($query) => $query->whereNotNull('run_id')->orWhereNotNull('delete_run_id'))->exists()) {
             throw new ConflictHttpException(self::BUSY);
         }
     }
@@ -171,6 +172,16 @@ class MobileVariantInterlock
             ->where('s.account_key', MobileVariantRunService::ACCOUNT_KEYS[0])
             ->where('t.account_key', $account)->where('t.remote_product_id', $product);
         if ($mapped->exists()) {
+            throw new ConflictHttpException(self::BUSY);
+        }
+
+        $deleting = DB::table('mobile_variant_guards as g')
+            ->join('marketplace_listings as s', 's.remote_product_id', '=', 'g.source_product_id')
+            ->join('marketplace_listings as t', 't.stock_master_id', '=', 's.stock_master_id')
+            ->whereNotNull('g.delete_run_id')
+            ->where('s.account_key', MobileVariantRunService::ACCOUNT_KEYS[0])
+            ->where('t.account_key', $account)->where('t.remote_product_id', $product);
+        if ($deleting->exists()) {
             throw new ConflictHttpException(self::BUSY);
         }
     }

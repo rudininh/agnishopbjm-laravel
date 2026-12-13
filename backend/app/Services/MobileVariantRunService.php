@@ -46,7 +46,7 @@ class MobileVariantRunService
                     return $this->replay($existing, $hash);
                 }
 
-                abort_if($lockedGuard->run_id !== null, 409, 'Produk ini masih memiliki proses varian aktif.');
+                abort_if($lockedGuard->run_id !== null || $lockedGuard->delete_run_id !== null, 409, 'Produk ini masih memiliki proses varian aktif.');
                 $releaseAdmission = MobileVariantInterlock::claimSources([$productId], shared: true);
                 try {
                     StockHubTiktokVariantInterlock::assertAdditionAvailable($productId);

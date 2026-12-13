@@ -9,6 +9,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class OrphanVariantGatewayTest extends TestCase
@@ -89,6 +90,31 @@ class OrphanVariantGatewayTest extends TestCase
             && str_contains($r->url(), 'shop_id=22'));
         $this->expectException(\RuntimeException::class);
         $gateway->delete('shopee-gitacollectionbjm', $s, ['201', '202']);
+    }
+
+    public function test_orphan_delete_does_not_touch_a_product_owned_by_mobile_deletion(): void
+    {
+        $this->remote();
+        $gateway = app(OrphanVariantGateway::class);
+        $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', '20');
+        $runId = (string) Str::uuid();
+        DB::table('mobile_variant_deletion_runs')->insert([
+            'id' => $runId, 'request_key' => (string) Str::uuid(),
+            'source_product_id' => '10', 'source_variant_id' => '101',
+            'status' => 'running', 'phase' => 'gita', 'state' => '{}',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('mobile_variant_guards')->insert([
+            'source_product_id' => '10', 'delete_run_id' => $runId,
+        ]);
+
+        try {
+            $gateway->delete('shopee-gitacollectionbjm', $snapshot, ['202']);
+            $this->fail('Orphan cleanup was admitted during mobile deletion.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+            Http::assertNotSent(fn ($request) => str_contains($request->url(), 'delete_model'));
+        }
     }
 
     public function test_missing_model_field_and_incomplete_pagination_are_rejected(): void

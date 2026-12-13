@@ -51,12 +51,12 @@ MobileVariantDeletionRunService::source(string $productId): ?array;
 
 **Files:**
 - Create: `backend/database/migrations/2026_12_13_000001_create_mobile_variant_deletion_tables.php`
-- Modify: `backend/app/Services/MobileVariantInterlock.php`, `backend/app/Services/MobileVariantRunService.php`, `backend/app/Services/OrphanVariantCleanupService.php`, `backend/app/Http/Controllers/MobileProductController.php`
-- Test: `backend/tests/Feature/MobileVariantDeletionAdmissionTest.php`
+- Modify: `backend/app/Services/MobileVariantInterlock.php`, `backend/app/Services/MobileVariantRunService.php`, `backend/app/Services/OrphanVariantGateway.php`, `backend/app/Http/Controllers/MobileProductController.php`
+- Test: `backend/tests/Feature/MobileVariantDeletionAdmissionTest.php`, `backend/tests/Feature/MobileAgniCatalogTest.php`, `backend/tests/Feature/OrphanVariantGatewayTest.php`
 
 **Interfaces:** Consumes `MobileVariantInterlock::lockSource()` and `claimSources()`. Produces `mobile_variant_deletion_runs`, `mobile_variant_deletion_attempts`, and nullable `mobile_variant_guards.delete_run_id`.
 
-- [ ] **Step 1: Write failing admission tests.** Cover a deletion guard blocking add/edit draft, a legacy Shopee model write, TikTok target edit, mobile price write, and orphan cleanup; prove an unrelated source remains available. Use migrated SQLite fixtures, `Http::preventStrayRequests()`, and assert no marketplace POST.
+- [x] **Step 1: Write failing admission tests.** Cover a deletion guard blocking add/edit draft, a legacy Shopee model write, TikTok target edit, mobile price write, and orphan cleanup; prove an unrelated source remains available. Use migrated SQLite fixtures, `Http::preventStrayRequests()`, and assert no marketplace POST.
 
 ```php
 DB::table('mobile_variant_guards')->insert(['source_product_id' => '100', 'delete_run_id' => $deleteRun]);
@@ -64,8 +64,8 @@ $this->postJson('/api/mobile/variant-runs', $addDraft)->assertConflict();
 MobileVariantInterlock::assertSourceAvailable('101');
 ```
 
-- [ ] **Step 2: Run red.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter MobileVariantDeletionAdmissionTest` must fail because the deletion tables/guard are absent.
-- [ ] **Step 3: Add migration and interlock.** Keep the existing `run_id` FK intact. Add a nullable FK to deletion runs, unique `request_key`, a JSON state and timestamps, and unique `(run_id, account_key)` attempts with `attempted_at`, `outcome`, and safe result. Under the same source row lock, reject either occupied guard. Extend source and target availability checks so legacy and add/edit writes recognize a deletion owner; mobile price writes and orphan cleanup check that owner before their own writes. Preserve PostgreSQL advisory-lock ownership and SQLite file-lock behavior.
+- [x] **Step 2: Run red.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter MobileVariantDeletionAdmissionTest` must fail because the deletion tables/guard are absent.
+- [x] **Step 3: Add migration and interlock.** Keep the existing `run_id` FK intact. Add a nullable FK to deletion runs, unique `request_key`, a JSON state and timestamps, and unique `(run_id, account_key)` attempts with `attempted_at`, `outcome`, and safe result. Under the same source row lock, reject either occupied guard. Extend source and target availability checks so legacy and add/edit writes recognize a deletion owner; mobile price writes and orphan cleanup check that owner before their own writes. Preserve PostgreSQL advisory-lock ownership and SQLite file-lock behavior.
 
 ```php
 if ($guard->run_id !== null || $guard->delete_run_id !== null) {
@@ -73,8 +73,8 @@ if ($guard->run_id !== null || $guard->delete_run_id !== null) {
 }
 ```
 
-- [ ] **Step 4: Run green and existing interlock suites.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter 'MobileVariantDeletionAdmissionTest|MobileVariantLegacyInterlockTest|MobileVariantDraftTest|MobileStockMasterApiTest'` must pass.
-- [ ] **Step 5: Commit.** `git add backend/database/migrations backend/app/Services/MobileVariantInterlock.php backend/app/Services/MobileVariantRunService.php backend/app/Services/OrphanVariantCleanupService.php backend/app/Http/Controllers/MobileProductController.php backend/tests/Feature/MobileVariantDeletionAdmissionTest.php`; `git commit -m "feat(mobile): reserve deletion runs against variant writes"`.
+- [x] **Step 4: Run green and existing interlock suites.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter 'MobileVariantDeletionAdmissionTest|MobileVariantLegacyInterlockTest|MobileVariantDraftTest|MobileStockMasterApiTest'` must pass.
+- [x] **Step 5: Commit.** `git add backend/database/migrations backend/app/Services/MobileVariantInterlock.php backend/app/Services/MobileVariantRunService.php backend/app/Services/OrphanVariantGateway.php backend/app/Http/Controllers/MobileProductController.php backend/tests/Feature/MobileVariantDeletionAdmissionTest.php backend/tests/Feature/MobileAgniCatalogTest.php backend/tests/Feature/OrphanVariantGatewayTest.php`; `git commit -m "feat(mobile): reserve deletion runs against variant writes"`.
 
 ### Task 2: Fresh account snapshots and safe deletion plans
 
@@ -95,7 +95,7 @@ $this->assertSame('shopee-agnishopbjm', $plan['order'][2]);
 ```
 
 - [ ] **Step 2: Run red.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter 'MobileVariantDeletionGatewayTest|MobileVariantDeletionIdentityTest'` must fail on missing classes.
-- [ ] **Step 3: Implement minimal fresh read, classifier, and dispatch.** Reuse account-bound catalog scans and `OrphanVariantGateway` signed product detail by exposing a bounded account-product read. Add an explicit Agni `delete_model` path with the signed Agni shop; keep the existing orphan target restrictions intact. For Gita and TikTok reuse verified target deletion paths. A definite API refusal throws `MobileVariantDeletionRejected` with a safe reason; transport loss or malformed response stays uncertain. Do not infer a deletion target from a text SKU alone; require one Stock Master owner and matching remote ID from its listing, or classify a destination as absent only after a complete account scan with no conflicting candidate. Normalize IDs as strings. Fingerprint all survivor fields that a TikTok delete payload would resend. Reject the last variant in every existing product before creating any mutation plan.
+- [ ] **Step 3: Implement minimal fresh read, classifier, and dispatch.** Reuse account-bound catalog scans and `OrphanVariantGateway` signed product detail by exposing a bounded account-product read. Add an explicit Agni `delete_model` path with the signed Agni shop; keep the existing orphan target restrictions intact. For Gita and TikTok reuse verified target deletion paths, passing the deletion run ID so the gateway accepts its own guard while still rejecting every other owner. A definite API refusal throws `MobileVariantDeletionRejected` with a safe reason; transport loss or malformed response stays uncertain. Do not infer a deletion target from a text SKU alone; require one Stock Master owner and matching remote ID from its listing, or classify a destination as absent only after a complete account scan with no conflicting candidate. Normalize IDs as strings. Fingerprint all survivor fields that a TikTok delete payload would resend. Reject the last variant in every existing product before creating any mutation plan.
 
 ```php
 if ($targetId !== null && count($snapshot['variants']) <= 1) {
