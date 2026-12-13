@@ -28,8 +28,19 @@ class MobileVariantInterlock
 
     public static function assertSourceAvailable(string $product): void
     {
-        if (DB::table('mobile_variant_guards')->where('source_product_id', MobileVariantInput::canonicalDecimalId($product))
-            ->where(fn ($query) => $query->whereNotNull('run_id')->orWhereNotNull('delete_run_id'))->exists()) {
+        $guard = DB::table('mobile_variant_guards')->where('source_product_id', MobileVariantInput::canonicalDecimalId($product))
+            ->first(['run_id', 'delete_run_id']);
+        if ($guard !== null && ($guard->run_id !== null
+            || $guard->delete_run_id !== null)) {
+            throw new ConflictHttpException(self::BUSY);
+        }
+    }
+
+    public static function assertDeletionOwner(string $product, string $runId): void
+    {
+        $guard = DB::table('mobile_variant_guards')->where('source_product_id', MobileVariantInput::canonicalDecimalId($product))
+            ->first(['run_id', 'delete_run_id']);
+        if ($guard === null || $guard->run_id !== null || $guard->delete_run_id !== $runId) {
             throw new ConflictHttpException(self::BUSY);
         }
     }

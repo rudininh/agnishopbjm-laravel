@@ -78,9 +78,21 @@ class OrphanVariantGateway
         ];
     }
 
-    public function delete(string $accountKey, array $snapshot, array $targetIds): array
+    public function accountProduct(string $accountKey, string $productId): array
     {
-        MobileVariantInterlock::assertSourceAvailable((string) ($snapshot['source_product_id'] ?? ''));
+        if (! in_array($accountKey, MobileVariantRunService::ACCOUNT_KEYS, true)) {
+            throw new RuntimeException('Akun varian tidak didukung.');
+        }
+        return $this->product($accountKey, $productId);
+    }
+
+    public function delete(string $accountKey, array $snapshot, array $targetIds, ?string $deletionRunId = null): array
+    {
+        if ($deletionRunId === null) {
+            MobileVariantInterlock::assertSourceAvailable((string) ($snapshot['source_product_id'] ?? ''));
+        } else {
+            MobileVariantInterlock::assertDeletionOwner((string) ($snapshot['source_product_id'] ?? ''), $deletionRunId);
+        }
         if ($accountKey === StockHubTiktokProductGateway::TARGET) StockHubTiktokVariantInterlock::assertRepairAvailable(null, (string) $snapshot['target_product_id']);
         $this->target($accountKey);
         if ($snapshot['account_key'] !== $accountKey || ! $targetIds) throw new RuntimeException('Akun atau pilihan target tidak sesuai.');
@@ -90,14 +102,30 @@ class OrphanVariantGateway
         }
         if ($accountKey === 'tiktok-agnishopbjm') {
             $payload = $this->builder->deleteSkuIds($snapshot['target_detail'], $targetIds);
-            $this->call($accountKey, 'POST', '/product/202509/products/'.$snapshot['target_product_id'].'/partial_edit', [], $payload);
+            $this->call($accountKey, 'POST', '/product/202509/products/'.$snapshot['target_product_id'].'/partial_edit', [], $payload, true);
         } else {
             if (count($targetIds) !== 1) throw new RuntimeException('Shopee harus diverifikasi per varian.');
             $this->call($accountKey, 'POST', '/api/v2/product/delete_model', [], [
                 'item_id' => (int) $snapshot['target_product_id'], 'model_id' => (int) $targetIds[0],
-            ]);
+            ], true);
         }
         return ['accepted' => true];
+    }
+
+    public function deleteAgni(string $productId, array $snapshot, string $variantId, string $deletionRunId): void
+    {
+        MobileVariantInterlock::assertDeletionOwner($productId, $deletionRunId);
+        $shop = $this->context('shopee-agnishopbjm')['shop_id'];
+        $ids = array_column($snapshot['variants'] ?? [], 'id');
+        if (! ctype_digit($productId) || ! ctype_digit($variantId) || $variantId === '0'
+            || ($snapshot['complete'] ?? false) !== true || ($snapshot['shop_id'] ?? null) !== $shop
+            || count($ids) < 2 || count(array_unique($ids)) !== count($ids)
+            || ! in_array($variantId, $ids, true)) {
+            throw new RuntimeException('Varian Agni tidak dapat dihapus dari snapshot ini.');
+        }
+        $this->call('shopee-agnishopbjm', 'POST', '/api/v2/product/delete_model', [], [
+            'item_id' => (int) $productId, 'model_id' => (int) $variantId,
+        ], true);
     }
 
     public function reconcileVerified(string $accountKey, array $before, array $after, array $targetIds): void
@@ -227,12 +255,12 @@ class OrphanVariantGateway
         return $this->contexts[$accountKey] = ['config' => $config, 'token' => $token->access_token, 'shop_id' => $id, 'cipher' => $cipher];
     }
 
-    private function call(string $accountKey, string $method, string $path, array $query = [], ?array $body = null): array
+    private function call(string $accountKey, string $method, string $path, array $query = [], ?array $body = null, bool $deletion = false): array
     {
-        return $this->request($this->context($accountKey), str_starts_with($accountKey, 'shopee-'), $method, $path, $query, $body);
+        return $this->request($this->context($accountKey), str_starts_with($accountKey, 'shopee-'), $method, $path, $query, $body, $deletion);
     }
 
-    private function request(array $context, bool $shopee, string $method, string $path, array $query = [], ?array $body = null): array
+    private function request(array $context, bool $shopee, string $method, string $path, array $query = [], ?array $body = null, bool $deletion = false): array
     {
         $config = $context['config'];
         $timestamp = time();
@@ -256,11 +284,18 @@ class OrphanVariantGateway
             $url = rtrim($host, '/').$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986);
             $response = $method === 'GET' ? $request->get($url) : $request->withBody(json_encode($body ?? [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 'application/json')->post($url);
             $json = json_decode($response->body(), true, 512, JSON_BIGINT_AS_STRING);
+            if ($deletion && $response->successful() && is_array($json)
+                && ($shopee ? (is_string($json['error'] ?? null) && $json['error'] !== '')
+                    : (isset($json['code']) && (string) $json['code'] !== '0'))) {
+                throw new MobileVariantDeletionRejected('Marketplace menolak penghapusan varian.');
+            }
             $ok = $response->successful() && is_array($json) && ($shopee
                 ? array_key_exists('error', $json) && $json['error'] === ''
                 : isset($json['code']) && (string) $json['code'] === '0');
             if (! $ok || ! is_array($json[$shopee ? 'response' : 'data'] ?? null)) throw new RuntimeException('invalid_response');
             return $json[$shopee ? 'response' : 'data'];
+        } catch (MobileVariantDeletionRejected $exception) {
+            throw $exception;
         } catch (\Throwable) {
             // Never expose a client exception: its URL contains signed credentials.
             throw new RuntimeException('Marketplace gagal atau respons tidak lengkap. Segarkan token/katalog dan periksa kembali.');

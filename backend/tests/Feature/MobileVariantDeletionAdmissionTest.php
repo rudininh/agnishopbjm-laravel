@@ -96,6 +96,19 @@ class MobileVariantDeletionAdmissionTest extends TestCase
         }
     }
 
+    public function test_only_the_owning_deletion_run_can_pass_its_source_guard(): void
+    {
+        $runId = $this->reserveDeletion();
+
+        MobileVariantInterlock::assertDeletionOwner('100', $runId);
+        try {
+            MobileVariantInterlock::assertDeletionOwner('100', (string) Str::uuid());
+            $this->fail('Another deletion run passed the source guard.');
+        } catch (HttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+    }
+
     public function test_active_deletion_blocks_a_linked_gita_target_write(): void
     {
         $this->reserveDeletion();
@@ -125,7 +138,7 @@ class MobileVariantDeletionAdmissionTest extends TestCase
         }
     }
 
-    private function reserveDeletion(): void
+    private function reserveDeletion(): string
     {
         $runId = (string) Str::uuid();
         DB::table('mobile_variant_deletion_runs')->insert([
@@ -137,5 +150,6 @@ class MobileVariantDeletionAdmissionTest extends TestCase
         DB::table('mobile_variant_guards')->insert([
             'source_product_id' => '100', 'delete_run_id' => $runId,
         ]);
+        return $runId;
     }
 }

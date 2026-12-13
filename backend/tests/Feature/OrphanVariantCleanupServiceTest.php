@@ -180,7 +180,7 @@ class CleanupFakeGateway extends OrphanVariantGateway
             'target_product_id' => $productId, 'source_complete' => true, 'target_complete' => true,
             'source_variants' => $this->source, 'target_variants' => $this->variants, 'mapping_conflicts' => false, 'target_detail' => []];
     }
-    public function delete(string $accountKey, array $snapshot, array $targetIds): array
+    public function delete(string $accountKey, array $snapshot, array $targetIds, ?string $deletionRunId = null): array
     {
         $this->writes++;
         if ($this->apply) $this->variants = array_values(array_filter($this->variants, fn ($v) => ! in_array($v['id'], $targetIds, true)));

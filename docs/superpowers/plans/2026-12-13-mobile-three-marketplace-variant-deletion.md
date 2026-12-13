@@ -34,9 +34,9 @@
 Interfaces used across tasks:
 
 ```php
-MobileVariantDeletionGateway::snapshot(string $accountKey, string $productId): array;
-MobileVariantDeletionGateway::delete(string $accountKey, array $snapshot, string $variantId): void;
-MobileVariantDeletionIdentity::prepare(array $source, array $gita, array $tiktok, array $owner): array;
+MobileVariantDeletionGateway::snapshot(string $accountKey, string $sourceProductId): array;
+MobileVariantDeletionGateway::delete(string $accountKey, array $snapshot, string $variantId, string $runId): void;
+MobileVariantDeletionIdentity::prepare(string $sourceVariantId, array $source, array $gita, array $tiktok, array $owner): array;
 MobileVariantDeletionIdentity::verifyAbsent(array $before, array $after, string $variantId): bool;
 MobileVariantDeletionReconciler::markVerified(string $accountKey, string $productId, string $variantId, int $stockMasterId): void;
 MobileVariantDeletionRunService::start(array $input): array;
@@ -80,12 +80,12 @@ if ($guard->run_id !== null || $guard->delete_run_id !== null) {
 
 **Files:**
 - Create: `backend/app/Services/MobileVariantDeletionIdentity.php`, `backend/app/Services/MobileVariantDeletionGateway.php`, `backend/app/Services/MobileVariantDeletionRejected.php`
-- Modify: `backend/app/Services/OrphanVariantGateway.php`
-- Test: `backend/tests/Feature/MobileVariantDeletionGatewayTest.php`, `backend/tests/Feature/MobileVariantDeletionIdentityTest.php`
+- Modify: `backend/app/Services/OrphanVariantGateway.php`, `backend/app/Services/MobileVariantInterlock.php`
+- Test: `backend/tests/Feature/MobileVariantDeletionGatewayTest.php`, `backend/tests/Feature/MobileVariantDeletionIdentityTest.php`, `backend/tests/Feature/OrphanVariantGatewayTest.php`, `backend/tests/Feature/OrphanVariantCleanupServiceTest.php`, `backend/tests/Feature/MobileVariantDeletionAdmissionTest.php`
 
 **Interfaces:** Produces the `snapshot`, `delete`, `prepare`, and `verifyAbsent` methods above. Snapshot contract is `{account_key, shop_id, product_id, complete, variants, detail}` with string IDs and ordered survivor data. `prepare` returns fixed-account pins and a SHA-256 revision; a remote item absent after a complete scan has `product_id: null`.
 
-- [ ] **Step 1: Write failing snapshot and dispatch tests.** Fake signed Shopee and TikTok GETs/POSTs. Test source variant ID, exact active listing owner, target variant ID, account identity, a truly absent destination, duplicate SKU/variation, incomplete pagination, review/live TikTok disagreement, last-variant blocking, Shopee account-bound `delete_model`, and TikTok partial edit preserving every survivor.
+- [x] **Step 1: Write failing snapshot and dispatch tests.** Fake signed Shopee and TikTok GETs/POSTs. Test source and target pins, last-variant blocking, foreign SKU ownership, changed survivor, mismatched detail read, absent destination, signed Shopee account dispatch, and explicit refusal. Existing Shopee/TikTok gateway and orphan suites cover incomplete pagination, review/live disagreement, and survivor payload.
 
 ```php
 $plan = app(MobileVariantDeletionIdentity::class)->prepare($agni, $gita, $tiktok, $owner);
@@ -94,8 +94,8 @@ $this->assertSame('tiktok-agnishopbjm', $plan['order'][1]);
 $this->assertSame('shopee-agnishopbjm', $plan['order'][2]);
 ```
 
-- [ ] **Step 2: Run red.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter 'MobileVariantDeletionGatewayTest|MobileVariantDeletionIdentityTest'` must fail on missing classes.
-- [ ] **Step 3: Implement minimal fresh read, classifier, and dispatch.** Reuse account-bound catalog scans and `OrphanVariantGateway` signed product detail by exposing a bounded account-product read. Add an explicit Agni `delete_model` path with the signed Agni shop; keep the existing orphan target restrictions intact. For Gita and TikTok reuse verified target deletion paths, passing the deletion run ID so the gateway accepts its own guard while still rejecting every other owner. A definite API refusal throws `MobileVariantDeletionRejected` with a safe reason; transport loss or malformed response stays uncertain. Do not infer a deletion target from a text SKU alone; require one Stock Master owner and matching remote ID from its listing, or classify a destination as absent only after a complete account scan with no conflicting candidate. Normalize IDs as strings. Fingerprint all survivor fields that a TikTok delete payload would resend. Reject the last variant in every existing product before creating any mutation plan.
+- [x] **Step 2: Run red.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter 'MobileVariantDeletionGatewayTest|MobileVariantDeletionIdentityTest'` must fail on missing classes.
+- [x] **Step 3: Implement minimal fresh read, classifier, and dispatch.** Reuse account-bound catalog scans and `OrphanVariantGateway` signed product detail by exposing a bounded account-product read. Add an explicit Agni `delete_model` path with the signed Agni shop; keep the existing orphan target restrictions intact. For Gita and TikTok reuse verified target deletion paths, passing the deletion run ID so the gateway accepts its own guard while still rejecting every other owner. A definite API refusal throws `MobileVariantDeletionRejected` with a safe reason; transport loss or malformed response stays uncertain. Do not infer a deletion target from a text SKU alone; require one Stock Master owner and matching remote ID from its listing, or classify a destination as absent only after a complete account scan with no conflicting candidate. Normalize IDs as strings. Fingerprint all survivor fields that a TikTok delete payload would resend. Reject the last variant in every existing product before creating any mutation plan.
 
 ```php
 if ($targetId !== null && count($snapshot['variants']) <= 1) {
@@ -103,8 +103,8 @@ if ($targetId !== null && count($snapshot['variants']) <= 1) {
 }
 ```
 
-- [ ] **Step 4: Run green and orphan/mobile gateway regressions.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter 'MobileVariantDeletionGatewayTest|MobileVariantDeletionIdentityTest|OrphanVariantGatewayTest|MobileVariantTiktokGatewayTest|MobileVariantShopeeGatewayTest'` must pass.
-- [ ] **Step 5: Commit.** `git add backend/app/Services/MobileVariantDeletionIdentity.php backend/app/Services/MobileVariantDeletionGateway.php backend/app/Services/MobileVariantDeletionRejected.php backend/app/Services/OrphanVariantGateway.php backend/tests/Feature/MobileVariantDeletionGatewayTest.php backend/tests/Feature/MobileVariantDeletionIdentityTest.php`; `git commit -m "feat(mobile): prove three-store deletion identities"`.
+- [x] **Step 4: Run green and orphan/mobile gateway regressions.** `cd backend; php vendor/phpunit/phpunit/phpunit --filter 'MobileVariantDeletionGatewayTest|MobileVariantDeletionIdentityTest|OrphanVariantGatewayTest|MobileVariantTiktokGatewayTest|MobileVariantShopeeGatewayTest'` must pass.
+- [x] **Step 5: Commit.** `git add backend/app/Services/MobileVariantDeletionIdentity.php backend/app/Services/MobileVariantDeletionGateway.php backend/app/Services/MobileVariantDeletionRejected.php backend/app/Services/MobileVariantInterlock.php backend/app/Services/OrphanVariantGateway.php backend/tests/Feature/MobileVariantDeletionGatewayTest.php backend/tests/Feature/MobileVariantDeletionIdentityTest.php backend/tests/Feature/OrphanVariantGatewayTest.php backend/tests/Feature/OrphanVariantCleanupServiceTest.php backend/tests/Feature/MobileVariantDeletionAdmissionTest.php`; `git commit -m "feat(mobile): prove three-store deletion identities"`.
 
 ### Task 3: Durable dispatch, remote verification, and local reconciliation
 
