@@ -760,6 +760,7 @@ class MobileVariantRunService
                 $lease->renew();
                 return $finish($state, 'skipped', $identity['reason']);
             }
+            MobileVariantInterlock::assertDeletionTargetAvailable($account, $identity['product_id'], $identity['shop_id']);
             if ($tiktok && $identity['action'] === 'edit' && ! empty($snapshot['addition_contract']['invalid_fields'])) {
                 $lease->renew();
                 return $finish($state, 'blocked', 'Ukuran paket SKU TikTok lama belum lengkap. Periksa ukuran di Seller Center.');
@@ -925,6 +926,7 @@ class MobileVariantRunService
         } else {
             $result = $attempts->dispatch($run->id, $account, 'partial_edit', $sequence,
                 function () use ($run, $state, $plan, $gateway, $lease, $claim, &$coordinationLost) {
+                    MobileVariantInterlock::assertDeletionTargetAvailable(self::ACCOUNT_KEYS[2], $plan['product_id'], $plan['shop_id']);
                     $send = $gateway->prepareSubmission($plan);
                     try {
                         $lease->renew();
@@ -1135,6 +1137,7 @@ class MobileVariantRunService
             : $attempts->dispatch($run->id, $account, $kind, $sequence,
                 function () use ($gateway, $account, $plan, $kind, $lease, $claim, $run, $state, $gita, &$coordinationLost, &$retryableRead, &$retryableReadException) {
                     try {
+                        if ($gita) MobileVariantInterlock::assertDeletionTargetAvailable($account, $plan['product_id'], $plan['shop_id']);
                         $send = $gateway->prepareSubmission($account, [...$plan, 'kind' => $kind]);
                     } catch (\Throwable $e) {
                         $retryableRead = ! $gita && $this->retryableAgniRead($e);

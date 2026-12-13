@@ -239,12 +239,10 @@ class MarketplaceApiService
         }
 
         try {
-            $response = $this->shopeeSignedPost(
-                '/api/v2/product/update_model',
-                (int) $token->shop_id,
-                (string) $token->access_token,
-                $body,
-            );
+            $response = MobileVariantInterlock::duringShopeeWrite((string) $token->shop_id, $itemId,
+                fn (?\Closure $verify) => $this->shopeeSignedPost(
+                    '/api/v2/product/update_model', (int) $token->shop_id, (string) $token->access_token, $body, $verify,
+                ));
         } catch (ConnectionException) {
             return $this->catalogResult(false, 'Koneksi ke Shopee gagal.', [
                 'item_id' => $itemId,
@@ -1205,7 +1203,7 @@ class MarketplaceApiService
         return [...$data, '_http_status' => $response->status()];
     }
 
-    private function shopeeSignedPost(string $path, int $shopId, string $accessToken, array $body = []): array
+    private function shopeeSignedPost(string $path, int $shopId, string $accessToken, array $body = [], ?\Closure $verify = null): array
     {
         $config = config('shopee');
         $timestamp = time();
@@ -1217,6 +1215,7 @@ class MarketplaceApiService
             'sign' => $this->generateShopeeApiSign((int) $config['partner_id'], (string) $config['partner_key'], $path, $timestamp, $accessToken, $shopId),
         ];
 
+        $verify?->__invoke();
         $response = Http::timeout(60)
             ->acceptJson()
             ->post($config['host'].$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986), $body);

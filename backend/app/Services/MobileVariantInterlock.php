@@ -165,8 +165,33 @@ class MobileVariantInterlock
         return $postgres && $connection->transactionLevel() === 0 ? $connection->transaction($operation, 1) : $operation();
     }
 
-    public static function assertTargetAvailable(string $account, string $product, ?string $shop = null): void
+    public static function deletionTargetReserved(string $account, string $product, ?string $shop = null, ?string $exceptRun = null): bool
     {
+        if (! ctype_digit($product)) return false;
+        $product = MobileVariantInput::canonicalDecimalId($product);
+        $path = 'r.state->plan->pins->'.$account;
+        $pinned = DB::table('mobile_variant_guards as g')
+            ->join('mobile_variant_deletion_runs as r', 'r.id', '=', 'g.delete_run_id')
+            ->where(fn ($q) => $q->where($path.'->product_id', $product)
+                ->orWhere(fn ($q) => $q->whereNull($path.'->product_id')->where($path.'->listed_product_id', $product)));
+        if ($shop !== null) $pinned->where($path.'->shop_id', $shop);
+        if ($exceptRun !== null) $pinned->where('r.id', '<>', $exceptRun);
+
+        return $pinned->exists();
+    }
+
+    public static function assertDeletionTargetAvailable(string $account, string $product, ?string $shop = null): void
+    {
+        if (self::deletionTargetReserved($account, $product, $shop)) {
+            throw new ConflictHttpException(self::BUSY);
+        }
+    }
+
+    public static function assertTargetAvailable(string $account, string $product, ?string $shop = null, ?string $exceptDeletionRun = null): void
+    {
+        if (self::deletionTargetReserved($account, $product, $shop, $exceptDeletionRun)) {
+            throw new ConflictHttpException(self::BUSY);
+        }
         $active = DB::table('mobile_variant_guards as g')->join('mobile_variant_runs as r', 'r.id', '=', 'g.run_id');
         $path = 'r.state->plan->accounts->'.$account;
         $pinned = (clone $active)->where($path.'->product_id', $product);
@@ -177,6 +202,11 @@ class MobileVariantInterlock
             throw new ConflictHttpException(self::BUSY);
         }
 
+        if ($shop !== null && str_starts_with($account, 'shopee-') && ! DB::table('shopee_tokens')
+            ->where('account_key', $account)->where('shop_id', $shop)->whereRaw('is_active IS TRUE')->exists()) {
+            return;
+        }
+
         // A draft can already have a linked destination before its first marketplace read.
         $mapped = $active->join('marketplace_listings as s', 's.remote_product_id', '=', 'g.source_product_id')
             ->join('marketplace_listings as t', 's.stock_master_id', '=', 't.stock_master_id')
@@ -185,6 +215,8 @@ class MobileVariantInterlock
         if ($mapped->exists()) {
             throw new ConflictHttpException(self::BUSY);
         }
+
+        if ($exceptDeletionRun !== null) return;
 
         $deleting = DB::table('mobile_variant_guards as g')
             ->join('marketplace_listings as s', 's.remote_product_id', '=', 'g.source_product_id')

@@ -86,10 +86,20 @@ class OrphanVariantGateway
         return $this->product($accountKey, $productId);
     }
 
+    public function assertCleanupAvailable(string $accountKey, array $snapshot): void
+    {
+        MobileVariantInterlock::assertSourceAvailable((string) ($snapshot['source_product_id'] ?? ''));
+        MobileVariantInterlock::assertDeletionTargetAvailable($accountKey, (string) $snapshot['target_product_id'],
+            $snapshot['target_shop_id'] ?? null);
+        if ($accountKey === StockHubTiktokProductGateway::TARGET) {
+            StockHubTiktokVariantInterlock::assertRepairAvailable(null, (string) $snapshot['target_product_id']);
+        }
+    }
+
     public function delete(string $accountKey, array $snapshot, array $targetIds, ?string $deletionRunId = null): array
     {
         if ($deletionRunId === null) {
-            MobileVariantInterlock::assertSourceAvailable((string) ($snapshot['source_product_id'] ?? ''));
+            $this->assertCleanupAvailable($accountKey, $snapshot);
         } else {
             MobileVariantInterlock::assertDeletionOwner((string) ($snapshot['source_product_id'] ?? ''), $deletionRunId);
         }

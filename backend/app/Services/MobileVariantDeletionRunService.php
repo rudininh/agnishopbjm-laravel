@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Throwable;
 
 final class MobileVariantDeletionRunService
@@ -94,15 +95,27 @@ final class MobileVariantDeletionRunService
                     $pin['listed_variant_id'] = $owner['listings'][$account]['variant_id'] ?? null;
                 }
                 unset($pin);
+                $this->assertDestinationReservations($run, $plan);
                 $plan['revision'] = hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR));
                 $plan['variant_name'] = $owner['stock']->variant_name;
                 $plan['stock_qty'] = (int) $owner['stock']->stock_qty;
                 $lease->renew();
-                return DB::transaction(function () use ($run, $plan): array {
-                    $this->assertCurrentOwner($run, $plan);
-                    $this->runs()->where('id', $run->id)->update(['stock_master_id' => $plan['stock_master_id']]);
-                    return $this->save($run, ['plan' => $plan, 'results' => []], 'ready', 'confirm');
-                });
+                $releaseTarget = null;
+                try {
+                    return DB::transaction(function () use ($run, $plan, &$releaseTarget): array {
+                        $gita = $plan['pins'][self::GITA];
+                        $gitaProduct = $gita['product_id'] ?? $gita['listed_product_id'];
+                        if ($gitaProduct !== null) {
+                            $releaseTarget = MobileVariantInterlock::claimGitaTarget($gita['shop_id'], $gitaProduct);
+                        }
+                        $this->assertDestinationReservations($run, $plan);
+                        $this->assertCurrentOwner($run, $plan);
+                        $this->runs()->where('id', $run->id)->update(['stock_master_id' => $plan['stock_master_id']]);
+                        return $this->save($run, ['plan' => $plan, 'results' => []], 'ready', 'confirm');
+                    });
+                } finally {
+                    if ($releaseTarget !== null) $releaseTarget();
+                }
             } catch (MarketplaceOperationBusy) {
                 abort(409, 'Marketplace sedang memproses operasi lain.');
             } catch (MobileVariantIncompleteRead) {
@@ -210,6 +223,12 @@ final class MobileVariantDeletionRunService
             $fresh = $this->gateway->snapshot($account, $run->source_product_id);
             $this->assertPin($pin, $fresh, $state['plan']['seller_sku']);
             if ($account === self::TIKTOK && $pin['status'] === 'present') $this->assertTiktokAvailable($run, $pin);
+            if ($account !== self::AGNI && $pin['status'] === 'present') {
+                $lease->renew();
+                $source = $this->gateway->snapshot(self::AGNI, $run->source_product_id);
+                $this->assertPin($state['plan']['pins'][self::AGNI], $source, $state['plan']['seller_sku']);
+            }
+            $this->assertDestinationReservations($run, $state['plan']);
             $lease->renew();
             $this->assertCurrentOwner($run, $state['plan']);
         } catch (MobileVariantIncompleteRead) {
@@ -288,6 +307,25 @@ final class MobileVariantDeletionRunService
     {
         return $snapshot['complete'] && $snapshot['account_key'] === $pin['account_key']
             && $snapshot['shop_id'] === $pin['shop_id'] && $snapshot['product_id'] === $pin['product_id'];
+    }
+
+    private function assertDestinationReservations(object $run, array $plan): void
+    {
+        StockHubTiktokVariantInterlock::assertSourceSkuAvailable($run->source_product_id);
+        foreach ([self::GITA, self::TIKTOK] as $account) {
+            $pin = $plan['pins'][$account];
+            $product = $pin['product_id'] ?? $pin['listed_product_id'];
+            if ($product === null) continue;
+            try {
+                MobileVariantInterlock::assertTargetAvailable($account, $product, $pin['shop_id'], $run->id);
+            } catch (ConflictHttpException $error) {
+                throw new DomainException($error->getMessage(), previous: $error);
+            }
+            if (DB::table('orphan_variant_cleanup_guards')->where('product_key', $account.':'.$product)
+                ->where('status', '<>', 'clear')->exists()) {
+                throw new DomainException('Produk tujuan sedang diproses atau memiliki penghapusan yang belum terverifikasi.');
+            }
+        }
     }
 
     private function assertTiktokAvailable(object $run, array $pin): void

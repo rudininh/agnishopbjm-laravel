@@ -6,6 +6,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Throwable;
 
 class OrphanVariantCleanupService
@@ -122,12 +123,18 @@ class OrphanVariantCleanupService
                                     $this->outcome($group, $state['selection'], 'stale', 'Katalog berubah selama proses.');
                                     break;
                                 }
-                                if ($accountKey === StockHubTiktokProductGateway::TARGET) StockHubTiktokVariantInterlock::assertRepairAvailable(null, (string) $productId);
+                                $this->gateway->assertCleanupAvailable($accountKey, $fresh);
                                 $attempted = true;
                                 $group['status'] = 'attempted';
                                 $this->save($runId, 'running', $state);
                                 DB::table('orphan_variant_cleanup_guards')->where('product_key', $key)->update(['status' => 'attempted', 'updated_at' => now()]);
-                                $this->gateway->delete($accountKey, $fresh, $ids);
+                                try {
+                                    $this->gateway->delete($accountKey, $fresh, $ids);
+                                } catch (ConflictHttpException $error) {
+                                    // The gateway rejects mobile guard conflicts before sending the request.
+                                    $attempted = false;
+                                    throw $error;
+                                }
                                 $after = $this->gateway->snapshot($accountKey, (string) $productId);
                                 $remaining = array_column($after['target_variants'], 'id');
                                 $expected = array_values(array_diff(array_column($fresh['target_variants'], 'id'), $ids));

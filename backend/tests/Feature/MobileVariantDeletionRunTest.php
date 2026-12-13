@@ -80,6 +80,71 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertSame([], $writes);
     }
 
+    public function test_agni_drift_before_first_destination_blocks_without_attempt(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'agni_drift');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'blocked');
+        $this->assertSame([], $writes);
+        $this->assertDatabaseCount('mobile_variant_deletion_attempts', 0);
+    }
+
+    public function test_uncertain_destination_is_reserved_after_local_mapping_is_removed(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'lost');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        DB::table('marketplace_listings')->where('account_key', self::GITA)->delete();
+
+        \App\Services\MobileVariantInterlock::assertTargetAvailable(self::GITA, '200', '99');
+        \App\Services\MobileVariantInterlock::assertTargetAvailable(self::TIKTOK, '200');
+        $this->expectException(\Symfony\Component\HttpKernel\Exception\ConflictHttpException::class);
+        \App\Services\MobileVariantInterlock::assertTargetAvailable(self::GITA, '200', '22');
+    }
+
+    public function test_outstanding_orphan_attempt_blocks_preparation_without_a_mobile_attempt(): void
+    {
+        DB::table('orphan_variant_cleanup_guards')->insert([
+            'product_key' => self::GITA.':200', 'run_id' => (string) Str::uuid(), 'status' => 'unverified',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $writes = [];
+        $base = $this->preparedRun($writes, 'orphan_pending');
+        $this->getJson($base)->assertOk()->assertJsonPath('data.status', 'blocked');
+        $this->assertSame([], $writes);
+        $this->assertDatabaseCount('mobile_variant_deletion_attempts', 0);
+    }
+
+    public function test_a_distinct_source_cannot_prepare_against_a_reserved_gita_parent(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'competing_target');
+        $this->getJson($base)->assertOk()->assertJsonPath('data.status', 'blocked');
+        $this->assertSame([], $writes);
+        $this->assertDatabaseCount('mobile_variant_deletion_attempts', 0);
+    }
+
+    public function test_legacy_shopee_sku_writer_cannot_change_a_pinned_gita_parent(): void
+    {
+        $writes = [];
+        $this->preparedRun($writes, 'legacy_shopee_sku');
+        config(['shopee.account_key' => self::GITA, 'shopee.host' => 'https://shop.test']);
+        $this->expectException(\Symfony\Component\HttpKernel\Exception\ConflictHttpException::class);
+        app(\App\Services\MarketplaceApiService::class)->updateShopeeModelSku('200', '301', 'new-sku');
+    }
+
+    public function test_generated_tiktok_payload_is_blocked_only_for_pinned_shop_and_product(): void
+    {
+        $writes = [];
+        $this->preparedRun($writes, 'generated_payload');
+        $input = ['product_id' => '300', 'shop_id' => '33', 'shop_cipher' => 'fake-cipher',
+            'access_token' => 'fake-token', 'payload_json' => 'invalid'];
+        $this->postJson('/api/tiktok/submit-generated-payload', $input)->assertConflict();
+        $this->postJson('/api/tiktok/submit-generated-payload', [...$input, 'product_id' => '999'])->assertUnprocessable();
+        $this->postJson('/api/tiktok/submit-generated-payload', [...$input, 'shop_id' => '99'])->assertUnprocessable();
+        $this->assertSame([], $writes);
+    }
+
     public function test_pending_tiktok_audit_holds_agni_until_get_only_approved_readback(): void
     {
         $writes = [];
@@ -216,7 +281,7 @@ class MobileVariantDeletionRunTest extends TestCase
             ->andReturnUsing(static function (string $account) use ($shops, $products, $rows, &$reads, $scenario): array {
                 $shop = $shops[$account];
                 $reads[$shop] = ($reads[$shop] ?? 0) + 1;
-                $drift = $scenario === 'target_drift' && $shop === 22 && $reads[$shop] > 1;
+                $drift = (($scenario === 'target_drift' && $shop === 22) || ($scenario === 'agni_drift' && $shop === 11)) && $reads[$shop] > 1;
                 $variants = array_map(static fn (array $model): array => [
                     'id' => (string) $model['model_id'], 'seller_sku' => $model['model_sku'],
                     'variation_values' => [['name' => 'Color', 'value' => $drift && $model['model_name'] === 'Green' ? 'Red' : $model['model_name']]],
@@ -224,7 +289,7 @@ class MobileVariantDeletionRunTest extends TestCase
                 return ['shop_id' => (string) $shop, 'product_id' => $products[$shop], 'variants' => $variants, 'sku_owners' => []];
             });
         $tiktok = null;
-        if (in_array($scenario, ['pending', 'package_drift', 'equivalent_units', 'generic_tiktok', 'top_level_success_tiktok'], true)) {
+        if (in_array($scenario, ['pending', 'package_drift', 'equivalent_units', 'generic_tiktok', 'top_level_success_tiktok', 'generated_payload'], true)) {
             $tiktok = $this->tiktokFixture($stock, $scenario);
         } else {
             $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
@@ -290,6 +355,18 @@ class MobileVariantDeletionRunTest extends TestCase
             'request_key' => (string) Str::uuid(), 'source_product_id' => '100', 'source_variant_id' => '201',
         ])->assertOk()->json('data.id');
         $base .= '/'.$id;
+        if ($scenario === 'competing_target') {
+            $competitor = app(\App\Services\MobileVariantDeletionRunService::class)->start([
+                'request_key' => (string) Str::uuid(), 'source_product_id' => '999', 'source_variant_id' => '998',
+            ]);
+            DB::table('mobile_variant_deletion_runs')->where('id', $competitor['id'])->update(['state' => json_encode([
+                'plan' => ['pins' => [self::GITA => ['product_id' => '200', 'shop_id' => '22']]],
+            ])]);
+        }
+        if (in_array($scenario, ['orphan_pending', 'competing_target'], true)) {
+            $this->postJson("$base/prepare")->assertOk();
+            return $base;
+        }
         $revision = $this->postJson("$base/prepare")->assertOk()->assertJsonPath('data.status', 'ready')->json('data.revision');
         $this->postJson("$base/confirm", ['revision' => str_repeat('0', 64), 'confirm_delete' => true])->assertConflict();
         $this->postJson("$base/confirm", ['revision' => $revision, 'confirm_delete' => true])->assertOk();
@@ -311,6 +388,7 @@ class MobileVariantDeletionRunTest extends TestCase
             $table->id();
             $table->string('shop_id');
             $table->string('cipher');
+            $table->timestamps();
         });
         DB::table('tiktok_tokens')->insert([
             'account_key' => self::TIKTOK, 'access_token' => 'tt-token', 'shop_id' => '33', 'expire_at' => now()->addDay(), 'is_active' => true,
@@ -343,7 +421,7 @@ class MobileVariantDeletionRunTest extends TestCase
         $readback = $this->mock(StockHubTiktokVariantGateway::class);
         $readback->shouldReceive('targetShop')->andReturn('33');
         $readback->shouldReceive('assertTargetShop')->with('33');
-        if (in_array($scenario, ['generic_tiktok', 'top_level_success_tiktok'], true)) {
+        if (in_array($scenario, ['generic_tiktok', 'top_level_success_tiktok', 'generated_payload'], true)) {
             $readback->shouldReceive('target')->never();
             return ['id' => '300', 'skus' => $skus];
         }
