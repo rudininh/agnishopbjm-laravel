@@ -102,6 +102,7 @@ class OrphanVariantGateway
             $this->assertCleanupAvailable($accountKey, $snapshot);
         } else {
             MobileVariantInterlock::assertDeletionOwner((string) ($snapshot['source_product_id'] ?? ''), $deletionRunId);
+            unset($this->contexts[$accountKey]);
         }
         if ($accountKey === StockHubTiktokProductGateway::TARGET) StockHubTiktokVariantInterlock::assertRepairAvailable(null, (string) $snapshot['target_product_id']);
         $this->target($accountKey);
@@ -110,15 +111,19 @@ class OrphanVariantGateway
         if (array_diff($targetIds, $all) || count(array_diff($all, $targetIds)) < 1 || in_array('0', $targetIds, true)) {
             throw new RuntimeException('Target tidak ada atau menghapus varian terakhir.');
         }
+        $context = $this->context($accountKey);
+        if ($deletionRunId !== null && ($snapshot['target_shop_id'] ?? null) !== $context['shop_id']) {
+            throw new RuntimeException('Identitas toko tujuan berubah sebelum penghapusan.');
+        }
         if ($accountKey === 'tiktok-agnishopbjm') {
             $payload = $this->builder->deleteSkuIds($snapshot['target_detail'], $targetIds, includeMobileFields: $deletionRunId !== null);
             if ($deletionRunId !== null) {
                 $payload['category_version'] = StockHubTiktokProductGateway::CATEGORY_VERSION;
             }
-            $this->call($accountKey, 'POST', '/product/202509/products/'.$snapshot['target_product_id'].'/partial_edit', [], $payload, true);
+            $this->request($context, false, 'POST', '/product/202509/products/'.$snapshot['target_product_id'].'/partial_edit', [], $payload, true);
         } else {
             if (count($targetIds) !== 1) throw new RuntimeException('Shopee harus diverifikasi per varian.');
-            $this->call($accountKey, 'POST', '/api/v2/product/delete_model', [], [
+            $this->request($context, true, 'POST', '/api/v2/product/delete_model', [], [
                 'item_id' => (int) $snapshot['target_product_id'], 'model_id' => (int) $targetIds[0],
             ], true);
         }

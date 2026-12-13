@@ -153,6 +153,17 @@ class OrphanVariantGatewayTest extends TestCase
         $this->assertTrue($gateway->delete('shopee-gitacollectionbjm', $snapshot, ['202'], $runId)['accepted']);
         Http::assertSent(fn ($request) => str_contains($request->url(), 'delete_model')
             && str_contains($request->url(), 'shop_id=22') && $request['model_id'] === 202);
+
+        try {
+            app(\App\Services\MobileVariantDeletionGateway::class)->delete('shopee-gitacollectionbjm', [
+                'account_key' => 'shopee-gitacollectionbjm', 'shop_id' => '99', 'source_product_id' => '10',
+                'product_id' => '20', 'complete' => true, 'variants' => $snapshot['target_variants'],
+            ], '202', $runId);
+            $this->fail('A mobile delete must reject a changed signing shop.');
+        } catch (\RuntimeException $exception) {
+            $this->assertStringContainsString('toko', $exception->getMessage());
+        }
+        $this->assertCount(1, Http::recorded(fn ($request) => str_contains($request->url(), 'delete_model')));
     }
 
     public function test_agni_delete_uses_agni_shop_and_keeps_another_model(): void

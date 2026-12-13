@@ -24,8 +24,8 @@ final class MobileVariantDeletionGateway
         }
         $budget = new MobileVariantScanBudget($accountKey === 'tiktok-agnishopbjm' ? 360 : 180);
         $raw = $accountKey === 'tiktok-agnishopbjm'
-            ? $this->tiktok->snapshot(['source_product_id' => $sourceProductId], $budget)
-            : $this->shopee->snapshot($accountKey, ['source_product_id' => $sourceProductId], $budget);
+            ? $this->tiktok->snapshot(['source_product_id' => $sourceProductId], $budget, forDeletion: true)
+            : $this->shopee->snapshot($accountKey, ['source_product_id' => $sourceProductId], $budget, forDeletion: true);
         if (! is_string($raw['shop_id'] ?? null) || $raw['shop_id'] === ''
             || ! array_key_exists('product_id', $raw) || ! is_array($raw['variants'] ?? null)
             || ! array_is_list($raw['variants']) || ! is_array($raw['sku_owners'] ?? null)) {
@@ -37,6 +37,17 @@ final class MobileVariantDeletionGateway
             return ['account_key' => $accountKey, 'shop_id' => $raw['shop_id'],
                 'source_product_id' => $sourceProductId, 'product_id' => null, 'complete' => true, 'variants' => [],
                 'sku_owners' => $raw['sku_owners'], 'detail' => null];
+        }
+
+        if ($accountKey === 'tiktok-agnishopbjm') {
+            $detail = $raw['detail'] ?? null;
+            if (! is_array($detail) || (string) ($detail['id'] ?? '') !== $productId) {
+                throw new MobileVariantIncompleteRead('Detail produk TikTok tidak lengkap.');
+            }
+            return ['account_key' => $accountKey, 'shop_id' => $raw['shop_id'],
+                'source_product_id' => $sourceProductId, 'product_id' => $productId, 'complete' => true,
+                'variants' => $raw['variants'], 'sku_owners' => $raw['sku_owners'],
+                'name' => $detail['title'] ?? '', 'detail' => $detail];
         }
 
         $detail = $this->products->accountProduct($accountKey, $productId);
@@ -108,7 +119,7 @@ final class MobileVariantDeletionGateway
         }
         $this->products->delete($accountKey, [
             'account_key' => $accountKey, 'source_product_id' => $sourceId,
-            'target_product_id' => $productId, 'target_variants' => $variants,
+            'target_product_id' => $productId, 'target_variants' => $variants, 'target_shop_id' => $snapshot['shop_id'] ?? null,
             'target_detail' => $snapshot['detail'] ?? null,
         ], [$variantId], $runId);
     }

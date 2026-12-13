@@ -61,6 +61,22 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertDatabaseCount('mobile_variant_deletion_attempts', 2);
     }
 
+    public function test_proven_absent_gita_parent_reconciles_the_old_listing_without_an_attempt(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'absent_gita_parent');
+
+        $this->postJson("$base/step")->assertOk()
+            ->assertJsonPath('data.accounts.'.self::GITA.'.status', 'already_absent')
+            ->assertJsonPath('data.phase', self::TIKTOK);
+
+        $this->assertSame([], $writes);
+        $this->assertDatabaseCount('mobile_variant_deletion_attempts', 0);
+        $this->assertDatabaseHas('marketplace_listings', ['account_key' => self::GITA,
+            'remote_product_id' => '200', 'remote_variant_id' => '301', 'is_active' => false]);
+        $this->assertDatabaseHas('stock_master', ['internal_sku' => 'INT-100-GREEN', 'stock_qty' => 9]);
+    }
+
     public function test_destination_rejection_releases_guard_and_never_dispatches_agni(): void
     {
         $writes = [];
@@ -280,6 +296,9 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('snapshot')
             ->andReturnUsing(static function (string $account) use ($shops, $products, $rows, &$reads, $scenario): array {
                 $shop = $shops[$account];
+                if ($scenario === 'absent_gita_parent' && $account === self::GITA) {
+                    return ['shop_id' => (string) $shop, 'product_id' => null, 'variants' => [], 'sku_owners' => []];
+                }
                 $reads[$shop] = ($reads[$shop] ?? 0) + 1;
                 $drift = (($scenario === 'target_drift' && $shop === 22) || ($scenario === 'agni_drift' && $shop === 11)) && $reads[$shop] > 1;
                 $variants = array_map(static fn (array $model): array => [
@@ -417,6 +436,7 @@ class MobileVariantDeletionRunTest extends TestCase
         }
         $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
             'shop_id' => '33', 'product_id' => '300', 'variants' => $variants, 'sku_owners' => [],
+            'detail' => ['id' => '300', 'skus' => $skus],
         ]);
         $readback = $this->mock(StockHubTiktokVariantGateway::class);
         $readback->shouldReceive('targetShop')->andReturn('33');

@@ -23,11 +23,11 @@ class StockHubTiktokVariantGateway
     public function targetShop(): string { return $this->transport->context(StockHubTiktokProductGateway::TARGET, false, 6)['shop_id']; }
     public function assertTargetShop(string $shopId): void { $this->products->assertTargetShop($shopId); }
 
-    public function target(string $id, bool $normalizeMeasurements = false): array
+    public function target(string $id, bool $normalizeMeasurements = false, ?string $expectedShopId = null): array
     {
-        $shop = $this->targetShop();
-        $review = $this->products->target($id, true);
-        $live = $this->products->target($id);
+        $shop = $expectedShopId ?? $this->targetShop();
+        $review = $expectedShopId === null ? $this->products->target($id, true) : $this->products->target($id, true, $shop);
+        $live = $expectedShopId === null ? $this->products->target($id) : $this->products->target($id, false, $shop);
         $this->assertTargetShop($shop);
         foreach ([$review, $live] as $product) {
             $this->require(in_array($product['status'] ?? null, ['ACTIVATE','ACTIVE',4], true)

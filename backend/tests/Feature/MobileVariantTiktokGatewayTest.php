@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Services\MobileVariantDeletionGateway;
 use App\Services\MobileVariantTiktokGateway;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -15,6 +16,11 @@ class MobileVariantTiktokGatewayTest extends TestCase
     use RefreshDatabase;
 
     private bool $foreign = false;
+    private bool $emptyCatalog = false;
+    private bool $pendingAfterApprovedPair = false;
+    private bool $switchShopAfterApprovedReview = false;
+    private int $liveReads = 0;
+    private int $reviewReads = 0;
     private bool $slowSearch = false;
     private array $live;
     private array $review;
@@ -50,7 +56,7 @@ class MobileVariantTiktokGatewayTest extends TestCase
                 $this->travel(181)->seconds();
             }
             parse_str(parse_url($r->url(), PHP_URL_QUERY) ?? '', $q);
-            if ($path === '/product/202502/products/search') { return Http::response(['code' => 0, 'data' => ['products' => $this->foreign ? [['id'=>'90'],['id'=>'91']] : [['id'=>'90']], 'next_page_token' => '']]); }
+            if ($path === '/product/202502/products/search') { return Http::response(['code' => 0, 'data' => ['products' => $this->emptyCatalog ? [] : ($this->foreign ? [['id'=>'90'],['id'=>'91']] : [['id'=>'90']]), 'next_page_token' => '']]); }
             if ($path === '/api/v2/product/get_item_base_info') { return Http::response(['error' => '', 'response' => ['item_list' => [['item_id' => 10, 'shop_id' => 11, 'item_status' => $this->sourceStatus, 'item_name' => 'Colors', 'description' => 'Original', 'image' => ['image_url_list' => ['https://img.test/main.jpg']]]]]]); }
             if ($path === '/api/v2/product/get_model_list') { return Http::response(['error' => '', 'response' => ['model' => $this->models, 'tier_variation' => $this->tiers]]); }
             if ($path === '/product/202309/products/91') {
@@ -60,7 +66,21 @@ class MobileVariantTiktokGatewayTest extends TestCase
                 $product['skus'][0]['seller_sku'] = 'BLUE';
                 return Http::response(['code'=>0, 'data'=>$product]);
             }
-            if ($path === '/product/202309/products/90') { return Http::response(['code' => 0, 'data' => isset($q['return_under_review_version']) ? $this->review : $this->live]); }
+            if ($path === '/product/202309/products/90') {
+                $review = isset($q['return_under_review_version']);
+                $product = $review ? $this->review : $this->live;
+                if ($review && ++$this->reviewReads === 2 && $this->switchShopAfterApprovedReview) {
+                    DB::table('tiktok_tokens')->update(['shop_id' => '44']);
+                }
+                if (($q['shop_cipher'] ?? '') === 'foreign-cipher') {
+                    DB::table('tiktok_tokens')->update(['shop_id' => '33']);
+                }
+                if (! $review && ++$this->liveReads > 2 && $this->pendingAfterApprovedPair) {
+                    $product['audit']['status'] = 'AUDITING';
+                    $product['skus'][0]['price']['sale_price'] = '19999';
+                }
+                return Http::response(['code' => 0, 'data' => $product]);
+            }
             if ($path === '/product/202509/products/90/partial_edit') {
                 $this->edits++; $this->submitted = $r->data();
                 if ($this->connectionFailure) { return Http::failedConnection('private signed URL'); }
@@ -106,6 +126,68 @@ class MobileVariantTiktokGatewayTest extends TestCase
         $snap = app(MobileVariantTiktokGateway::class)->snapshot($this->draft());
         $this->assertSame('90', $snap['product_id']);
         $this->assertSame(['product_id'=>'90','variant_id'=>'901','seller_sku'=>'INT-10-RED'], $snap['sku_owners'][0]);
+    }
+
+    public function test_deletion_snapshot_uses_the_approved_pair_for_its_payload(): void
+    {
+        $this->pendingAfterApprovedPair = true;
+
+        $snapshot = app(MobileVariantDeletionGateway::class)->snapshot('tiktok-agnishopbjm', '10');
+
+        $this->assertSame('25000', $snapshot['detail']['skus'][0]['price']['sale_price']);
+        $this->assertSame(2, $this->liveReads);
+        $this->assertSame(0, $this->edits);
+    }
+
+    public function test_deletion_accepts_equivalent_approved_package_units(): void
+    {
+        $this->review['package_weight'] = ['value' => '0.1', 'unit' => 'KILOGRAM'];
+        $this->live['skus'][0]['sku_dimensions'] = ['length' => '25.4', 'width' => '50.8', 'height' => '2.54', 'unit' => 'CENTIMETER'];
+        $this->review['skus'][0]['sku_dimensions'] = ['length' => '10', 'width' => '20', 'height' => '1', 'unit' => 'INCH'];
+
+        $snapshot = app(MobileVariantDeletionGateway::class)->snapshot('tiktok-agnishopbjm', '10');
+
+        $this->assertSame('90', $snapshot['product_id']);
+        $this->assertSame('CENTIMETER', $snapshot['detail']['skus'][0]['sku_dimensions']['unit']);
+    }
+
+    public function test_deletion_does_not_read_an_approved_version_with_a_different_signing_shop(): void
+    {
+        $this->switchShopAfterApprovedReview = true;
+        unset($this->live['shop_id'], $this->review['shop_id']);
+        DB::table('tiktok_shops')->insert(['shop_id' => '44', 'cipher' => 'foreign-cipher']);
+
+        $this->expectExceptionMessage('Akun toko TikTok berubah selama proses.');
+        try {
+            app(MobileVariantDeletionGateway::class)->snapshot('tiktok-agnishopbjm', '10');
+        } finally {
+            $this->assertSame(0, $this->edits);
+            Http::assertNotSent(fn ($request) => str_contains($request->url(), 'shop_cipher=foreign-cipher'));
+        }
+    }
+
+    public function test_deletion_proves_a_linked_parent_absent_from_the_complete_tiktok_catalog(): void
+    {
+        $this->emptyCatalog = true;
+        DB::table('sku_mappings')->insert(['stock_master_id' => 1, 'shopee_item_id' => '10', 'tiktok_product_id' => '90', 'shopee_model_id' => '101', 'tiktok_sku_id' => '901', 'seller_sku' => 'INT-10-RED']);
+
+        $snapshot = app(MobileVariantDeletionGateway::class)->snapshot('tiktok-agnishopbjm', '10');
+
+        $this->assertNull($snapshot['product_id']);
+        $this->assertSame([], $snapshot['sku_owners']);
+        $this->assertSame(0, $this->edits);
+
+        $this->expectExceptionMessage('Relasi produk TikTok tidak pasti.');
+        app(MobileVariantTiktokGateway::class)->snapshot($this->draft());
+    }
+
+    public function test_deletion_does_not_treat_a_stale_link_with_a_related_replacement_as_absent(): void
+    {
+        DB::table('sku_mappings')->insert(['stock_master_id' => 1, 'shopee_item_id' => '10', 'tiktok_product_id' => '92',
+            'shopee_model_id' => '101', 'tiktok_sku_id' => '921', 'seller_sku' => 'INT-10-RED']);
+
+        $this->expectExceptionMessage('Relasi produk TikTok tidak pasti.');
+        app(MobileVariantDeletionGateway::class)->snapshot('tiktok-agnishopbjm', '10');
     }
 
     public function test_prepare_reuses_the_fresh_account_snapshot_for_ownership(): void

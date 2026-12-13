@@ -89,9 +89,15 @@ class MarketplaceStockMirrorTransport
         return $this->contexts[$accountKey] = ['config' => $config, 'token' => $token->access_token, 'shop_id' => $id, 'cipher' => $cipher];
     }
 
-    public function call(string $accountKey, string $method, string $path, array $query = [], ?array $body = null, int $timeout = 30, bool $requireWarehouse = true): array
+    public function call(string $accountKey, string $method, string $path, array $query = [], ?array $body = null,
+        int $timeout = 30, bool $requireWarehouse = true, ?string $expectedShopId = null): array
     {
-        return $this->request($this->context($accountKey, $requireWarehouse, $timeout), str_starts_with($accountKey, 'shopee-'), $method, $path, $query, $body, false, $timeout);
+        $context = $this->context($accountKey, $requireWarehouse, $timeout);
+        if ($expectedShopId !== null && $context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Akun toko TikTok berubah selama proses. Periksa akun dan coba kembali.');
+        }
+
+        return $this->request($context, str_starts_with($accountKey, 'shopee-'), $method, $path, $query, $body, false, $timeout);
     }
 
     public function createTiktokProduct(array $body): array

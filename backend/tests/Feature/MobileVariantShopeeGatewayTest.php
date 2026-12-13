@@ -568,6 +568,33 @@ class MobileVariantShopeeGatewayTest extends TestCase
         });
     }
 
+    public function test_mobile_deletion_proves_a_stale_linked_gita_parent_absent(): void
+    {
+        $this->withGitaListings(function () {
+            $gateway = $this->gateway('empty-gita');
+            $this->app->instance(MobileVariantShopeeGateway::class, $gateway);
+
+            $snapshot = app(\App\Services\MobileVariantDeletionGateway::class)->snapshot('shopee-gitacollectionbjm', '100');
+
+            $this->assertNull($snapshot['product_id']);
+            $this->assertSame([], $snapshot['sku_owners']);
+            $this->assertSame(0, $this->attempts);
+
+            $this->expectExceptionMessage('Relasi produk Gita tidak pasti.');
+            $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
+        });
+    }
+
+    public function test_mobile_deletion_does_not_accept_a_replacement_for_a_deleted_linked_gita_parent(): void
+    {
+        $this->withGitaListings(function () {
+            $this->app->instance(MobileVariantShopeeGateway::class, $this->gateway('active-and-deleted-copy'));
+
+            $this->expectExceptionMessage('Relasi produk Gita tidak pasti.');
+            app(\App\Services\MobileVariantDeletionGateway::class)->snapshot('shopee-gitacollectionbjm', '100');
+        });
+    }
+
     private function withGitaListings(callable $check, bool $link = true): void
     {
         Schema::create('marketplace_listings', function ($table) {
@@ -696,6 +723,9 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 ($this->changeReadback)($tiers, $models, $gita);
             }
             $catalog = ['item' => $mode === 'short' ? [] : [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false];
+            if ($mode === 'empty-gita' && $gita) {
+                $catalog = ['item' => [], 'total_count' => 0, 'has_next_page' => false];
+            }
             if ($mode === 'active-and-deleted-copy' && $kind === 'get_item_list') {
                 $catalog = match ($query['item_status']) {
                     'NORMAL' => ['item' => [['item_id' => 202]], 'total_count' => 1, 'has_next_page' => false],
