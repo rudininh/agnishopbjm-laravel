@@ -1,0 +1,243 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Services\MobileVariantShopeeGateway;
+use App\Services\MobileVariantTiktokGateway;
+use App\Services\StockHubTiktokVariantGateway;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+class MobileVariantDeletionRunTest extends TestCase
+{
+    private const AGNI = 'shopee-agnishopbjm';
+    private const GITA = 'shopee-gitacollectionbjm';
+    private const TIKTOK = 'tiktok-agnishopbjm';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:']);
+        DB::purge('sqlite');
+        $this->artisan('migrate')->assertExitCode(0);
+        Http::preventStrayRequests();
+    }
+
+    public function test_replay_and_source_guard_require_the_same_request_and_identity(): void
+    {
+        $url = '/api/mobile/variant-deletions';
+        $input = ['request_key' => (string) Str::uuid(), 'source_product_id' => '100', 'source_variant_id' => '201'];
+        $id = $this->postJson($url, $input)->assertOk()->json('data.id');
+        $this->postJson($url, $input)->assertOk()->assertJsonPath('data.id', $id);
+        $this->postJson($url, array_merge($input, ['source_variant_id' => '202']))->assertConflict();
+        $this->postJson($url, array_merge($input, ['request_key' => (string) Str::uuid()]))->assertConflict();
+        $this->getJson("$url/source/100")->assertOk()->assertJsonPath('data.id', $id);
+        $this->postJson("$url/$id/confirm", ['revision' => str_repeat('0', 64), 'confirm_delete' => true])->assertConflict();
+        $this->assertDatabaseCount('mobile_variant_deletion_attempts', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_lost_gita_response_recovers_without_replay_and_then_advances_in_order(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'lost');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        $this->getJson($base)->assertOk()->assertJsonPath('data.accounts.'.self::GITA.'.status', 'uncertain');
+        $this->assertSame([22], $writes);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.accounts.'.self::TIKTOK.'.status', 'already_absent')
+            ->assertJsonPath('data.phase', self::AGNI);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'completed');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'completed');
+        $this->assertSame([22, 11], $writes);
+        $this->assertDatabaseHas('stock_master', ['internal_sku' => 'INT-100-GREEN', 'stock_qty' => 9]);
+        $this->assertDatabaseCount('mobile_variant_deletion_attempts', 2);
+    }
+
+    public function test_destination_rejection_releases_guard_and_never_dispatches_agni(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'rejected');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'blocked')
+            ->assertJsonPath('data.accounts.'.self::GITA.'.status', 'rejected');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'blocked');
+        $this->assertSame([22], $writes);
+        $this->assertDatabaseHas('mobile_variant_guards', ['source_product_id' => '100', 'delete_run_id' => null]);
+    }
+
+    public function test_a_changed_target_variation_blocks_before_any_write(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'target_drift');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'blocked');
+        $this->assertSame([], $writes);
+    }
+
+    public function test_pending_tiktok_audit_holds_agni_until_get_only_approved_readback(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'pending');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        $this->assertSame([22, 33], $writes);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::AGNI);
+        $this->assertSame([22, 33], $writes);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'completed');
+        $this->assertSame([22, 33, 11], $writes);
+    }
+
+    private function preparedRun(array &$writes, string $scenario): string
+    {
+        Schema::create('stock_master', function (Blueprint $table): void {
+            $table->id();
+            $table->string('internal_sku');
+            $table->string('shopee_seller_sku')->nullable();
+            $table->string('variant_name')->nullable();
+            $table->integer('stock_qty');
+        });
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'INT-100-GREEN', 'stock_qty' => 9]);
+        $shops = [self::AGNI => 11, self::GITA => 22];
+        $products = [11 => '100', 22 => '200'];
+        $variants = [11 => '201', 22 => '301'];
+        $removed = [];
+        $reads = [];
+        foreach ($shops as $account => $shop) {
+            config(['marketplace_accounts.accounts.'.$account => [
+                'enabled' => true, 'channel' => 'shopee', 'credentials' => [
+                    'partner_id' => 123, 'partner_key' => 'test-secret', 'host' => 'https://shop.test', 'redirect_url' => 'https://local.test',
+                ],
+            ]]);
+            DB::table('shopee_tokens')->insert([
+                'account_key' => $account, 'shop_id' => $shop, 'access_token' => 'token-'.$shop,
+                'is_active' => true, 'access_token_expire_at' => now()->addHour(),
+            ]);
+            DB::table('marketplace_listings')->insert([
+                'account_key' => $account, 'channel' => 'shopee', 'stock_master_id' => $stock,
+                'remote_product_id' => $products[$shop], 'remote_variant_id' => $variants[$shop],
+                'remote_identity_hash' => hash('sha256', $account), 'seller_sku' => 'INT-100-GREEN', 'is_active' => true,
+            ]);
+        }
+        $rows = static function (int $shop) use ($variants, &$removed): array {
+            $id = $variants[$shop];
+            $models = [['model_id' => (int) $id + 1, 'model_name' => 'Blue', 'model_sku' => 'INT-100-BLUE']];
+            if (! isset($removed[$shop])) {
+                $models[] = ['model_id' => (int) $id, 'model_name' => 'Green', 'model_sku' => 'INT-100-GREEN'];
+            }
+            return $models;
+        };
+        $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('snapshot')
+            ->andReturnUsing(static function (string $account) use ($shops, $products, $rows, &$reads, $scenario): array {
+                $shop = $shops[$account];
+                $reads[$shop] = ($reads[$shop] ?? 0) + 1;
+                $drift = $scenario === 'target_drift' && $shop === 22 && $reads[$shop] > 1;
+                $variants = array_map(static fn (array $model): array => [
+                    'id' => (string) $model['model_id'], 'seller_sku' => $model['model_sku'],
+                    'variation_values' => [['name' => 'Color', 'value' => $drift && $model['model_name'] === 'Green' ? 'Red' : $model['model_name']]],
+                ], $rows($shop));
+                return ['shop_id' => (string) $shop, 'product_id' => $products[$shop], 'variants' => $variants, 'sku_owners' => []];
+            });
+        $tiktok = null;
+        if ($scenario === 'pending') {
+            $tiktok = $this->tiktokFixture($stock);
+        } else {
+            $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
+                'shop_id' => '33', 'product_id' => null, 'variants' => [], 'sku_owners' => [],
+            ]);
+        }
+        Http::fake(function ($request) use (&$writes, &$removed, $rows, $scenario, $tiktok): mixed {
+            if (str_contains($request->url(), 'tt.test')) {
+                if ($request->method() === 'GET') {
+                    return Http::response(['code' => 0, 'data' => ['product' => $tiktok]]);
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseHas('mobile_variant_deletion_attempts', ['account_key' => self::TIKTOK]);
+                $this->assertSame(['402'], array_column($request['skus'], 'id'));
+                $this->assertSame($tiktok['skus'][1]['inventory'], $request['skus'][0]['inventory']);
+                $writes[] = 33;
+                return Http::response(['code' => 0, 'data' => []]);
+            }
+            parse_str(parse_url($request->url(), PHP_URL_QUERY), $query);
+            $shop = (int) $query['shop_id'];
+            if (str_contains($request->url(), 'get_item_base_info')) {
+                return Http::response(['error' => '', 'response' => ['item_list' => [[
+                    'item_id' => (int) $request['item_id_list'], 'item_status' => 'NORMAL',
+                ]]]]);
+            }
+            if ($request->method() === 'GET') {
+                return Http::response(['error' => '', 'response' => ['model' => $rows($shop)]]);
+            }
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertDatabaseHas('mobile_variant_deletion_attempts', ['account_key' => $shop === 22 ? self::GITA : self::AGNI]);
+            $writes[] = $shop;
+            if ($shop === 22 && $scenario === 'rejected') {
+                return Http::response(['error' => 'product.error_busi', 'message' => 'secret=https://shop.test']);
+            }
+            $removed[$shop] = true;
+            if ($shop === 22 && $scenario === 'lost') throw new ConnectionException('unexpected signed URL');
+            return Http::response(['error' => '', 'response' => []]);
+        });
+        $base = '/api/mobile/variant-deletions';
+        $id = $this->postJson($base, [
+            'request_key' => (string) Str::uuid(), 'source_product_id' => '100', 'source_variant_id' => '201',
+        ])->assertOk()->json('data.id');
+        $base .= '/'.$id;
+        $revision = $this->postJson("$base/prepare")->assertOk()->assertJsonPath('data.status', 'ready')->json('data.revision');
+        $this->postJson("$base/confirm", ['revision' => str_repeat('0', 64), 'confirm_delete' => true])->assertConflict();
+        $this->postJson("$base/confirm", ['revision' => $revision, 'confirm_delete' => true])->assertOk();
+        $this->assertSame([], $writes);
+        return $base;
+    }
+
+    private function tiktokFixture(int $stock): array
+    {
+        Schema::create('tiktok_tokens', function (Blueprint $table): void {
+            $table->id();
+            $table->string('account_key');
+            $table->string('access_token');
+            $table->string('shop_id');
+            $table->timestamp('expire_at');
+            $table->boolean('is_active');
+        });
+        Schema::create('tiktok_shops', function (Blueprint $table): void {
+            $table->id();
+            $table->string('shop_id');
+            $table->string('cipher');
+        });
+        DB::table('tiktok_tokens')->insert([
+            'account_key' => self::TIKTOK, 'access_token' => 'tt-token', 'shop_id' => '33', 'expire_at' => now()->addDay(), 'is_active' => true,
+        ]);
+        DB::table('tiktok_shops')->insert(['shop_id' => '33', 'cipher' => 'test-cipher']);
+        config(['marketplace_accounts.accounts.'.self::TIKTOK => ['enabled' => true, 'channel' => 'tiktok', 'credentials' => [
+            'app_key' => 'test-app', 'app_secret' => 'test-secret', 'auth_host' => 'https://tt.test', 'api_host' => 'https://tt.test',
+            'redirect_url' => 'https://local.test', 'warehouse_id' => 'wh',
+        ]]]);
+        DB::table('marketplace_listings')->insert([
+            'account_key' => self::TIKTOK, 'channel' => 'tiktok', 'stock_master_id' => $stock,
+            'remote_product_id' => '300', 'remote_variant_id' => '401', 'remote_identity_hash' => hash('sha256', self::TIKTOK),
+            'seller_sku' => 'INT-100-GREEN', 'is_active' => true,
+        ]);
+        $variants = $skus = [];
+        foreach ([401 => 'Green', 402 => 'Blue'] as $id => $color) {
+            $variants[] = ['id' => (string) $id, 'seller_sku' => 'INT-100-'.strtoupper($color),
+                'variation_values' => [['name' => 'Color', 'value' => $color]]];
+            $skus[] = ['id' => (string) $id, 'seller_sku' => 'INT-100-'.strtoupper($color),
+                'sales_attributes' => [['id' => 'color', 'name' => 'Color', 'value_name' => $color]],
+                'price' => ['currency' => 'IDR', 'sale_price' => '10000'],
+                'inventory' => [['warehouse_id' => 'wh', 'quantity' => 2]]];
+        }
+        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
+            'shop_id' => '33', 'product_id' => '300', 'variants' => $variants, 'sku_owners' => [],
+        ]);
+        $readback = $this->mock(StockHubTiktokVariantGateway::class);
+        $readback->shouldReceive('targetShop')->andReturn('33');
+        $readback->shouldReceive('assertTargetShop')->with('33');
+        $readback->shouldReceive('target')->with('300')->once()->ordered()->andThrow(new \DomainException('Audit pending'));
+        $readback->shouldReceive('target')->with('300')->once()->ordered()->andReturn(['id' => '300', 'skus' => [$skus[1]]]);
+        return ['id' => '300', 'skus' => $skus];
+    }
+}

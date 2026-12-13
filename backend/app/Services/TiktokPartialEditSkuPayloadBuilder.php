@@ -8,6 +8,15 @@ class TiktokPartialEditSkuPayloadBuilder
 {
     public function deleteSkuIds(array $productDetail, array $targetSkuIds): array
     {
+        if ($targetSkuIds === []) {
+            throw new RuntimeException('SKU TikTok target tidak ditemukan di detail produk terbaru.');
+        }
+
+        return ['save_mode' => 'LISTING', 'skus' => $this->retainedSkus($productDetail, $targetSkuIds)];
+    }
+
+    public function retainedSkus(array $productDetail, array $targetSkuIds = []): array
+    {
         $targets = [];
         foreach ($targetSkuIds as $targetSkuId) {
             if (! is_string($targetSkuId)) {
@@ -60,7 +69,7 @@ class TiktokPartialEditSkuPayloadBuilder
             $survivors[] = $row;
         }
 
-        if ($targets === [] || array_diff_key($targets, $found) !== []) {
+        if (array_diff_key($targets, $found) !== []) {
             throw new RuntimeException('SKU TikTok target tidak ditemukan di detail produk terbaru.');
         }
 
@@ -68,10 +77,7 @@ class TiktokPartialEditSkuPayloadBuilder
             throw new RuntimeException('Varian TikTok tersisa tidak boleh kosong.');
         }
 
-        return [
-            'save_mode' => 'LISTING',
-            'skus' => $survivors,
-        ];
+        return $survivors;
     }
 
     private function buildKeepRow(array $sku): array

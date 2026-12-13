@@ -10,6 +10,9 @@ final class MobileVariantDeletionGateway
         private MobileVariantShopeeGateway $shopee,
         private MobileVariantTiktokGateway $tiktok,
         private OrphanVariantGateway $products,
+        private StockHubTiktokVariantGateway $tiktokReadback,
+        private TiktokPartialEditSkuPayloadBuilder $tiktokPayload,
+        private MobileVariantDeletionIdentity $identity,
     ) {}
 
     public function snapshot(string $accountKey, string $sourceProductId): array
@@ -43,7 +46,36 @@ final class MobileVariantDeletionGateway
 
         return ['account_key' => $accountKey, 'shop_id' => $raw['shop_id'],
             'source_product_id' => $sourceProductId, 'product_id' => $productId, 'complete' => true, 'variants' => $raw['variants'],
-            'sku_owners' => $raw['sku_owners'], 'detail' => $detail['detail']];
+            'sku_owners' => $raw['sku_owners'], 'name' => $detail['name'] ?? '', 'detail' => $detail['detail']];
+    }
+
+    public function readback(string $sourceProductId, array $pin): array
+    {
+        $account = $pin['account_key'];
+        if ($account !== 'tiktok-agnishopbjm') {
+            return $this->snapshot($account, $sourceProductId);
+        }
+
+        $shop = $this->tiktokReadback->targetShop();
+        $product = $this->tiktokReadback->target($pin['product_id']);
+        $this->tiktokReadback->assertTargetShop($shop);
+        $variants = array_map(static fn (array $sku): array => ['id' => (string) $sku['id']], $product['skus']);
+        return ['account_key' => $account, 'product_id' => $pin['product_id'], 'shop_id' => $shop,
+            'complete' => true, 'variants' => $variants, 'detail' => $product];
+    }
+
+    public function contract(array $snapshot, ?string $excludedVariant): string
+    {
+        $detail = $snapshot['detail'];
+        if ($detail === null) return hash('sha256', '[]');
+
+        if ($snapshot['account_key'] === 'tiktok-agnishopbjm') {
+            $rows = $this->tiktokPayload->retainedSkus($detail, $excludedVariant === null ? [] : [$excludedVariant]);
+        } else {
+            $rows = array_values(array_filter($detail['models'], static fn (array $model): bool =>
+                (string) $model['model_id'] !== $excludedVariant));
+        }
+        return $this->identity->fingerprint($rows);
     }
 
     public function delete(string $accountKey, array $snapshot, string $variantId, string $runId): void

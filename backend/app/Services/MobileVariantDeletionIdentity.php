@@ -134,7 +134,7 @@ final class MobileVariantDeletionIdentity
         return $pairs;
     }
 
-    private function fingerprint(array $value): string
+    public function fingerprint(array $value): string
     {
         $canonical = function (array $rows) use (&$canonical): array {
             foreach ($rows as &$row) {

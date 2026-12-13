@@ -1,0 +1,412 @@
+<?php
+
+namespace App\Services;
+
+use DomainException;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use RuntimeException;
+use Throwable;
+
+final class MobileVariantDeletionRunService
+{
+    private const AGNI = 'shopee-agnishopbjm';
+    private const GITA = 'shopee-gitacollectionbjm';
+    private const TIKTOK = 'tiktok-agnishopbjm';
+    private const TERMINAL = ['completed', 'blocked'];
+
+    public function __construct(
+        private MobileVariantDeletionGateway $gateway,
+        private MobileVariantDeletionIdentity $identity,
+        private MobileVariantDeletionReconciler $reconciler,
+    ) {}
+
+    public function start(array $input): array
+    {
+        $product = MobileVariantInput::canonicalDecimalId((string) $input['source_product_id']);
+        $variant = MobileVariantInput::canonicalDecimalId((string) $input['source_variant_id']);
+        abort_if($product === '0' || $variant === '0' || (string) (int) $product !== $product
+            || (string) (int) $variant !== $variant, 422, 'ID produk atau varian tidak valid.');
+        $requestKey = strtolower($input['request_key']);
+        $release = null;
+        try {
+            return DB::transaction(function () use ($product, $variant, $requestKey, &$release): array {
+                $replay = $this->runs()->where('request_key', $requestKey)->first();
+                if ($replay !== null) return $this->replay($replay, $product, $variant);
+
+                $release = MobileVariantInterlock::claimSources([$product], shared: true);
+                $guard = MobileVariantInterlock::lockSource($product);
+                $replay = $this->runs()->where('request_key', $requestKey)->first();
+                if ($replay !== null) return $this->replay($replay, $product, $variant);
+
+                abort_if($guard->run_id !== null || $guard->delete_run_id !== null, 409, 'Proses varian produk masih aktif.');
+                $id = (string) Str::uuid();
+                $added = $this->runs()->insertOrIgnore([
+                    'id' => $id, 'request_key' => $requestKey, 'source_product_id' => $product, 'source_variant_id' => $variant,
+                    'status' => 'draft', 'phase' => 'prepare', 'state' => '{}', 'created_at' => now(), 'updated_at' => now(),
+                ]);
+                if (! $added) {
+                    $replay = $this->runs()->where('request_key', $requestKey)->firstOrFail();
+                    return $this->replay($replay, $product, $variant);
+                }
+                DB::table('mobile_variant_guards')->where('source_product_id', $product)->update(['delete_run_id' => $id]);
+                return $this->show($id);
+            });
+        } finally {
+            if ($release !== null) $release();
+        }
+    }
+
+    public function prepare(string $runId): array
+    {
+        return $this->serialized($runId, function (object $run): array {
+            abort_unless(in_array($run->status, ['draft', 'ready'], true), 409, 'Pratinjau tidak tersedia pada tahap ini.');
+            MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
+            $lease = app(MarketplaceStockMirrorLease::class);
+            try {
+                $lease->acquire();
+                $owner = $this->owner($run);
+                foreach ([self::AGNI, self::GITA, self::TIKTOK] as $account) {
+                    $lease->renew();
+                    $views[$account] = $this->gateway->snapshot($account, $run->source_product_id);
+                }
+                if ($views[self::AGNI]['product_id'] !== $run->source_product_id) {
+                    throw new DomainException('Produk Agni berubah.');
+                }
+                try {
+                    $plan = $this->identity->prepare($run->source_variant_id, $views[self::AGNI], $views[self::GITA], $views[self::TIKTOK], $owner);
+                } catch (DomainException $error) {
+                    return $this->block($run, [], $error->getMessage());
+                }
+                $this->assertStockSku($owner['stock'], $plan['seller_sku']);
+                foreach ($plan['pins'] as $account => &$pin) {
+                    if ($pin['status'] === 'present') {
+                        $pin['contract'] = $this->gateway->contract($views[$account], $pin['variant_id']);
+                        if ($account === self::TIKTOK) $this->assertTiktokAvailable($run, $pin);
+                    }
+                    $pin['target'] = collect($views[$account]['variants'])->firstWhere('id', $pin['variant_id']);
+                    $pin['listed_product_id'] = $owner['listings'][$account]['product_id'] ?? null;
+                    $pin['listed_variant_id'] = $owner['listings'][$account]['variant_id'] ?? null;
+                }
+                unset($pin);
+                $plan['revision'] = hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR));
+                $plan['variant_name'] = $owner['stock']->variant_name;
+                $plan['stock_qty'] = (int) $owner['stock']->stock_qty;
+                $lease->renew();
+                return DB::transaction(function () use ($run, $plan): array {
+                    $this->assertCurrentOwner($run, $plan);
+                    $this->runs()->where('id', $run->id)->update(['stock_master_id' => $plan['stock_master_id']]);
+                    return $this->save($run, ['plan' => $plan, 'results' => []], 'ready', 'confirm');
+                });
+            } catch (MarketplaceOperationBusy) {
+                abort(409, 'Marketplace sedang memproses operasi lain.');
+            } catch (MobileVariantIncompleteRead) {
+                return $this->save($run, ['message' => 'Pratinjau belum dapat diverifikasi. Coba lagi.'], 'draft', 'prepare');
+            } catch (DomainException) {
+                return $this->block($run, [], 'Identitas atau snapshot varian tidak memenuhi syarat penghapusan.');
+            } catch (RuntimeException) {
+                return $this->save($run, ['message' => 'Pratinjau belum dapat diverifikasi. Coba lagi.'], 'draft', 'prepare');
+            } finally {
+                $lease->release();
+            }
+        });
+    }
+
+    public function confirm(string $runId, string $revision): array
+    {
+        return $this->serialized($runId, function (object $run) use ($revision): array {
+            $state = $this->state($run);
+            abort_unless(($state['plan']['revision'] ?? null) === $revision, 409, 'Revisi pratinjau tidak sesuai.');
+            if (isset($state['confirmed_at'])) return $this->present($run);
+            abort_unless($run->status === 'ready', 409, 'Pratinjau belum siap.');
+            MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
+            $state['confirmed_at'] = now()->toIso8601String();
+            return $this->save($run, $state, 'running', $state['plan']['order'][0]);
+        });
+    }
+
+    public function step(string $runId): array
+    {
+        return $this->serialized($runId, function (object $run): array {
+            if (in_array($run->status, self::TERMINAL, true)) return $this->present($run);
+            abort_unless(in_array($run->status, ['running', 'reconciliation_required'], true), 409, 'Konfirmasi penghapusan diperlukan.');
+            MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
+            $state = $this->state($run);
+            $pin = $state['plan']['pins'][$run->phase];
+            $attempt = $this->attempts($run)->where('account_key', $run->phase)->first();
+            $lease = app(MarketplaceStockMirrorLease::class);
+            try {
+                $lease->acquire();
+                $lease->renew();
+                if ($attempt !== null) return $this->readAttempt($run, $state, $pin, $lease);
+                return $this->dispatch($run, $state, $pin, $lease);
+            } catch (MarketplaceOperationBusy) {
+                abort(409, 'Marketplace sedang memproses operasi lain.');
+            } finally {
+                $lease->release();
+            }
+        });
+    }
+
+    public function show(string $runId): array
+    {
+        return $this->present($this->runs()->where('id', $runId)->firstOrFail());
+    }
+
+    public function source(string $productId): ?array
+    {
+        $id = DB::table('mobile_variant_guards')->where('source_product_id', MobileVariantInput::canonicalDecimalId($productId))
+            ->value('delete_run_id');
+        return $id === null ? null : $this->show($id);
+    }
+
+    private function dispatch(object $run, array $state, array $pin, MarketplaceStockMirrorLease $lease): array
+    {
+        $account = $pin['account_key'];
+        try {
+            $fresh = $this->gateway->snapshot($account, $run->source_product_id);
+            $this->assertPin($pin, $fresh, $state['plan']['seller_sku']);
+            if ($account === self::TIKTOK && $pin['status'] === 'present') $this->assertTiktokAvailable($run, $pin);
+            $lease->renew();
+            $this->assertCurrentOwner($run, $state['plan']);
+        } catch (MobileVariantIncompleteRead) {
+            return $this->wait($run, $state, 'Snapshot marketplace belum dapat diperiksa. Coba lagi.', attempted: false);
+        } catch (DomainException) {
+            return $this->block($run, $state, 'Identitas atau isi varian berubah. Buat pratinjau baru.');
+        } catch (RuntimeException) {
+            return $this->wait($run, $state, 'Snapshot marketplace belum dapat diperiksa. Coba lagi.', attempted: false);
+        }
+
+        if ($pin['status'] === 'absent') return $this->verified($run, $state, $pin, 'already_absent');
+
+        // End this transaction before calling a marketplace. An existing marker is readback-only.
+        abort_if(DB::transactionLevel() !== 0, 503, 'Pencatatan percobaan tidak tersedia.');
+        DB::transaction(function () use ($run, $state, $account): void {
+            $this->assertCurrentOwner($run, $state['plan']);
+            $this->attempts($run)->insert([
+                'id' => (string) Str::uuid(), 'run_id' => $run->id, 'account_key' => $account,
+                'attempted_at' => now(), 'created_at' => now(), 'updated_at' => now(),
+            ]);
+        });
+
+        try {
+            $lease->renew();
+            $this->gateway->delete($account, $fresh, $pin['variant_id'], $run->id);
+        } catch (MobileVariantDeletionRejected) {
+            return $this->block($run, $state, 'Marketplace menolak penghapusan varian.', rejected: true);
+        } catch (Throwable) {
+            return $this->wait($run, $state, 'Hasil pengiriman belum pasti. Periksa status marketplace.');
+        }
+        return $this->readAttempt($run, $state, $pin, $lease);
+    }
+
+    private function readAttempt(object $run, array $state, array $pin, MarketplaceStockMirrorLease $lease): array
+    {
+        try {
+            $fresh = $this->gateway->readback($run->source_product_id, $pin);
+            if (! $this->sameProduct($pin, $fresh)
+                || in_array($pin['variant_id'], array_column($fresh['variants'], 'id'), true)
+                || $pin['contract'] !== $this->gateway->contract($fresh, null)
+                || ($pin['account_key'] !== self::TIKTOK
+                    && $pin['survivor_fingerprint'] !== $this->identity->fingerprint($fresh['variants']))) {
+                return $this->wait($run, $state, 'Varian belum terbukti hilang dengan semua varian lain tetap sesuai.');
+            }
+            $lease->renew();
+        } catch (RuntimeException|DomainException) {
+            return $this->wait($run, $state, 'Hasil marketplace belum dapat diverifikasi.');
+        }
+        return $this->verified($run, $state, $pin, 'verified');
+    }
+
+    private function assertPin(array $pin, array $fresh, string $sku): void
+    {
+        if (! $this->sameProduct($pin, $fresh)) throw new DomainException('Produk tujuan berubah.');
+        $present = $pin['status'] === 'present';
+        $matches = array_values(array_filter($fresh['variants'], static fn (array $variant): bool => $variant['seller_sku'] === $sku));
+        if (($present && (count($matches) !== 1 || $this->identity->fingerprint($matches[0]) !== $this->identity->fingerprint($pin['target'])
+                    || count($fresh['variants']) < 2))
+            || (! $present && ($matches !== [] || in_array($pin['listed_variant_id'], array_column($fresh['variants'], 'id'), true)))) {
+            throw new DomainException('Identitas target berubah.');
+        }
+        foreach ($fresh['sku_owners'] as $owner) {
+            if ($owner['seller_sku'] === $sku && (! $present || (string) $owner['product_id'] !== $pin['product_id']
+                || (string) $owner['variant_id'] !== $pin['variant_id'])) {
+                throw new DomainException('Pemilik SKU berubah.');
+            }
+        }
+        $survivors = array_values(array_filter($fresh['variants'], static fn (array $v): bool => $v['id'] !== $pin['variant_id']));
+        if ($pin['survivor_fingerprint'] !== $this->identity->fingerprint($survivors)
+            || ($present && $pin['contract'] !== $this->gateway->contract($fresh, $pin['variant_id']))) {
+            throw new DomainException('Isi varian tersisa berubah.');
+        }
+    }
+
+    private function sameProduct(array $pin, array $snapshot): bool
+    {
+        return $snapshot['complete'] && $snapshot['account_key'] === $pin['account_key']
+            && $snapshot['shop_id'] === $pin['shop_id'] && $snapshot['product_id'] === $pin['product_id'];
+    }
+
+    private function assertTiktokAvailable(object $run, array $pin): void
+    {
+        StockHubTiktokVariantInterlock::assertRepairAvailable($run->source_product_id, $pin['product_id']);
+        StockHubTiktokVariantInterlock::assertAdditionAvailable($run->source_product_id, $pin['product_id']);
+    }
+
+    private function owner(object $run): array
+    {
+        $source = DB::table('marketplace_listings')->where([
+            'account_key' => self::AGNI, 'remote_product_id' => $run->source_product_id, 'remote_variant_id' => $run->source_variant_id,
+        ])->whereRaw('is_active IS TRUE')->get();
+        if ($source->count() !== 1) throw new DomainException('Pemilik listing Agni tidak jelas.');
+        $id = (int) $source->first()->stock_master_id;
+        $stock = DB::table('stock_master')->where('id', $id)->first();
+        if ($stock === null) throw new DomainException('Stock Master tidak ditemukan.');
+        $listings = [];
+        foreach (DB::table('marketplace_listings')->where('stock_master_id', $id)
+            ->selectRaw('*, CASE WHEN is_active IS TRUE THEN 1 ELSE 0 END AS active')->get() as $listing) {
+            $listings[$listing->account_key] = [
+                'product_id' => (string) $listing->remote_product_id, 'variant_id' => (string) $listing->remote_variant_id,
+                'seller_sku' => $listing->seller_sku, 'is_active' => (bool) $listing->active,
+            ];
+        }
+        return ['stock_master_id' => $id, 'stock' => $stock, 'listings' => $listings];
+    }
+
+    private function assertStockSku(object $stock, string $sku): void
+    {
+        if (! in_array($sku, [$stock->internal_sku, $stock->shopee_seller_sku], true)
+            || DB::table('stock_master')->where('id', '<>', $stock->id)
+                ->where(fn ($q) => $q->where('internal_sku', $sku)->orWhere('shopee_seller_sku', $sku))->exists()) {
+            throw new DomainException('Pemilik SKU Stock Master tidak jelas.');
+        }
+    }
+
+    private function assertCurrentOwner(object $run, array $plan): void
+    {
+        MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
+        $owner = $this->owner($run);
+        $this->assertStockSku($owner['stock'], $plan['seller_sku']);
+        if ($owner['stock_master_id'] !== $plan['stock_master_id']) throw new DomainException('Pemilik varian berubah.');
+        foreach ($plan['pins'] as $account => $pin) {
+            $listing = $owner['listings'][$account] ?? [];
+            if (($listing['product_id'] ?? null) !== $pin['listed_product_id'] || ($listing['variant_id'] ?? null) !== $pin['listed_variant_id']
+                || ($account === $run->phase && $pin['status'] === 'present'
+                    && (! ($listing['is_active'] ?? false) || $listing['seller_sku'] !== $plan['seller_sku']))) {
+                throw new DomainException('Relasi varian berubah.');
+            }
+        }
+    }
+
+    private function verified(object $run, array $state, array $pin, string $outcome): array
+    {
+        return DB::transaction(function () use ($run, $state, $pin, $outcome): array {
+            MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
+            $product = $pin['product_id'] ?? $pin['listed_product_id'];
+            $variant = $pin['variant_id'] ?? $pin['listed_variant_id'];
+            if ($product !== null && $variant !== null) {
+                $this->reconciler->markVerified($pin['account_key'], $product, $variant, (int) $run->stock_master_id, $pin['shop_id']);
+            }
+            $this->attempts($run)->where('account_key', $run->phase)->update(['outcome' => $outcome, 'updated_at' => now()]);
+            $state['results'][$run->phase] = $outcome;
+            unset($state['message']);
+            foreach ($state['plan']['order'] as $account) {
+                if (! isset($state['results'][$account])) return $this->save($run, $state, 'running', $account);
+            }
+            $this->release($run);
+            return $this->save($run, $state, 'completed', 'complete');
+        });
+    }
+
+    private function block(object $run, array $state, string $message, bool $rejected = false): array
+    {
+        return DB::transaction(function () use ($run, $state, $message, $rejected): array {
+            if ($rejected) {
+                $this->attempts($run)->where('account_key', $run->phase)->update(['outcome' => 'rejected', 'updated_at' => now()]);
+            }
+            if (isset($state['plan']['pins'][$run->phase])) $state['results'][$run->phase] = $rejected ? 'rejected' : 'blocked';
+            $state['message'] = $message;
+            $this->release($run);
+            return $this->save($run, $state, 'blocked', $run->phase);
+        });
+    }
+
+    private function wait(object $run, array $state, string $message, bool $attempted = true): array
+    {
+        $state['message'] = $message;
+        return $this->save($run, $state, $attempted ? 'reconciliation_required' : 'running', $run->phase);
+    }
+
+    private function save(object $run, array $state, string $status, string $phase): array
+    {
+        $this->runs()->where('id', $run->id)->update([
+            'state' => json_encode($state, JSON_THROW_ON_ERROR), 'status' => $status, 'phase' => $phase, 'updated_at' => now(),
+        ]);
+        return $this->show($run->id);
+    }
+
+    private function release(object $run): void
+    {
+        DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)
+            ->where('delete_run_id', $run->id)->update(['delete_run_id' => null]);
+    }
+
+    private function serialized(string $id, callable $operation): array
+    {
+        $claim = Cache::lock('mobile-variant-deletion:'.$id, 900);
+        abort_unless($claim->get(), 409, 'Langkah penghapusan masih berjalan.');
+        try {
+            return $operation($this->runs()->where('id', $id)->firstOrFail());
+        } finally {
+            $claim->release();
+        }
+    }
+
+    private function replay(object $run, string $product, string $variant): array
+    {
+        abort_unless($run->source_product_id === $product && $run->source_variant_id === $variant, 409, 'Kunci permintaan sudah digunakan.');
+        return $this->present($run);
+    }
+
+    private function present(object $run): array
+    {
+        $state = $this->state($run);
+        $plan = $state['plan'] ?? [];
+        $attempts = $this->attempts($run)->get()->keyBy('account_key');
+        $accounts = [];
+        foreach ([self::GITA, self::TIKTOK, self::AGNI] as $account) {
+            $pin = $plan['pins'][$account] ?? [];
+            $attempt = $attempts->get($account);
+            $accounts[$account] = [
+                'account_key' => $account, 'product_id' => $pin['product_id'] ?? null, 'variant_id' => $pin['variant_id'] ?? null,
+                'status' => $state['results'][$account] ?? ($attempt ? 'uncertain' : ($pin['status'] ?? 'waiting')),
+                'attempted_at' => $attempt?->attempted_at,
+            ];
+        }
+        return [
+            'id' => $run->id, 'source_product_id' => $run->source_product_id, 'source_variant_id' => $run->source_variant_id,
+            'status' => $run->status, 'phase' => $run->phase, 'revision' => $plan['revision'] ?? null,
+            'seller_sku' => $plan['seller_sku'] ?? null, 'variant_name' => $plan['variant_name'] ?? null,
+            'stock_qty' => $plan['stock_qty'] ?? null, 'accounts' => $accounts, 'message' => $state['message'] ?? null,
+            'can_prepare' => in_array($run->status, ['draft', 'ready'], true), 'can_confirm' => $run->status === 'ready',
+            'can_step' => in_array($run->status, ['running', 'reconciliation_required'], true),
+        ];
+    }
+
+    private function state(object $run): array
+    {
+        return json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    private function runs(): Builder
+    {
+        return DB::table('mobile_variant_deletion_runs');
+    }
+
+    private function attempts(object $run): Builder
+    {
+        return DB::table('mobile_variant_deletion_attempts')->where('run_id', $run->id);
+    }
+}
