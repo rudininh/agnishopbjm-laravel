@@ -10,7 +10,7 @@
       <div>
         <p class="variant-entry-eyebrow">VARIAN PRODUK</p>
         <h2 id="variant-entry-title">Kelola varian di 3 marketplace</h2>
-        <p>Pilih produk Shopee Agni di bawah untuk menambah atau mengedit variannya. Harga dan foto Gita serta TikTok dapat berbeda; stok mengikuti Stock Master.</p>
+        <p>Pilih produk Shopee Agni di bawah untuk menambah, mengedit, atau menghapus variannya. Harga dan foto Gita serta TikTok dapat berbeda; stok mengikuti Stock Master.</p>
         <div class="variant-entry-channels" aria-label="Marketplace yang dikelola">
           <span>Shopee AgniShopBJM</span><span>Shopee GitaCollectionBJM</span><span>TikTok AgniShopBJM</span>
         </div>
@@ -35,7 +35,7 @@
           <code>{{ lanAccessUrl }}</code>.
         </li>
         <li>Jika suatu saat alamat tersebut berubah, cari IP komputer melalui Command Prompt dengan menjalankan <code>ipconfig</code>, lalu gunakan nilai IPv4 Address pada jaringan yang sedang dipakai.</li>
-        <li>Pilih produk Agni untuk melihat varian, mengubah harga, atau memulai proses varian tiga marketplace.</li>
+        <li>Pilih produk Agni untuk melihat varian, mengubah harga, atau memulai proses tambah, edit, dan hapus varian tiga marketplace.</li>
       </ol>
     </details>
 
@@ -178,7 +178,7 @@
             <span>Stok Shopee Agni: {{ product.shopee_stock ?? '—' }}</span>
             <span v-if="product.updated_at"> · Data {{ formatCachedAt(product.updated_at) }}</span>
           </div>
-          <span class="product-variant-action">Buka untuk tambah atau edit varian ›</span>
+          <span class="product-variant-action">Buka untuk tambah, edit, atau hapus varian ›</span>
           <div class="destination-list">
             <div v-for="account in comparisonAccounts" :key="account.key" :class="['destination-card', destinationSummary(product, account.key).tone]">
               <strong>{{ account.label }}</strong>

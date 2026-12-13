@@ -63,7 +63,7 @@ test('editor entry is visible before selecting a product and each card explains 
   const view = await detail(t)
   assert.match(view.text(view.root), /Kelola varian di 3 marketplace/)
   const card = view.all().find(el => el.props.class === 'product-card')
-  assert.match(view.text(card), /Buka untuk tambah atau edit varian/)
+  assert.match(view.text(card), /Buka untuk tambah, edit, atau hapus varian/)
   assert.ok(view.all().some(el => el.type === 'a' && el.props.href === '#agni-product-search'))
 })
 
