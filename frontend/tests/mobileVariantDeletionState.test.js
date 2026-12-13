@@ -14,7 +14,7 @@ const run = (status, extra = {}) => {
   const statuses = status === 'draft' ? ['waiting', 'waiting', 'waiting'] : shops.map((key, index) =>
     index < shops.indexOf(phase) ? 'verified' : 'present')
   const accounts = Object.fromEntries(shops.map((key, index) => [key, {
-    account_key: key, status: statuses[index], attempted_at: statuses[index] === 'verified' ? 'yesterday' : null,
+    account_key: key, status: statuses[index], attempted_at: statuses[index] === 'verified' ? '2026-12-13 08:00:00' : null,
     ...extra.accounts?.[key],
   }]))
   return {
@@ -87,20 +87,23 @@ test('concurrent step clicks share one dispatch and stop at an uncertain account
   await Promise.resolve()
   assert.equal(writes, 1)
   finish(response(run('reconciliation_required', { can_step: true,
-    accounts: { [gita]: { attempted_at: 'yesterday', status: 'uncertain' } } })))
+    accounts: { [gita]: { attempted_at: '2026-12-13 08:00:00', status: 'uncertain' } } })))
   await Promise.all([first, second])
   await runner.step()
   assert.equal(writes, 1)
 })
 
-test('confirm sends the prepared revision and advances only through safe stages', async () => {
+test('confirm sends the prepared revision and can advance past a shop where the SKU was already absent', async () => {
   const calls = []
   const runner = createVariantDeletionRunner({
     show: async () => response(run('ready', { can_confirm: true, revision: 'a'.repeat(64) })),
     confirm: async (id, payload) => { calls.push([id, payload]); return response(running()) },
     step: async () => {
       calls.push('step')
-      return response(calls.length === 2 ? running({ phase: tiktok }) : run('blocked', { phase: tiktok }))
+      return response(calls.length === 2 ? running({
+        phase: tiktok,
+        accounts: { [gita]: { status: 'already_absent', attempted_at: null } },
+      }) : run('blocked', { phase: tiktok }))
     },
   }, { getItem: () => runId })
   await runner.selectProduct('100')
@@ -137,6 +140,12 @@ for (const [description, corrupt] of [
   ['unknown phase with no accounts', value => ({ ...value, phase: 'unknown', accounts: {} })],
   ['different run UUID', value => ({ ...value, id: 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' })],
   ['skipped account phase', () => running({ phase: agni })],
+  ['verified prior deletion without an attempt marker', value => ({
+    ...value, accounts: { ...value.accounts, [gita]: { ...value.accounts[gita], attempted_at: null } },
+  })],
+  ['verified prior deletion with a malformed attempt timestamp', value => ({
+    ...value, accounts: { ...value.accounts, [gita]: { ...value.accounts[gita], attempted_at: 'invalid timestamp' } },
+  })],
   ['next account without evidence of previous deletion', value => ({
     ...value, accounts: { ...value.accounts, [gita]: { ...value.accounts[gita], status: 'present' } },
   })],

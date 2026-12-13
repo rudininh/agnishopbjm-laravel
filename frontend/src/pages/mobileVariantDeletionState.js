@@ -10,6 +10,8 @@ export const deletionShops = [
 const shopKeys = deletionShops.map(({ key }) => key)
 const terminalStatuses = ['completed', 'blocked', 'cancelled']
 const resolvedStatuses = ['verified', 'already_absent']
+const attemptedStatuses = ['verified', 'uncertain', 'rejected']
+const attemptTimestamp = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/
 const accountStatuses = ['waiting', 'present', 'absent', 'uncertain', ...resolvedStatuses, 'blocked', 'rejected']
 const phasesByStatus = {
   draft: ['prepare'],
@@ -48,14 +50,16 @@ function validRun(run, productId) {
   if (run.can_confirm && !/^[a-f0-9]{64}$/.test(run.revision ?? '')) return false
   if (!shopKeys.every(key => {
     const account = run.accounts?.[key]
-    return account?.account_key === key && accountStatuses.includes(account.status)
-      && (account.attempted_at === null || (typeof account.attempted_at === 'string' && account.attempted_at.length > 0))
+    if (account?.account_key !== key || !accountStatuses.includes(account.status)) return false
+    if (!attemptedStatuses.includes(account.status)) return account.attempted_at === null
+    return typeof account.attempted_at === 'string' && attemptTimestamp.test(account.attempted_at)
+      && Number.isFinite(Date.parse(account.attempted_at.replace(' ', 'T')))
   })) return false
   if (run.status === 'completed') return deletionVerified(run)
   if (run.status === 'running') {
     const account = run.accounts[run.phase]
     // A concurrent read can see a journaled attempt before the write finishes.
-    return canDispatchDeletion(run) || (account.status === 'uncertain' && account.attempted_at !== null)
+    return canDispatchDeletion(run) || account.status === 'uncertain'
   }
   return true
 }

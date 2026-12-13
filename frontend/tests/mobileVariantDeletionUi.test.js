@@ -6,7 +6,7 @@ import { loadComponent, mount, tick } from './vueRendererSupport.js'
 const shops = ['Shopee GitaCollectionBJM', 'TikTok AgniShopBJM', 'Shopee AgniShopBJM']
 const keys = ['shopee-gitacollectionbjm', 'tiktok-agnishopbjm', 'shopee-agnishopbjm']
 const accountResults = statuses => Object.fromEntries(keys.map((key, index) => [key, {
-  account_key: key, status: statuses[index], attempted_at: ['uncertain', 'verified'].includes(statuses[index]) ? 'yesterday' : null,
+  account_key: key, status: statuses[index], attempted_at: ['uncertain', 'verified'].includes(statuses[index]) ? '2026-12-13 08:00:00' : null,
 }]))
 
 async function panel(t, run) {
