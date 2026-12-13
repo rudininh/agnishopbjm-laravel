@@ -123,6 +123,38 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertSame([22], $writes);
     }
 
+    /** @dataProvider ambiguousShopeeResponses */
+    public function test_ambiguous_shopee_response_remains_uncertain(string $scenario): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, $scenario);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        $this->assertSame([22], $writes);
+    }
+
+    public static function ambiguousShopeeResponses(): array
+    {
+        return [['generic_shopee'], ['conflicting_shopee']];
+    }
+
+    public function test_unclassified_tiktok_product_error_is_uncertain(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'generic_tiktok');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        $this->assertSame([22, 33], $writes);
+    }
+
+    public function test_equivalent_tiktok_survivor_measurements_verify_after_marketplace_reformats_units(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'equivalent_units');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::AGNI);
+        $this->assertSame([22, 33], $writes);
+    }
+
     public function test_destructive_redirect_is_uncertain_and_is_not_followed(): void
     {
         $writes = [];
@@ -183,7 +215,7 @@ class MobileVariantDeletionRunTest extends TestCase
                 return ['shop_id' => (string) $shop, 'product_id' => $products[$shop], 'variants' => $variants, 'sku_owners' => []];
             });
         $tiktok = null;
-        if (in_array($scenario, ['pending', 'package_drift'], true)) {
+        if (in_array($scenario, ['pending', 'package_drift', 'equivalent_units', 'generic_tiktok'], true)) {
             $tiktok = $this->tiktokFixture($stock, $scenario);
         } else {
             $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
@@ -204,6 +236,7 @@ class MobileVariantDeletionRunTest extends TestCase
                     $this->assertSame($tiktok['skus'][1][$field], $request['skus'][0][$field]);
                 }
                 $writes[] = 33;
+                if ($scenario === 'generic_tiktok') return Http::response(['code' => 12059999, 'message' => 'Unclassified error']);
                 return Http::response(['code' => 0, 'data' => []]);
             }
             parse_str(parse_url($request->url(), PHP_URL_QUERY), $query);
@@ -224,6 +257,12 @@ class MobileVariantDeletionRunTest extends TestCase
             }
             if ($shop === 22 && $scenario === 'malformed') {
                 return Http::response(['error' => 'product.error_busi', 'message' => ['unexpected']]);
+            }
+            if ($shop === 22 && $scenario === 'generic_shopee') {
+                return Http::response(['error' => 'product.error', 'message' => 'Unclassified error']);
+            }
+            if ($shop === 22 && $scenario === 'conflicting_shopee') {
+                return Http::response(['error' => 'product.error_busi', 'response' => ['deleted' => true]]);
             }
             if ($shop === 22 && $scenario === 'redirect') {
                 if (($options['allow_redirects'] ?? true) !== false) $writes[] = 'redirect_allowed';
@@ -281,7 +320,7 @@ class MobileVariantDeletionRunTest extends TestCase
                 'sales_attributes' => [['id' => 'color', 'name' => 'Color', 'value_name' => $color]],
                 'price' => ['currency' => 'IDR', 'sale_price' => '10000'],
                 'sku_weight' => ['value' => '0.5', 'unit' => 'KILOGRAM'],
-                'sku_dimensions' => ['length' => '3', 'width' => '2', 'height' => '1', 'unit' => 'CENTIMETER'],
+                'sku_dimensions' => ['length' => '5.08', 'width' => '2.54', 'height' => '2.54', 'unit' => 'CENTIMETER'],
                 'pre_sale' => ['type' => 'NONE'],
                 'inventory' => [['warehouse_id' => 'wh', 'quantity' => 2]]];
         }
@@ -291,7 +330,18 @@ class MobileVariantDeletionRunTest extends TestCase
         $readback = $this->mock(StockHubTiktokVariantGateway::class);
         $readback->shouldReceive('targetShop')->andReturn('33');
         $readback->shouldReceive('assertTargetShop')->with('33');
-        $first = $readback->shouldReceive('target')->with('300')->once()->ordered();
+        if ($scenario === 'generic_tiktok') {
+            $readback->shouldReceive('target')->never();
+            return ['id' => '300', 'skus' => $skus];
+        }
+        if ($scenario === 'equivalent_units') {
+            $reformatted = $skus[1];
+            $reformatted['sku_weight'] = ['value' => '500', 'unit' => 'GRAM'];
+            $reformatted['sku_dimensions'] = ['length' => '2', 'width' => '1', 'height' => '1', 'unit' => 'INCH'];
+            $readback->shouldReceive('target')->with('300', true)->once()->andReturn(['id' => '300', 'skus' => [$reformatted]]);
+            return ['id' => '300', 'skus' => $skus];
+        }
+        $first = $readback->shouldReceive('target')->with('300', true)->once()->ordered();
         if ($scenario === 'package_drift') {
             $changed = $skus[1];
             $changed['sku_weight']['value'] = '0.8';
@@ -299,7 +349,7 @@ class MobileVariantDeletionRunTest extends TestCase
         } else {
             $first->andThrow(new \DomainException('Audit pending'));
         }
-        $readback->shouldReceive('target')->with('300')->once()->ordered()->andReturn(['id' => '300', 'skus' => [$skus[1]]]);
+        $readback->shouldReceive('target')->with('300', true)->once()->ordered()->andReturn(['id' => '300', 'skus' => [$skus[1]]]);
         return ['id' => '300', 'skus' => $skus];
     }
 }

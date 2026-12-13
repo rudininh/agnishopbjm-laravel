@@ -84,7 +84,10 @@ final class MobileVariantDeletionRunService
                 foreach ($plan['pins'] as $account => &$pin) {
                     if ($pin['status'] === 'present') {
                         $pin['contract'] = $this->gateway->contract($views[$account], $pin['variant_id']);
-                        if ($account === self::TIKTOK) $this->assertTiktokAvailable($run, $pin);
+                        if ($account === self::TIKTOK) {
+                            $pin['normalized_measurements'] = true;
+                            $this->assertTiktokAvailable($run, $pin);
+                        }
                     }
                     $pin['target'] = collect($views[$account]['variants'])->firstWhere('id', $pin['variant_id']);
                     $pin['listed_product_id'] = $owner['listings'][$account]['product_id'] ?? null;
@@ -246,7 +249,7 @@ final class MobileVariantDeletionRunService
             $fresh = $this->gateway->readback($run->source_product_id, $pin);
             if (! $this->sameProduct($pin, $fresh)
                 || in_array($pin['variant_id'], array_column($fresh['variants'], 'id'), true)
-                || $pin['contract'] !== $this->gateway->contract($fresh, null)
+                || $pin['contract'] !== $this->gateway->contract($fresh, null, $pin['normalized_measurements'] ?? false)
                 || ($pin['account_key'] !== self::TIKTOK
                     && $pin['survivor_fingerprint'] !== $this->identity->fingerprint($fresh['variants']))) {
                 return $this->wait($run, $state, 'Varian belum terbukti hilang dengan semua varian lain tetap sesuai.');
@@ -276,7 +279,7 @@ final class MobileVariantDeletionRunService
         }
         $survivors = array_values(array_filter($fresh['variants'], static fn (array $v): bool => $v['id'] !== $pin['variant_id']));
         if ($pin['survivor_fingerprint'] !== $this->identity->fingerprint($survivors)
-            || ($present && $pin['contract'] !== $this->gateway->contract($fresh, $pin['variant_id']))) {
+            || ($present && $pin['contract'] !== $this->gateway->contract($fresh, $pin['variant_id'], $pin['normalized_measurements'] ?? false))) {
             throw new DomainException('Isi varian tersisa berubah.');
         }
     }

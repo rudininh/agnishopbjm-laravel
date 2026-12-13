@@ -308,11 +308,14 @@ class OrphanVariantGateway
     {
         if (array_key_exists('message', $body) && ! is_string($body['message'])) return false;
         $response = $shopee ? 'response' : 'data';
-        if (array_key_exists($response, $body) && ! is_array($body[$response])) return false;
+        if (array_key_exists($response, $body) && $body[$response] !== []) return false;
+        if (array_key_exists($shopee ? 'code' : 'error', $body)
+            || array_key_exists($shopee ? 'data' : 'response', $body)
+            || array_key_exists('success', $body) || array_key_exists('accepted', $body)) return false;
         if ($shopee) {
-            return in_array($body['error'] ?? null, ['product.error', 'product.error_busi', 'product.invalid', 'product.error_param', 'error_param'], true);
+            return ($body['error'] ?? null) === 'product.error_busi';
         }
-        $code = $body['code'] ?? null;
-        return (is_int($code) || is_string($code)) && preg_match('/^1205[0-9]{4}$/D', (string) $code) === 1;
+        // The missing V2 category error rejects the request before applying an edit.
+        return in_array($body['code'] ?? null, [12052217, '12052217'], true);
     }
 }

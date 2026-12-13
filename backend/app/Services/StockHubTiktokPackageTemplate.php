@@ -75,6 +75,19 @@ class StockHubTiktokPackageTemplate
         } catch (\DomainException) { return false; }
     }
 
+    public function canonicalMeasurement(array $measurement, string $kind): array
+    {
+        $unit = $kind === 'weight' ? 'KILOGRAM' : 'CENTIMETER';
+        $factor = $this->factor($measurement['unit'] ?? null, $kind);
+        $result = ['unit' => $unit];
+        foreach ($kind === 'weight' ? ['value'] : ['length', 'width', 'height'] as $key) {
+            $number = $this->number($measurement[$key] ?? null);
+            if ($number === null) throw new \DomainException('Ukuran paket SKU TikTok belum lengkap.');
+            $result[$key] = sprintf('%.6F', (float) $number * $factor);
+        }
+        return $result;
+    }
+
     private function convert(mixed $value, string $from, string $to, string $kind): string
     {
         $number = $this->number($value);

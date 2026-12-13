@@ -13,6 +13,7 @@ final class MobileVariantDeletionGateway
         private StockHubTiktokVariantGateway $tiktokReadback,
         private TiktokPartialEditSkuPayloadBuilder $tiktokPayload,
         private MobileVariantDeletionIdentity $identity,
+        private StockHubTiktokPackageTemplate $packages,
     ) {}
 
     public function snapshot(string $accountKey, string $sourceProductId): array
@@ -57,20 +58,29 @@ final class MobileVariantDeletionGateway
         }
 
         $shop = $this->tiktokReadback->targetShop();
-        $product = $this->tiktokReadback->target($pin['product_id']);
+        $product = $this->tiktokReadback->target($pin['product_id'], normalizeMeasurements: true);
         $this->tiktokReadback->assertTargetShop($shop);
         $variants = array_map(static fn (array $sku): array => ['id' => (string) $sku['id']], $product['skus']);
         return ['account_key' => $account, 'product_id' => $pin['product_id'], 'shop_id' => $shop,
             'complete' => true, 'variants' => $variants, 'detail' => $product];
     }
 
-    public function contract(array $snapshot, ?string $excludedVariant): string
+    public function contract(array $snapshot, ?string $excludedVariant, bool $normalizeMeasurements = true): string
     {
         $detail = $snapshot['detail'];
         if ($detail === null) return hash('sha256', '[]');
 
         if ($snapshot['account_key'] === 'tiktok-agnishopbjm') {
             $rows = $this->tiktokPayload->retainedSkus($detail, $excludedVariant === null ? [] : [$excludedVariant]);
+            if ($normalizeMeasurements) {
+                foreach ($rows as &$row) {
+                    foreach (['weight', 'dimensions'] as $kind) {
+                        $field = 'sku_'.$kind;
+                        if (isset($row[$field])) $row[$field] = $this->packages->canonicalMeasurement($row[$field], $kind);
+                    }
+                }
+                unset($row);
+            }
         } else {
             $rows = array_values(array_filter($detail['models'], static fn (array $model): bool =>
                 (string) $model['model_id'] !== $excludedVariant));
