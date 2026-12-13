@@ -92,6 +92,17 @@ class MarketplaceApiService
         );
     }
 
+    public function assertTiktokPartialEditAvailable(string $productId): void
+    {
+        $context = $this->activeTiktokContext();
+        $shop = trim((string) ($context['shop_id'] ?? ''));
+        MobileVariantInterlock::assertDeletionTargetAvailable(
+            StockHubTiktokProductGateway::TARGET,
+            trim($productId),
+            $shop !== '' ? $shop : null,
+        );
+    }
+
     public function partialEditTiktokProduct(string $productId, array $payload): array
     {
         $productId = trim($productId);
@@ -113,6 +124,7 @@ class MarketplaceApiService
             ], $request, []);
         }
 
+        MobileVariantInterlock::assertDeletionTargetAvailable(StockHubTiktokProductGateway::TARGET, $productId, $shopId);
         $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($body === false) {
             return $this->catalogResult(false, 'Payload TikTok tidak bisa diencode.', [

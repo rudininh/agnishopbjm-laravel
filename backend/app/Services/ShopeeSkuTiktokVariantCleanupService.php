@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use RuntimeException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Throwable;
 
 final class ShopeeSkuTiktokVariantCleanupService
@@ -329,8 +330,13 @@ final class ShopeeSkuTiktokVariantCleanupService
                 return;
             }
 
-            try { StockHubTiktokVariantInterlock::assertRepairAvailable(null, $productId); }
-            catch (\DomainException $e) {
+            try {
+                StockHubTiktokVariantInterlock::assertRepairAvailable(null, $productId);
+                $this->marketplaceApi->assertTiktokPartialEditAvailable($productId);
+            } catch (ConflictHttpException $e) {
+                $this->persistProductFailure($items, 'failed', 'mobile_variant_pending', ['message' => $e->getMessage()], $owner);
+                return;
+            } catch (\DomainException $e) {
                 $this->persistProductFailure($items, 'failed', 'tiktok_repair_pending', ['message' => $e->getMessage()], $owner);
                 return;
             }

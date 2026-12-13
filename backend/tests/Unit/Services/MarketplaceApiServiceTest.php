@@ -16,6 +16,9 @@ class MarketplaceApiServiceTest extends TestCase
     {
         parent::setUp();
 
+        (require database_path('migrations/2026_11_30_000001_create_mobile_variant_tables.php'))->up();
+        (require database_path('migrations/2026_12_13_000001_create_mobile_variant_deletion_tables.php'))->up();
+
         Schema::create('shopee_tokens', function (Blueprint $table): void {
             $table->id();
             $table->string('account_key')->nullable();
@@ -161,6 +164,27 @@ class MarketplaceApiServiceTest extends TestCase
                 && $this->hasValidTiktokSignature($path, $query, $body);
         });
         Http::assertSentCount(1);
+    }
+
+    public function test_partial_edit_tiktok_cannot_send_to_a_pinned_deletion_target(): void
+    {
+        $id = (string) \Illuminate\Support\Str::uuid();
+        DB::table('mobile_variant_deletion_runs')->insert([
+            'id' => $id, 'request_key' => $id, 'source_product_id' => '100', 'source_variant_id' => '101',
+            'status' => 'reconciliation_required', 'phase' => 'tiktok-agnishopbjm',
+            'state' => json_encode(['plan' => ['pins' => [
+                'tiktok-agnishopbjm' => ['product_id' => '888', 'shop_id' => 'shop-888'],
+            ]]]),
+        ]);
+        DB::table('mobile_variant_guards')->insert(['source_product_id' => '100', 'delete_run_id' => $id]);
+        Http::fake(['https://tiktok.test/*' => Http::response(['code' => 0])]);
+
+        try {
+            app(MarketplaceApiService::class)->partialEditTiktokProduct('888', ['skus' => []]);
+            $this->fail('The legacy partial edit reached a reserved product.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException) {
+            Http::assertNothingSent();
+        }
     }
 
     public function test_fetch_shopee_models_uses_get_model_list_and_returns_safe_metadata(): void
