@@ -11,6 +11,7 @@ use App\Http\Controllers\MarketplaceImportController;
 use App\Http\Controllers\MarketplaceProductPublicationController;
 use App\Http\Controllers\MarketplaceWebhookController;
 use App\Http\Controllers\MobileProductController;
+use App\Http\Controllers\MobileVariantController;
 use App\Http\Controllers\OrderController;
 use App\Http\Controllers\OmnichannelController;
 use App\Http\Controllers\PosController;
@@ -25,7 +26,16 @@ use App\Http\Controllers\MarketplaceStockMirrorController;
 use App\Http\Controllers\StockHubTiktokProductController;
 use App\Http\Controllers\StockHubGitaProductController;
 use App\Http\Controllers\StockHubTiktokVariantController;
+use App\Http\Controllers\StockHubTiktokVariantRepairController;
 use App\Http\Controllers\StockHubTiktokVariantBatchController;
+use App\Http\Controllers\StockHubAgniSkuController;
+
+Route::prefix('stock-hub/agni-skus')->group(function (): void {
+    Route::get('source/{productId}', [StockHubAgniSkuController::class, 'source'])->whereNumber('productId');
+    Route::post('runs', [StockHubAgniSkuController::class, 'start']);
+    Route::post('runs/{runId}/step', [StockHubAgniSkuController::class, 'step'])->whereUuid('runId');
+    Route::post('runs/{runId}/recover', [StockHubAgniSkuController::class, 'recover'])->whereUuid('runId');
+});
 
 Route::prefix('stock-hub/tiktok-variant-batches')->group(function (): void {
     Route::post('runs', [StockHubTiktokVariantBatchController::class, 'start']);
@@ -36,11 +46,18 @@ Route::prefix('stock-hub/tiktok-variant-batches')->group(function (): void {
     Route::post('runs/{runId}/resume', [StockHubTiktokVariantBatchController::class, 'resume'])->whereUuid('runId');
 });
 
+Route::prefix('stock-hub/tiktok-variant-repairs')->group(function (): void {
+    Route::post('runs', [StockHubTiktokVariantRepairController::class, 'start']);
+    Route::get('source/{productId}', [StockHubTiktokVariantRepairController::class, 'source'])->whereNumber('productId');
+    Route::get('runs/{runId}', [StockHubTiktokVariantRepairController::class, 'show'])->whereUuid('runId');
+    Route::post('runs/{runId}/step', [StockHubTiktokVariantRepairController::class, 'step'])->whereUuid('runId');
+});
 Route::prefix('stock-hub/tiktok-variants')->group(function (): void {
     Route::post('runs', [StockHubTiktokVariantController::class, 'start']);
     Route::get('source/{productId}', [StockHubTiktokVariantController::class, 'source'])->whereNumber('productId');
     Route::get('runs/{runId}', [StockHubTiktokVariantController::class, 'show'])->whereUuid('runId');
     Route::post('runs/{runId}/step', [StockHubTiktokVariantController::class, 'step'])->whereUuid('runId');
+    Route::post('runs/{runId}/missing', [StockHubTiktokVariantController::class, 'missing'])->whereUuid('runId');
 });
 
 Route::prefix('marketplace/tiktok-product-creation')->group(function (): void {
@@ -221,11 +238,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('orders', [OrderController::class, 'index']);
     Route::get('orders/{order}', [OrderController::class, 'show']);
 
-    Route::prefix('mobile/stock-master')->group(function () {
-        Route::get('search', [MobileProductController::class, 'searchStockMaster']);
-        Route::post('adjustments', [MobileProductController::class, 'adjustStockMaster']);
-        Route::get('adjustments', [MobileProductController::class, 'stockMasterAdjustmentHistory']);
-    });
 });
 Route::get('pos/stock-master-products', [PosController::class, 'stockMasterProducts']);
 Route::post('pos/offline-orders', [PosController::class, 'checkout']);
@@ -234,7 +246,24 @@ Route::post('pos/offline-orders', [PosController::class, 'checkout']);
 Route::prefix('mobile')->group(function () {
     Route::get('products', [MobileProductController::class, 'index']);
     Route::get('products/detail', [MobileProductController::class, 'show']);
-    Route::post('products/update-stock-price', [MobileProductController::class, 'updateStockPrice']);
-    Route::post('products/update-cost-price', [MobileProductController::class, 'updateCostPrice']);
     Route::get('products/profit-calculation', [MobileProductController::class, 'profitCalculation']);
+    Route::prefix('stock-master')->group(function () {
+        Route::get('search', [MobileProductController::class, 'searchStockMaster']);
+        Route::post('adjustments', [MobileProductController::class, 'adjustStockMaster']);
+        Route::get('adjustments', [MobileProductController::class, 'stockMasterAdjustmentHistory']);
+    });
+    Route::post('variant-assets', [MobileVariantController::class, 'uploadAsset']);
+    Route::post('variant-runs', [MobileVariantController::class, 'start']);
+    Route::get('variant-runs/source/{productId}', [MobileVariantController::class, 'source'])->whereNumber('productId');
+    Route::get('variant-runs/source/{productId}/tiers', [MobileVariantController::class, 'tiers'])->whereNumber('productId');
+    Route::get('variant-runs/{runId}', [MobileVariantController::class, 'show'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/step', [MobileVariantController::class, 'step'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/retry-agni', [MobileVariantController::class, 'retryAgni'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/retry-gita', [MobileVariantController::class, 'retryGita'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/retry-tiktok', [MobileVariantController::class, 'retryTiktok'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/repair-agni', [MobileVariantController::class, 'repairAgni'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/correct', [MobileVariantController::class, 'correct'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/assets', [MobileVariantController::class, 'replacementAsset'])->whereUuid('runId');
+    Route::post('products/update-stock-price', [MobileProductController::class, 'updateStockPrice']);
 });
+Route::post('mobile/products/update-cost-price', [MobileProductController::class, 'updateCostPrice'])->middleware('auth:sanctum');

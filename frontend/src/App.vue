@@ -1,7 +1,7 @@
 <template>
   <div>
     <Navbar />
-    <OrderSyncAnnouncementBar />
+    <OrderSyncAnnouncementBar v-if="!isMobileProductPage" />
     <main>
       <RouterView />
     </main>
@@ -9,9 +9,13 @@
 </template>
 
 <script setup>
-import { RouterView } from 'vue-router'
+import { computed } from 'vue'
+import { RouterView, useRoute } from 'vue-router'
 import Navbar from '@/components/Navbar.vue'
 import OrderSyncAnnouncementBar from '@/components/OrderSyncAnnouncementBar.vue'
+
+const route = useRoute()
+const isMobileProductPage = computed(() => route.path === '/mobile/kelola-produk')
 </script>
 
 <style>

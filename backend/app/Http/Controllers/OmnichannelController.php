@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\MarketplaceAccountRegistry;
+use App\Services\MobileVariantInterlock;
 use App\Services\TiktokPartialEditSkuPayloadBuilder;
 use App\Services\ShopeeSellerSkuTemplate;
 use App\Services\MarketplaceSourceSkuRepairService;
@@ -3212,7 +3213,7 @@ class OmnichannelController extends Controller
         return $data;
     }
 
-    private function shopeeSignedPost(array $config, string $path, int $shopId, string $accessToken, array $payload): array
+    private function shopeeSignedPost(array $config, string $path, int $shopId, string $accessToken, array $payload, ?\Closure $verify = null): array
     {
         $timestamp = time();
         $query = [
@@ -3223,9 +3224,8 @@ class OmnichannelController extends Controller
             'sign' => $this->generateShopeeApiSign($config['partner_id'], $config['partner_key'], $path, $timestamp, $accessToken, $shopId),
         ];
 
-        $response = Http::timeout(45)
-            ->acceptJson()
-            ->post($config['host'].$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986), $payload);
+        $verify?->__invoke();
+        $response = Http::timeout(45)->acceptJson()->post($config['host'].$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986), $payload);
         $data = $response->json();
 
         if (! is_array($data)) {
@@ -3248,7 +3248,7 @@ class OmnichannelController extends Controller
         ];
     }
 
-    private function uploadShopeeProductImage(array $config, string $sourceImageUrl): array
+    private function uploadShopeeProductImage(array $config, string $sourceImageUrl, ?\Closure $verify = null): array
     {
         $absolutePath = $this->resolveUploadImagePath($sourceImageUrl);
         if ($absolutePath === null) {
@@ -3267,11 +3267,11 @@ class OmnichannelController extends Controller
             'sign' => $this->generateShopeeSign($config['partner_id'], $config['partner_key'], $path, $timestamp),
         ];
 
-        $response = Http::timeout(45)
-            ->attach('image', file_get_contents($absolutePath), basename($absolutePath))
-            ->post($config['host'].$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986), [
-                'scene' => 'normal',
-            ]);
+        $upload = Http::timeout(45)->attach('image', file_get_contents($absolutePath), basename($absolutePath));
+        $verify?->__invoke();
+        $response = $upload->post($config['host'].$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986), [
+            'scene' => 'normal',
+        ]);
 
         $payload = $response->json();
         if (! is_array($payload)) {
@@ -8499,6 +8499,13 @@ class OmnichannelController extends Controller
             'dry_run' => ['nullable'],
         ]);
 
+        if($this->boolString($data['apply_shopee']??true)==='true'&&$this->boolString($data['dry_run']??false)!=='true') {
+            // Check both saved identities before token refresh or the legacy joined detail loader.
+            $sourceIds=[DB::table('stock_master')->where('id',$data['stock_master_id'])->value('shopee_product_id'),
+                DB::table('sku_mappings')->where('stock_master_id',$data['stock_master_id'])->value('shopee_item_id')];
+            try { foreach(array_filter($sourceIds) as $sourceId)\App\Services\StockHubTiktokVariantInterlock::assertSourceSkuAvailable((string)$sourceId); }
+            catch(\DomainException $e){abort(409,$e->getMessage());}
+        }
         $stock = $this->loadSkuMappingVariantStockRow((int) $data['stock_master_id']);
         abort_if(! $stock, 404, 'Varian tidak ditemukan.');
 
@@ -9173,6 +9180,8 @@ class OmnichannelController extends Controller
     public function bulkUpdateShopeeEmptyVariantSkus(Request $request): JsonResponse
     {
         abort_if($request->input('account_key', self::PRIMARY_SHOPEE_ACCOUNT_KEY) !== self::PRIMARY_SHOPEE_ACCOUNT_KEY, 422, 'Pengisian template massal hanya untuk Shopee Agni. Gitashop memakai SKU sumber Agni.');
+        try { \App\Services\StockHubTiktokVariantInterlock::assertSourceSkuAvailable(); }
+        catch (\DomainException $e) { abort(409, $e->getMessage()); }
         set_time_limit(0);
         $this->ensureSkuMappingTables();
         $this->autoRefreshMarketplaceTokens();
@@ -9266,6 +9275,10 @@ class OmnichannelController extends Controller
         $channel = strtolower(trim((string) $data['channel']));
         $sellerSku = trim((string) $data['seller_sku']);
         abort_if($sellerSku === '', 422, 'SKU wajib diisi.');
+        if ($channel === 'shopee' && ($data['account_key'] ?? self::PRIMARY_SHOPEE_ACCOUNT_KEY) === self::PRIMARY_SHOPEE_ACCOUNT_KEY) {
+            try { \App\Services\StockHubTiktokVariantInterlock::assertSourceSkuAvailable((string)($data['item_id'] ?? '')); }
+            catch (\DomainException $e) { abort(409, $e->getMessage()); }
+        }
         if ($channel === 'shopee') {
             $accountKey = trim((string) ($data['account_key'] ?? self::PRIMARY_SHOPEE_ACCOUNT_KEY));
             $account = $this->resolveAccount($accountKey, 'shopee');
@@ -10133,6 +10146,9 @@ class OmnichannelController extends Controller
 
     private function submitTiktokPartialEditPayload(string $path, array $payload, array $context): array
     {
+        if (preg_match('~^/product/\d+/products/(\d+)/partial_edit$~D', $path, $match)) {
+            \App\Services\StockHubTiktokVariantInterlock::assertRepairAvailable(null, $match[1]);
+        }
         $config = $this->tiktokConfig();
         $accessToken = trim((string) ($context['access_token'] ?? ''));
         $shopCipher = trim((string) ($context['shop_cipher'] ?? ''));
@@ -10736,6 +10752,12 @@ class OmnichannelController extends Controller
         abort_if($itemId <= 0, 422, 'Item ID Shopee wajib diisi.');
         abort_if($shopId <= 0 || $accessToken === '', 422, 'Token Shopee aktif belum lengkap. Jalankan AUTH / REFRESH Shopee dulu.');
 
+        $run = fn (?\Closure $verify = null) => $this->applyShopeeVariants($config, $shopId, $accessToken, $itemId, $data['variants'], $dryRun, $verify);
+        return $dryRun ? $run() : MobileVariantInterlock::duringShopeeWrite((string) $shopId, (string) $itemId, $run);
+    }
+
+    private function applyShopeeVariants(array $config, int $shopId, string $accessToken, int $itemId, array $variants, bool $dryRun, ?\Closure $verify = null): JsonResponse
+    {
         $modelPayload = $this->fetchShopeeModelList($config, $shopId, $accessToken, $itemId);
         $models = data_get($modelPayload, 'model', []);
         $standardiseTierVariation = data_get($modelPayload, 'standardise_tier_variation', []);
@@ -10746,7 +10768,7 @@ class OmnichannelController extends Controller
         abort_if(! is_array($activeTierVariation) || $activeTierVariation === [], 422, 'Produk Shopee belum punya tier variation. Untuk produk tanpa varian perlu init_tier_variation dulu.');
         abort_if(count($activeTierVariation) > 2, 422, 'Tool ini sementara hanya menangani produk Shopee maksimal 2 level varian.');
 
-        $requestedVariants = $this->normalizeShopeeAddVariantRows($data['variants'], (string) $itemId);
+        $requestedVariants = $this->normalizeShopeeAddVariantRows($variants, (string) $itemId);
         abort_if($requestedVariants === [], 422, 'Tidak ada varian valid untuk ditambahkan ke Shopee.');
 
         $tierCount = count($activeTierVariation);
@@ -10843,7 +10865,7 @@ class OmnichannelController extends Controller
                 if (! $optionAlreadyExists) {
                     $allOptionsAlreadyExist = false;
                     if ($tierIndex === $targetTierIndex && ! $dryRun && $variant['image_url'] !== '' && $imageUpload === null) {
-                        $imageUpload = $this->uploadShopeeProductImage($config, $variant['image_url']);
+                        $imageUpload = $this->uploadShopeeProductImage($config, $variant['image_url'], $verify);
                         if (($imageUpload['ok'] ?? false) !== true) {
                             return response()->json([
                                 'status' => 'error',
@@ -10984,7 +11006,7 @@ class OmnichannelController extends Controller
         $responses = [];
 
         if ($updateTierPayload !== null) {
-            $responses['update_tier_variation'] = $this->shopeeSignedPost($config, '/api/v2/product/update_tier_variation', $shopId, $accessToken, $updateTierPayload);
+            $responses['update_tier_variation'] = $this->shopeeSignedPost($config, '/api/v2/product/update_tier_variation', $shopId, $accessToken, $updateTierPayload, $verify);
             if (($responses['update_tier_variation']['error'] ?? '') !== '') {
                 return response()->json([
                     'status' => 'error',
@@ -11038,7 +11060,7 @@ class OmnichannelController extends Controller
         }
 
         if ($updateModels !== []) {
-            $responses['update_model'] = $this->shopeeSignedPost($config, '/api/v2/product/update_model', $shopId, $accessToken, $updateModelPayload);
+            $responses['update_model'] = $this->shopeeSignedPost($config, '/api/v2/product/update_model', $shopId, $accessToken, $updateModelPayload, $verify);
             if (($responses['update_model']['error'] ?? '') !== '') {
                 return response()->json([
                     'status' => 'error',
@@ -11050,7 +11072,7 @@ class OmnichannelController extends Controller
         }
 
         if ($addModels !== []) {
-            $responses['add_model'] = $this->shopeeSignedPost($config, '/api/v2/product/add_model', $shopId, $accessToken, $addModelPayload);
+            $responses['add_model'] = $this->shopeeSignedPost($config, '/api/v2/product/add_model', $shopId, $accessToken, $addModelPayload, $verify);
             if (($responses['add_model']['error'] ?? '') !== '') {
                 return response()->json([
                     'status' => 'error',
@@ -11222,6 +11244,7 @@ class OmnichannelController extends Controller
 
     public function tiktokSubmitGeneratedPayload(Request $request): Response|JsonResponse
     {
+        \App\Services\StockHubTiktokVariantInterlock::assertRepairAvailable(null, trim((string) $request->input('product_id', '')));
         $this->ensureTiktokAuthTables();
 
         $data = $request->validate([

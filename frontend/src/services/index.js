@@ -108,6 +108,48 @@ export const posService = {
   }
 }
 
+const mobileVariantRuns = '/mobile/variant-runs'
+const mobileVariantTimeout = { timeout: 90000 }
+
+export const mobileVariantService = {
+  start(payload) {
+    return api.post(mobileVariantRuns, payload, mobileVariantTimeout)
+  },
+  source(productId) {
+    return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}`, { skipAuthRedirect: true })
+  },
+  tiers(productId) {
+    return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}/tiers`, { skipAuthRedirect: true })
+  },
+  show(runId) {
+    return api.get(`${mobileVariantRuns}/${encodeURIComponent(runId)}`, { skipAuthRedirect: true })
+  },
+  step(runId) {
+    // Account scans can use 180 + 180 + 360 seconds in one preparation step.
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/step`, undefined, { timeout: 900000 })
+  },
+  retryAgni(runId) {
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/retry-agni`, undefined, mobileVariantTimeout)
+  },
+  repairAgni(runId, payload) {
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/repair-agni`, payload, mobileVariantTimeout)
+  },
+  correct(runId, payload) {
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/correct`, payload, mobileVariantTimeout)
+  },
+  upload(image, requestKey) {
+    const form = new FormData()
+    form.append('image', image)
+    form.append('request_key', requestKey)
+    return api.postForm('/mobile/variant-assets', form, mobileVariantTimeout)
+  },
+  replacementAsset(runId, image) {
+    const form = new FormData()
+    form.append('image', image)
+    return api.postForm(`${mobileVariantRuns}/${encodeURIComponent(runId)}/assets`, form, mobileVariantTimeout)
+  },
+}
+
 export const omnichannelService = {
   startGitaProductCreation(payload) { return api.post('/marketplace/gita-product-creation/runs', payload, { timeout: 90000 }) },
   gitaProductCreationSource(id) { return api.get(`/marketplace/gita-product-creation/source/${id}`) },
@@ -116,14 +158,23 @@ export const omnichannelService = {
   gitaProductCreationCategories() { return api.get('/marketplace/gita-product-creation/categories', { timeout: 90000 }) },
   gitaProductCreationShippingChannels() { return api.get('/marketplace/gita-product-creation/shipping-channels', { timeout: 90000 }) },
   startTiktokVariantAddition(payload) { return api.post('/stock-hub/tiktok-variants/runs', payload, { timeout: 90000 }) },
+  addMissingTiktokVariants(id, payload) { return api.post(`/stock-hub/tiktok-variants/runs/${id}/missing`, payload, { timeout: 90000 }) },
   tiktokVariantAdditionSource(id) { return api.get(`/stock-hub/tiktok-variants/source/${id}`) },
   stepTiktokVariantAddition(id) { return api.post(`/stock-hub/tiktok-variants/runs/${id}/step`, undefined, { timeout: 90000 }) },
+  agniSkuSource(id) { return api.get(`/stock-hub/agni-skus/source/${id}`) },
+  startAgniSku(payload) { return api.post('/stock-hub/agni-skus/runs', payload, { timeout: 90000 }) },
+  stepAgniSku(id) { return api.post(`/stock-hub/agni-skus/runs/${id}/step`, undefined, { timeout: 90000 }) },
+  recoverAgniSku(id) { return api.post(`/stock-hub/agni-skus/runs/${id}/recover`, undefined, { timeout: 90000 }) },
+  startTiktokVariantRepair(payload) { return api.post('/stock-hub/tiktok-variant-repairs/runs', payload, { timeout: 90000 }) },
+  tiktokVariantRepairSource(id) { return api.get(`/stock-hub/tiktok-variant-repairs/source/${id}`) },
+  tiktokVariantRepairRun(id) { return api.get(`/stock-hub/tiktok-variant-repairs/runs/${id}`) },
+  stepTiktokVariantRepair(id) { return api.post(`/stock-hub/tiktok-variant-repairs/runs/${id}/step`, undefined, { timeout: 90000 }) },
   startTiktokVariantBatch(payload) { return api.post('/stock-hub/tiktok-variant-batches/runs', payload, { timeout: 90000 }) },
   activeTiktokVariantBatch() { return api.get('/stock-hub/tiktok-variant-batches/active') },
   tiktokVariantBatchRun(id) { return api.get(`/stock-hub/tiktok-variant-batches/runs/${id}`) },
   stepTiktokVariantBatch(id) { return api.post(`/stock-hub/tiktok-variant-batches/runs/${id}/step`, undefined, { timeout: 90000 }) },
   pauseTiktokVariantBatch(id) { return api.post(`/stock-hub/tiktok-variant-batches/runs/${id}/pause`) },
-  resumeTiktokVariantBatch(id) { return api.post(`/stock-hub/tiktok-variant-batches/runs/${id}/resume`) },
+  resumeTiktokVariantBatch(id, payload) { return api.post(`/stock-hub/tiktok-variant-batches/runs/${id}/resume`, payload) },
   startTiktokProductCreation(payload) { return api.post('/marketplace/tiktok-product-creation/runs', payload, { timeout: 90000 }) },
   tiktokProductCreationSource(id) { return api.get(`/marketplace/tiktok-product-creation/source/${id}`) },
   tiktokProductCreationRun(id) { return api.get(`/marketplace/tiktok-product-creation/runs/${id}`) },

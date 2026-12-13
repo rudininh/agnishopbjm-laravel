@@ -1,6 +1,10 @@
 <template>
+  <button v-if="isMobileProductPage" type="button" class="sidebar-toggle" :class="{ open: sidebarOpen }" :aria-label="sidebarOpen ? 'Tutup menu' : 'Buka menu'" :aria-expanded="sidebarOpen" @click="sidebarOpen = !sidebarOpen">
+    <span></span><span></span><span></span>
+  </button>
+  <button v-if="isMobileProductPage && sidebarOpen" type="button" class="sidebar-backdrop" aria-label="Tutup menu" @click="sidebarOpen = false"></button>
   <Transition name="sidebar-slide">
-    <aside v-if="!isPosPage || sidebarOpen" class="sidebar" :class="{ 'pos-sidebar': isPosPage }">
+    <aside v-if="!isMobileProductPage || sidebarOpen" class="sidebar" :class="{ 'pos-sidebar': isPosPage, 'mobile-product-sidebar': isMobileProductPage }">
       <RouterLink to="/dashboard" class="brand">
         <img class="brand-mark" src="/agni-logo.png?v=20260505" alt="Agni Shop Banjarmasin" />
         <span>
@@ -63,13 +67,11 @@ const produkOpen = ref(false)
 const sidebarOpen = ref(false)
 const route = useRoute()
 const isPosPage = computed(() => route.path === '/pos-offline')
+const isMobileProductPage = computed(() => route.path === '/mobile/kelola-produk')
 
 watch(() => route.path, (path) => {
   if (path.startsWith('/products')) produkOpen.value = true
-}, { immediate: true })
-
-watch(isPosPage, (active) => {
-  sidebarOpen.value = true
+  sidebarOpen.value = false
 }, { immediate: true })
 </script>
 
@@ -96,6 +98,22 @@ watch(isPosPage, (active) => {
   overflow: visible;
   padding: 10px 18px;
   width: auto;
+}
+
+.sidebar.mobile-product-sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: min(300px, 85vw);
+  z-index: 25;
+}
+
+.sidebar-backdrop {
+  background: rgba(15, 23, 42, .5);
+  border: 0;
+  cursor: pointer;
+  position: fixed;
+  inset: 0;
+  z-index: 20;
 }
 
 .sidebar-toggle {
@@ -342,6 +360,11 @@ watch(isPosPage, (active) => {
     height: auto;
     overflow-x: auto;
     width: auto;
+  }
+
+  .sidebar.mobile-product-sidebar {
+    position: fixed;
+    width: min(300px, 85vw);
   }
 
   .pos-sidebar .brand span {

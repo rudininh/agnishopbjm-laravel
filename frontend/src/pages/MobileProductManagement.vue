@@ -3,10 +3,23 @@
     <!-- Header -->
     <header class="mobile-header">
       <h1>📱 Kelola Produk</h1>
-      <p class="subtitle">Shopee & TikTok</p>
+      <p class="subtitle">Katalog Shopee AgniShopBJM</p>
     </header>
 
-    <section class="mobile-access-guide" aria-labelledby="mobile-access-guide-title">
+    <section class="variant-entry" aria-labelledby="variant-entry-title" :inert="!!selectedProductData">
+      <div>
+        <p class="variant-entry-eyebrow">VARIAN PRODUK</p>
+        <h2 id="variant-entry-title">Kelola varian di 3 marketplace</h2>
+        <p>Pilih produk Shopee Agni di bawah untuk menambah atau mengedit variannya. Harga dan foto Gita serta TikTok dapat berbeda; stok mengikuti Stock Master.</p>
+        <div class="variant-entry-channels" aria-label="Marketplace yang dikelola">
+          <span>Shopee AgniShopBJM</span><span>Shopee GitaCollectionBJM</span><span>TikTok AgniShopBJM</span>
+        </div>
+      </div>
+      <a class="variant-entry-action" href="#agni-product-search">Pilih produk Agni ↓</a>
+    </section>
+
+    <details class="mobile-access-guide">
+      <summary>Panduan membuka halaman ini di HP</summary>
       <div class="guide-header">
         <p class="guide-eyebrow">Akses dari handphone</p>
         <h2 id="mobile-access-guide-title">Panduan membuka halaman ini di HP</h2>
@@ -22,11 +35,11 @@
           <code>{{ lanAccessUrl }}</code>.
         </li>
         <li>Jika suatu saat alamat tersebut berubah, cari IP komputer melalui Command Prompt dengan menjalankan <code>ipconfig</code>, lalu gunakan nilai IPv4 Address pada jaringan yang sedang dipakai.</li>
-        <li>Login dengan akun admin untuk mulai mencari dan memperbarui produk.</li>
+        <li>Pilih produk Agni untuk melihat varian, mengubah harga, atau memulai proses varian tiga marketplace.</li>
       </ol>
-    </section>
+    </details>
 
-    <section class="stock-master-panel" aria-labelledby="stock-master-title">
+    <section class="stock-master-panel" :inert="!!selectedProductData" aria-labelledby="stock-master-title">
       <div class="stock-master-heading">
         <p class="stock-master-eyebrow">Sumber stok harian</p>
         <h2 id="stock-master-title">Stock Master</h2>
@@ -112,27 +125,18 @@
       </div>
     </section>
 
-    <!-- Search & Filter -->
-    <div class="search-section">
+    <!-- Search -->
+    <div id="agni-product-search" class="search-section" :inert="!!selectedProductData">
       <div class="search-box">
         <input 
           v-model="searchQuery" 
           type="search" 
-          placeholder="🔍 Cari produk..."
+          placeholder="🔍 Cari produk atau SKU Shopee Agni..."
           @input="debouncedSearch"
           class="search-input"
         />
       </div>
-      <div class="filter-tabs">
-        <button 
-          v-for="tab in marketplaceTabs" 
-          :key="tab.value"
-          :class="['tab-btn', { active: selectedMarketplace === tab.value }]"
-          @click="selectMarketplace(tab.value)"
-        >
-          {{ tab.icon }} {{ tab.label }}
-        </button>
-      </div>
+      <p class="catalog-note">Daftar hanya dari Shopee AgniShopBJM. Status TikTok dan Gita berdasarkan katalog tersimpan; stok dibandingkan per varian dengan Shopee Agni.</p>
     </div>
 
     <!-- Loading State -->
@@ -148,16 +152,18 @@
     </div>
 
     <!-- Products List -->
-    <div v-else class="products-list">
-      <div 
+    <div v-else class="products-list" :inert="!!selectedProductData">
+      <button
         v-for="product in products" 
-        :key="product.shopee_product_id || product.tiktok_product_id"
+        :key="product.product_id"
+        type="button"
         class="product-card"
-        @click="selectProduct(product)"
+        :data-product-id="product.product_id"
+        @click="selectProduct(product, $event.currentTarget)"
       >
         <div class="product-image">
           <img 
-            :src="product.shopee_image || product.tiktok_image || '/placeholder.png'" 
+            :src="product.shopee_image || '/placeholder.png'"
             :alt="product.product_name"
             @error="handleImageError"
           />
@@ -165,22 +171,26 @@
         <div class="product-info">
           <h3>{{ product.product_name }}</h3>
           <div class="marketplace-badges">
-            <span v-if="product.shopee_product_id" class="badge shopee">🛒 Shopee</span>
-            <span v-if="product.tiktok_product_id" class="badge tiktok">🎵 TikTok</span>
+            <span class="badge shopee">Shopee AgniShopBJM</span>
+            <span :class="['badge', product.is_active ? 'active-product' : 'inactive-product']">{{ product.is_active ? 'Aktif' : 'Nonaktif' }}</span>
           </div>
           <div class="product-stats">
-            <div v-if="product.shopee_product_id" class="stat">
-              <span class="label">Shopee:</span>
-              <span class="value">Rp {{ formatNumber(product.shopee_price) }} • Stok {{ product.shopee_stock }}</span>
-            </div>
-            <div v-if="product.tiktok_product_id" class="stat">
-              <span class="label">TikTok:</span>
-              <span class="value">Rp {{ formatNumber(product.tiktok_price) }} • Stok {{ product.tiktok_stock }}</span>
+            <span>Stok Shopee Agni: {{ product.shopee_stock ?? '—' }}</span>
+            <span v-if="product.updated_at"> · Data {{ formatCachedAt(product.updated_at) }}</span>
+          </div>
+          <span class="product-variant-action">Buka untuk tambah atau edit varian ›</span>
+          <div class="destination-list">
+            <div v-for="account in comparisonAccounts" :key="account.key" :class="['destination-card', destinationSummary(product, account.key).tone]">
+              <strong>{{ account.label }}</strong>
+              <span>{{ destinationSummary(product, account.key).productLabel }}</span>
+              <small>{{ destinationSummary(product, account.key).variantLabel }}</small>
+              <small>{{ destinationSummary(product, account.key).stockLabel }}</small>
+              <small v-if="product.destinations?.[account.key]?.updated_at">Data {{ formatCachedAt(product.destinations[account.key].updated_at) }}</small>
             </div>
           </div>
         </div>
         <div class="product-arrow">›</div>
-      </div>
+      </button>
 
       <!-- Empty State -->
       <div v-if="products.length === 0" class="empty-state">
@@ -197,13 +207,17 @@
 
     <!-- Product Detail Modal -->
     <div v-if="selectedProductData" class="modal-backdrop" @click.self="closeModal">
-      <div class="modal-content">
+      <div ref="modal" class="modal-content" role="dialog" aria-modal="true" aria-labelledby="mobile-product-title" @keydown="modalKeys">
         <div class="modal-header">
-          <h2>{{ selectedProductData.product_name }}</h2>
-          <button @click="closeModal" class="close-btn">✕</button>
+          <h2 id="mobile-product-title">{{ selectedProductData.product_name }}</h2>
+          <button ref="closeButton" @click="closeModal" class="close-btn" aria-label="Tutup detail produk" :disabled="editorBusy || updating">✕</button>
         </div>
 
-        <div class="modal-body">
+        <div v-if="editorOpen" class="modal-body">
+          <MobileVariantEditor :product="selectedProductData" :variant="editingVariant" :runner="runner"
+            @busy="editorBusy = $event" @close="closeEditor" />
+        </div>
+        <div v-else class="modal-body">
           <!-- Product Image -->
           <div class="detail-image">
             <img 
@@ -215,14 +229,27 @@
 
           <!-- Marketplace Badge -->
           <div class="detail-badge">
-            <span :class="['badge', selectedProductData.marketplace]">
-              {{ selectedProductData.marketplace === 'shopee' ? '🛒 Shopee' : '🎵 TikTok' }}
-            </span>
+            <span class="badge shopee">Shopee AgniShopBJM</span>
+            <small v-if="selectedProductData.updated_at">Data Shopee tersimpan: {{ formatCachedAt(selectedProductData.updated_at) }}</small>
+          </div>
+
+          <div class="destination-list detail-destinations">
+            <div v-for="account in comparisonAccounts" :key="account.key" :class="['destination-card', destinationSummary(selectedProductData, account.key).tone]">
+              <strong>{{ account.label }}</strong>
+              <span>{{ destinationSummary(selectedProductData, account.key).productLabel }}</span>
+              <small>{{ destinationSummary(selectedProductData, account.key).variantLabel }}</small>
+              <small>{{ destinationSummary(selectedProductData, account.key).stockLabel }}</small>
+              <small v-if="selectedProductData.destinations?.[account.key]?.updated_at">Data {{ formatCachedAt(selectedProductData.destinations[account.key].updated_at) }}</small>
+            </div>
           </div>
 
           <!-- Variants List -->
           <div class="variants-section">
+            <button v-if="variantLocked || runner.state.run" type="button" ref="statusButton" class="btn-primary"
+              :disabled="runner.state.busy" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
+            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
             <h3>Varian Produk ({{ selectedProductData.variants.length }})</h3>
+            <p v-if="!selectedProductData.variants.length" class="catalog-note">Produk Shopee Agni ini belum memiliki data varian yang dapat dibandingkan.</p>
             
             <div 
               v-for="variant in selectedProductData.variants" 
@@ -241,11 +268,21 @@
                 </div>
                 <div class="variant-info">
                   <strong>{{ variant.variant_name || 'Varian Standar' }}</strong>
-                  <small>SKU: {{ variant.seller_sku || '-' }}</small>
+                  <small>SKU: {{ variant.seller_sku || '-' }} · Stok Agni: {{ variant.stock ?? '—' }} unit</small>
                 </div>
                 <button class="expand-btn">
                   {{ expandedVariants.includes(variant.variant_id) ? '▼' : '▶' }}
                 </button>
+              </div>
+
+              <button type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || updating || !!runner.state.run"
+                @click="openEditor(variant, $event.currentTarget)">Edit Varian</button>
+              <div class="variant-marketplace-comparisons">
+                <div v-for="account in comparisonAccounts" :key="account.key" :class="['variant-comparison', variantComparison(variant, account.key).tone]">
+                  <strong>{{ account.label }}</strong>
+                  <span>{{ variantComparison(variant, account.key).label }}</span>
+                  <small>Stok {{ variantComparison(variant, account.key).stockLabel }}<template v-if="variantComparison(variant, account.key).difference !== null"> · Selisih {{ variantComparison(variant, account.key).difference }} unit</template></small>
+                </div>
               </div>
 
               <!-- Variant Details (Expanded) -->
@@ -263,8 +300,8 @@
                   <span class="detail-value profit">Rp {{ formatNumber((variant.price || 0) - (variant.cost_price || 0)) }}</span>
                 </div>
                 <div class="detail-row">
-                  <span class="detail-label">Stok marketplace:</span>
-                  <span class="detail-value">{{ variant.stock || 0 }} unit</span>
+                  <span class="detail-label">Stok Shopee Agni:</span>
+                  <span class="detail-value">{{ variant.stock ?? '—' }} unit</span>
                 </div>
                 <p class="stock-master-notice">Untuk mengubah stok, gunakan panel Stock Master di atas. Form ini hanya untuk harga.</p>
 
@@ -294,7 +331,7 @@
                   <div class="form-actions">
                     <button 
                       @click="updateVariant(variant)"
-                      :disabled="updating"
+                      :disabled="updating || variantLocked"
                       class="btn-primary"
                     >
                       {{ updating ? 'Menyimpan...' : '💾 Simpan' }}
@@ -323,9 +360,13 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, nextTick, shallowRef, onMounted } from 'vue'
+import MobileVariantEditor from '../components/MobileVariantEditor.vue'
+import { mobileVariantService } from '@/services'
+import { createVariantRunner } from './mobileVariantEditorState'
 import api from '@/services/api'
 import { createAdjustmentPayload, formatDeliveryState } from './mobileStockMasterState'
+import { destinationSummary, variantComparison } from './mobileCatalogComparisonState'
 
 // State
 const loading = ref(false)
@@ -334,9 +375,23 @@ const updating = ref(false)
 const error = ref('')
 const successMessage = ref('')
 const searchQuery = ref('')
-const selectedMarketplace = ref('all')
 const products = ref([])
 const selectedProductData = ref(null)
+const runner = shallowRef(null)
+const editorOpen = ref(false)
+const editingVariant = ref(null)
+const editorBusy = ref(false)
+const modal = ref(null)
+const closeButton = ref(null)
+const statusButton = ref(null)
+let detailLauncher
+let editorLauncher
+const variantLocked = computed(() => {
+  const state = runner.value?.state
+  return !!state && (state.busy || state.needsStatusCheck || state.canDiscardDraft || state.run?.can_repair_agni || state.run?.can_amend_agni
+    || state.run?.required_fields?.length > 0
+    || (!!state.run && !['partial', 'completed', 'blocked'].includes(state.run.status)))
+})
 const expandedVariants = ref([])
 const editForm = reactive({})
 const stockMasterSearch = ref('')
@@ -360,11 +415,9 @@ const lanAccessUrl = 'http://192.168.18.6/mobile/kelola-produk'
 const currentPage = ref(1)
 const totalPages = ref(1)
 
-// Marketplace Tabs
-const marketplaceTabs = [
-  { value: 'all', label: 'Semua', icon: '🏪' },
-  { value: 'shopee', label: 'Shopee', icon: '🛒' },
-  { value: 'tiktok', label: 'TikTok', icon: '🎵' },
+const comparisonAccounts = [
+  { key: 'tiktok-agnishopbjm', label: 'TikTok AgniShopBJM' },
+  { key: 'shopee-gitacollectionbjm', label: 'Shopee GitaCollectionBJM' },
 ]
 
 // Computed
@@ -386,7 +439,6 @@ const loadProducts = async (reset = true) => {
     const response = await api.get('/mobile/products', {
       params: {
         search: searchQuery.value,
-        marketplace: selectedMarketplace.value,
         page: currentPage.value,
         per_page: 20,
       }
@@ -416,11 +468,6 @@ const loadProducts = async (reset = true) => {
 const loadMore = () => {
   currentPage.value++
   loadProducts(false)
-}
-
-const selectMarketplace = (marketplace) => {
-  selectedMarketplace.value = marketplace
-  loadProducts(true)
 }
 
 let searchTimeout
@@ -499,20 +546,21 @@ const submitStockAdjustment = async () => {
   }
 }
 
-const selectProduct = async (product) => {
+const selectProduct = async (product, launcher) => {
+  if (loading.value || selectedProductData.value) return
+  detailLauncher = launcher
   try {
     loading.value = true
-    const marketplace = product.marketplace || (product.shopee_product_id ? 'shopee' : 'tiktok')
-    const productId = product.product_id || product.shopee_product_id || product.tiktok_product_id
+    const productId = product.product_id
 
     const response = await api.get('/mobile/products/detail', {
       params: {
         product_id: productId,
-        marketplace: marketplace,
       }
     })
 
     if (response.data.success) {
+      runner.value = createVariantRunner(mobileVariantService, globalThis.localStorage)
       selectedProductData.value = response.data.data
       
       // Initialize edit form for all variants
@@ -524,6 +572,10 @@ const selectProduct = async (product) => {
       })
       
       expandedVariants.value = []
+      try { await runner.value.resume(productId) }
+      catch { /* The editor keeps the saved request and offers a status check. */ }
+      if (runner.value.state.run || variantLocked.value) openEditor(null)
+      else await nextTick(() => closeButton.value?.focus())
     } else {
       error.value = response.data.message || 'Gagal memuat detail produk'
     }
@@ -535,9 +587,49 @@ const selectProduct = async (product) => {
   }
 }
 
+function openEditor(variant, launcher) {
+  if (editorOpen.value || updating.value || runner.value.state.busy) return
+  editorLauncher = launcher
+  const savedId = runner.value.state.run?.source_variant_id
+  editingVariant.value = savedId ? selectedProductData.value.variants.find(row => String(row.variant_id) === String(savedId)) : variant
+  editorOpen.value = true
+}
+
+async function closeEditor() {
+  if (editorBusy.value) return
+  editorOpen.value = false
+  await nextTick()
+  const target = statusButton.value || (editingVariant.value
+    ? modal.value?.querySelector?.('[data-edit-id="' + editingVariant.value.variant_id + '"]')
+    : modal.value?.querySelector?.('[data-add-variant]'))
+  ;(target || closeButton.value || editorLauncher)?.focus()
+}
+
+function modalKeys(event) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    if (editorOpen.value) closeEditor()
+    else closeModal()
+  }
+  if (event.key !== 'Tab') return
+  const controls = [...modal.value.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled')]
+  const first = controls[0], last = controls.at(-1)
+  if ((event.shiftKey && document.activeElement === first) || (!event.shiftKey && document.activeElement === last)) {
+    event.preventDefault()
+    ;(event.shiftKey ? last : first)?.focus()
+  }
+}
+
 const closeModal = () => {
+  if (editorBusy.value || runner.value?.state.busy || updating.value) return
+  editorOpen.value = false
+  const productId = selectedProductData.value.product_id
   selectedProductData.value = null
   expandedVariants.value = []
+  nextTick(() => {
+    const target = globalThis.document?.querySelector?.('[data-product-id="' + productId + '"]')
+    ;(target || detailLauncher)?.focus()
+  })
 }
 
 const toggleVariant = (variantId) => {
@@ -550,15 +642,15 @@ const toggleVariant = (variantId) => {
 }
 
 const updateVariant = async (variant) => {
+  if (variantLocked.value || updating.value || editorOpen.value) return
   try {
     updating.value = true
     const formData = editForm[variant.variant_id]
 
     const response = await api.post('/mobile/products/update-stock-price', {
-      marketplace: selectedProductData.value.marketplace,
+      marketplace: 'shopee',
       product_id: selectedProductData.value.product_id,
       variant_id: variant.variant_id,
-      stock: variant.stock || 0,
       price: formData.price,
       cost_price: formData.cost_price,
     })
@@ -602,6 +694,8 @@ const formatNumber = (value) => {
   return new Intl.NumberFormat('id-ID').format(value)
 }
 
+const formatCachedAt = (value) => String(value || '').replace('T', ' ').slice(0, 16)
+
 const handleImageError = (e) => {
   e.target.src = fallbackImage
 }
@@ -639,6 +733,36 @@ onMounted(() => {
   font-size: 14px;
 }
 
+.variant-entry {
+  margin: 14px 15px;
+  padding: 18px;
+  border-radius: 16px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #1e293b;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.variant-entry-eyebrow {
+  margin: 0 0 4px;
+  color: #4338ca;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .08em;
+}
+
+.variant-entry h2 { margin: 0 0 6px; font-size: 19px; }
+.variant-entry p:not(.variant-entry-eyebrow) { margin: 0; font-size: 13px; line-height: 1.5; }
+.variant-entry-channels { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.variant-entry-channels span { padding: 5px 8px; border-radius: 999px; background: white; font-size: 11px; font-weight: 600; }
+.variant-entry-action { display: inline-block; border-radius: 9px; padding: 10px 14px; background: #4338ca; color: white; font-weight: 700; text-decoration: none; font-size: 13px; }
+.variant-entry-action:focus-visible { outline: 3px solid #0f172a; outline-offset: 3px; }
+.product-variant-action { display: inline-block; margin-top: 8px; color: #4338ca; font-weight: 700; font-size: 12px; }
+
 .search-section {
   background: white;
   padding: 15px;
@@ -647,6 +771,13 @@ onMounted(() => {
 
 .search-box {
   margin-bottom: 12px;
+}
+
+.catalog-note {
+  color: #475569;
+  font-size: 12px;
+  line-height: 1.45;
+  margin: 0;
 }
 
 .search-input {
@@ -728,12 +859,17 @@ onMounted(() => {
 
 .product-card {
   background: white;
+  border: 0;
   border-radius: 12px;
+  color: inherit;
+  font: inherit;
   padding: 15px;
   margin-bottom: 12px;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
+  text-align: left;
+  width: 100%;
   box-shadow: 0 2px 8px rgba(0,0,0,0.08);
   cursor: pointer;
   transition: all 0.3s;
@@ -778,6 +914,7 @@ onMounted(() => {
 
 .marketplace-badges {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 8px;
 }
@@ -798,6 +935,67 @@ onMounted(() => {
 .badge.tiktok {
   background: #000;
   color: white;
+}
+
+.badge.active-product {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.badge.inactive-product {
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.destination-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.destination-card,
+.variant-comparison {
+  background: #f8fafc;
+  border-left: 3px solid #94a3b8;
+  border-radius: 7px;
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+}
+
+.destination-card strong,
+.variant-comparison strong {
+  font-size: 12px;
+}
+
+.destination-card span,
+.variant-comparison span {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.destination-card small,
+.variant-comparison small {
+  color: #475569;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.destination-card.success,
+.variant-comparison.success { border-color: #16a34a; }
+.destination-card.warning,
+.variant-comparison.warning { border-color: #d97706; }
+.destination-card.danger,
+.variant-comparison.danger { border-color: #dc2626; }
+
+.detail-destinations {
+  margin: 0 0 18px;
+}
+
+.variant-marketplace-comparisons {
+  display: grid;
+  gap: 6px;
+  padding: 0 12px 12px;
 }
 
 .product-stats {
@@ -933,6 +1131,12 @@ onMounted(() => {
 
 .detail-badge {
   margin-bottom: 20px;
+}
+
+.detail-badge small {
+  color: #64748b;
+  display: block;
+  margin-top: 5px;
 }
 
 .variants-section h3 {
@@ -1148,6 +1352,16 @@ onMounted(() => {
   margin: 16px 16px 0;
   padding: 16px;
   font-size: 14px;
+}
+
+.mobile-access-guide summary {
+  color: #0c4a6e;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.mobile-access-guide[open] summary {
+  margin-bottom: 12px;
 }
 
 .guide-header {

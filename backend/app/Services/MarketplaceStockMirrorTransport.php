@@ -36,7 +36,7 @@ class MarketplaceStockMirrorTransport
         }
         $expiry = $token->access_token_expire_at ?? $token->expire_at ?? null;
         if (! $expiry || Carbon::parse($expiry)->lessThanOrEqualTo(now()->addMinutes(2))) {
-            throw new \RuntimeException('Token akun perlu disegarkan sebelum cleanup.');
+            throw new MarketplaceTokenExpired();
         }
         if ($shopee) {
             if (1 !== $tokens->pluck('shop_id')->unique()->count() || ! ($token->shop_id ?? null)) {
@@ -99,6 +99,98 @@ class MarketplaceStockMirrorTransport
         return $this->request($this->context('tiktok-agnishopbjm', false, 6), false, 'POST', '/product/202309/products', [], $body, true, 8);
     }
 
+    public function prepareShopeeVariantMutation(string $accountKey, string $expectedShopId, string $path): \Closure
+    {
+        $paths = array_map(fn (string $kind): string => '/api/v2/product/'.$kind, [
+            'update_tier_variation', 'add_model', 'update_model', 'update_price', 'update_stock',
+        ]);
+        if (! in_array($accountKey, ['shopee-agnishopbjm', 'shopee-gitacollectionbjm'], true)
+            || ! in_array($path, $paths, true)) {
+            throw new \DomainException('Operasi varian Shopee tidak valid.');
+        }
+        $context = $this->context($accountKey, false, 6);
+        if ($context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Identitas toko Shopee berubah.');
+        }
+
+        return fn (array $body): array => $this->request($context, true, 'POST', $path, [], $body, false, 8, true);
+    }
+
+    public function prepareShopeeVariantRead(string $accountKey, string $expectedShopId): \Closure
+    {
+        $context = $this->context($accountKey, false, 8);
+        if ($context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Identitas toko Shopee berubah.');
+        }
+
+        return fn (string $path, array $query): array => $this->request($context, true, 'GET', $path, $query, null, false, 8, true);
+    }
+
+    public function uploadShopeeVariantImage(string $accountKey, string $bytes): string
+    {
+        return ($this->prepareShopeeVariantImageUpload($accountKey, $bytes, null))();
+    }
+
+    public function prepareShopeeVariantImageUpload(string $accountKey, string $bytes, ?string $expectedShopId): \Closure
+    {
+        $context = $this->context($accountKey, false, 8);
+        if ($expectedShopId !== null && $context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Identitas toko Shopee berubah.');
+        }
+        $config = $context['config'];
+        $path = '/api/v2/media_space/upload_image';
+        $timestamp = time();
+        $query = ['partner_id' => $config['partner_id'], 'timestamp' => $timestamp,
+            'sign' => hash_hmac('sha256', $config['partner_id'].$path.$timestamp, $config['partner_key'])];
+        $type = @getimagesizefromstring($bytes)['mime'] ?? '';
+        $extension = match ($type) {
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => throw new \DomainException('Format gambar tidak valid.'),
+        };
+        $request = Http::timeout(12)->withoutRedirecting()
+            ->attach('image', $bytes, 'variant.'.$extension, ['Content-Type' => $type]);
+        $url = rtrim($config['host'], '/').$path.'?'.http_build_query($query);
+
+        return function () use ($request, $url): string {
+            try {
+                $response = $request->post($url, ['scene' => 'normal']);
+                $json = $response->json();
+                $image = $json['response']['image_info']['image_id'] ?? null;
+                $list = $json['response']['image_info_list'] ?? null;
+                if ($image === null && is_array($list) && count($list) === 1
+                    && in_array($list[0]['id'] ?? null, [0, '0'], true) && ($list[0]['error'] ?? null) === '') {
+                    $image = $list[0]['image_info']['image_id'] ?? null;
+                }
+                if ($response->successful() && ($json['error'] ?? null) === '' && is_string($image) && $image !== '') {
+                    return $image;
+                }
+            } catch (\Throwable) {
+                // Client exceptions can contain signed URLs.
+            }
+            throw new \DomainException('Unggah gambar varian Shopee gagal.');
+        };
+    }
+
+    public function prepareShopeeModelSkuUpdate(string $sourceId, string $expectedShopId): \Closure
+    {
+        if (!ctype_digit($sourceId)) { throw new \DomainException('Identitas produk Agni tidak valid.'); }
+        $context = $this->context('shopee-agnishopbjm', false, 6);
+        if ($context['shop_id'] !== $expectedShopId) { throw new \DomainException('Akun sumber Agni berubah sebelum pengiriman.'); }
+        // Freeze the account before the durable marker. One HTTP request, no retry or redirect.
+        return function (string $modelId, string $sku) use ($context, $sourceId): array {
+            $body = ['item_id'=>(int)$sourceId, 'model'=>[['model_id'=>(int)$modelId, 'model_sku'=>$sku]]];
+            $data = $this->request($context, true, 'POST', '/api/v2/product/update_model', [], $body, false, 8, true);
+            $models = $data['model'] ?? null;
+            if (!is_array($models) || !array_is_list($models) || count($models)!==1
+                || (string)($models[0]['model_id']??'')!==$modelId || ($models[0]['model_sku']??null)!==$sku) {
+                throw new \RuntimeException('Hasil update SKU Agni belum pasti. Periksa Status tanpa mengirim ulang.');
+            }
+            return $data;
+        };
+    }
+
     public function prepareTiktokProductCreation(string $expectedShopId): \Closure
     {
         $context = $this->context('tiktok-agnishopbjm', false, 6);
@@ -124,12 +216,20 @@ class MarketplaceStockMirrorTransport
         return fn (array $body): array => $this->request($context, false, 'POST', '/product/202509/products/'.$targetId.'/partial_edit', [], $body, true, 8, true);
     }
 
-    public function uploadTiktokImage(string $bytes, string $useCase): string
+    public function uploadTiktokImage(string $bytes, string $useCase, bool $retry = true, ?string $expectedShopId = null): string
+    {
+        return ($this->prepareTiktokImageUpload($bytes, $useCase, $retry, $expectedShopId))();
+    }
+
+    public function prepareTiktokImageUpload(string $bytes, string $useCase, bool $retry, ?string $expectedShopId): \Closure
     {
         try {
             $context = $this->context('tiktok-agnishopbjm', false, 6);
         } catch (\Throwable) {
             throw new \DomainException('Otorisasi akun TikTok untuk gambar gagal. Periksa akun dan token lalu coba kembali.');
+        }
+        if ($expectedShopId !== null && $context['shop_id'] !== $expectedShopId) {
+            throw new \DomainException('Akun toko TikTok untuk gambar berubah.');
         }
         try {
             $config = $context['config'];
@@ -140,20 +240,38 @@ class MarketplaceStockMirrorTransport
             foreach ($query as $key => $value) { $base .= $key.$value; }
             // TikTok multipart signatures exclude the multipart body.
             $query['sign'] = hash_hmac('sha256', $base.$config['app_secret'], $config['app_secret']);
-            $response = Http::timeout(12)->withHeaders(['x-tts-access-token' => $context['token']])
-                ->retry(3, 250, fn ($e) => $e instanceof ConnectionException || ($e instanceof RequestException
-                    && (in_array($e->response->status(), [408, 429], true) || $e->response->serverError())), throw: false)
-                ->attach('data', $bytes, 'product.jpg')->post(rtrim($config['api_host'], '/').$path.'?'.http_build_query($query), ['use_case' => $useCase]);
-            $json = $response->json();
+            $request = Http::timeout(12)->withHeaders(['x-tts-access-token' => $context['token']]);
+            if ($retry) {
+                $request->retry(3, 250, fn ($e) => $e instanceof ConnectionException || ($e instanceof RequestException
+                    && (in_array($e->response->status(), [408, 429], true) || $e->response->serverError())), throw: false);
+            } else {
+                $request->withoutRedirecting();
+            }
+            $request->attach('data', $bytes, 'product.jpg');
+            $url = rtrim($config['api_host'], '/').$path.'?'.http_build_query($query);
         } catch (\Throwable) {
             throw new \DomainException('Upload gambar TikTok gagal. Periksa koneksi lalu coba kembali.');
         }
-        if (! $response->successful() || ! in_array($json['code'] ?? null, [0, '0'], true) || ! is_string($json['data']['uri'] ?? null) || $json['data']['uri'] === '') {
+        return function () use ($request, $url, $useCase, $retry): string {
+            try {
+                $response = $request->post($url, ['use_case' => $useCase]);
+                $json = $response->json();
+            } catch (\Throwable) {
+                throw new \DomainException('Upload gambar TikTok gagal. Periksa koneksi lalu coba kembali.');
+            }
+            if ($response->successful() && in_array($json['code'] ?? null, [0, '0'], true)
+                && is_string($json['data']['uri'] ?? null) && $json['data']['uri'] !== '') {
+                return $json['data']['uri'];
+            }
             $code = $json['code'] ?? null;
-            $code = is_int($code) || is_string($code) ? filter_var($code, FILTER_VALIDATE_INT) : false;
-            throw new \DomainException('Upload gambar TikTok gagal (HTTP '.$response->status().($code === false ? '' : ', kode '.$code).'). Periksa gambar dan akun lalu coba kembali.');
-        }
-        return $json['data']['uri'];
+            $code = is_int($code) || (is_string($code) && ctype_digit($code)) ? filter_var($code, FILTER_VALIDATE_INT) : false;
+            $message = 'Upload gambar TikTok gagal (HTTP '.$response->status().($code === false ? '' : ', kode '.$code).'). Periksa gambar dan akun lalu coba kembali.';
+            if (! $retry && ($response->successful() || $response->clientError()) && $code !== false && $code > 0
+                && (! isset($json['data']) || $json['data'] === [])) {
+                throw new StockHubTiktokProductRejected($message);
+            }
+            throw new \DomainException($message);
+        };
     }
 
     private function request(array $context, bool $shopee, string $method, string $path, array $query = [], ?array $body = null, bool $creation = false, int $timeout = 30, bool $variantEdit = false): array
@@ -187,9 +305,18 @@ class MarketplaceStockMirrorTransport
             $url = rtrim($host, '/').$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986);
             $response = 'GET' === $method ? $request->get($url) : $request->withBody(json_encode($body ?? [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 'application/json')->post($url);
             $json = json_decode($response->body(), true, 512, JSON_BIGINT_AS_STRING);
+            if($shopee&&$variantEdit&&$method==='POST'&&($response->successful()||($response->status()>=400&&$response->status()<500))
+                &&is_array($json)&&is_string($json['error']??null)&&trim($json['error'])!==''
+                &&(!array_key_exists('response',$json)||$json['response']===[])) {
+                $error = trim($json['error']);
+                $safeCode = preg_match('/^[a-z][a-z0-9_-]{1,31}\.[a-z0-9_.-]{1,79}$/D', $error) ? $error : null;
+                $kind = basename($path);
+                throw new StockHubAgniSkuRejected('Shopee menolak '.$kind
+                    .($safeCode === null ? '' : ' (kode '.$safeCode.', HTTP '.$response->status().')').'.');
+            }
             $errorCode = is_array($json) ? filter_var($json['code'] ?? null, FILTER_VALIDATE_INT) : false;
             $returnedIdentity = is_array($json) && (! empty($json['data']['product_id']) || ! empty($json['data']['id']));
-            if ($variantEdit) {
+            if ($variantEdit && !$shopee) {
                 $rawCode = is_array($json) ? ($json['code'] ?? null) : null;
                 $errorCode = (is_int($rawCode) || (is_string($rawCode) && ctype_digit($rawCode))) ? filter_var($rawCode, FILTER_VALIDATE_INT) : false;
                 // Any nonempty result may contain acceptance evidence: it cannot establish a safe rejection.
@@ -216,7 +343,7 @@ class MarketplaceStockMirrorTransport
             }
 
             return $json[$shopee ? 'response' : 'data'];
-        } catch (StockHubTiktokProductRejected|StockHubTiktokReviewVersionUnavailable $e) {
+        } catch (StockHubTiktokProductRejected|StockHubTiktokReviewVersionUnavailable|StockHubAgniSkuRejected $e) {
             throw $e;
         } catch (\Throwable) {
             // Never expose a client exception: its URL contains signed credentials.
