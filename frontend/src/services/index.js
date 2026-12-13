@@ -150,6 +150,20 @@ export const mobileVariantService = {
   },
 }
 
+const mobileDeletionRuns = '/mobile/variant-deletions'
+const mobileDeletionOptions = { timeout: 900000, skipAuthRedirect: true }
+const mobileDeletionPath = id => `${mobileDeletionRuns}/${encodeURIComponent(id)}`
+
+export const mobileVariantDeletionService = {
+  start: payload => api.post(mobileDeletionRuns, payload, mobileDeletionOptions),
+  source: id => api.get(mobileDeletionPath('source') + '/' + encodeURIComponent(id), mobileDeletionOptions),
+  show: id => api.get(mobileDeletionPath(id), mobileDeletionOptions),
+  prepare: id => api.post(mobileDeletionPath(id) + '/prepare', undefined, mobileDeletionOptions),
+  confirm: (id, payload) => api.post(mobileDeletionPath(id) + '/confirm', payload, mobileDeletionOptions),
+  step: id => api.post(mobileDeletionPath(id) + '/step', undefined, mobileDeletionOptions),
+  cancel: id => api.post(mobileDeletionPath(id) + '/cancel', undefined, mobileDeletionOptions),
+}
+
 export const omnichannelService = {
   startGitaProductCreation(payload) { return api.post('/marketplace/gita-product-creation/runs', payload, { timeout: 90000 }) },
   gitaProductCreationSource(id) { return api.get(`/marketplace/gita-product-creation/source/${id}`) },

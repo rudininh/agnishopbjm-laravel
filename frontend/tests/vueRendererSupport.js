@@ -18,7 +18,7 @@ export async function loadComponent(relativePath, services) {
   for (const [statement, binding, specifier] of matches) {
     let module
     if (specifier === 'vue') module = Vue
-    else if (specifier === '@/services') module = { omnichannelService: services, mobileVariantService: services }
+    else if (specifier === '@/services') module = { omnichannelService: services, mobileVariantService: services, mobileVariantDeletionService: services.deletion ?? { source: async () => ({ data: { data: null } }) } }
     else if (specifier === '@/services/api') module = { default: services }
     else if (specifier.endsWith('OrphanVariantCleanup.vue')) module = { default: { render: () => null } }
     else {

@@ -85,7 +85,7 @@ export function createVariantDraft(product, variant = null) {
   }
 }
 
-function generateRequestKey() {
+export function generateRequestKey() {
   // getRandomValues is available on HTTP operator workstations as well as HTTPS.
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
   bytes[6] = (bytes[6] & 0x0f) | 0x40
