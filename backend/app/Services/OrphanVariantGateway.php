@@ -101,7 +101,7 @@ class OrphanVariantGateway
             throw new RuntimeException('Target tidak ada atau menghapus varian terakhir.');
         }
         if ($accountKey === 'tiktok-agnishopbjm') {
-            $payload = $this->builder->deleteSkuIds($snapshot['target_detail'], $targetIds);
+            $payload = $this->builder->deleteSkuIds($snapshot['target_detail'], $targetIds, includeMobileFields: $deletionRunId !== null);
             if ($deletionRunId !== null) {
                 $payload['category_version'] = StockHubTiktokProductGateway::CATEGORY_VERSION;
             }

@@ -6,16 +6,16 @@ use RuntimeException;
 
 class TiktokPartialEditSkuPayloadBuilder
 {
-    public function deleteSkuIds(array $productDetail, array $targetSkuIds): array
+    public function deleteSkuIds(array $productDetail, array $targetSkuIds, bool $includeMobileFields = false): array
     {
         if ($targetSkuIds === []) {
             throw new RuntimeException('SKU TikTok target tidak ditemukan di detail produk terbaru.');
         }
 
-        return ['save_mode' => 'LISTING', 'skus' => $this->retainedSkus($productDetail, $targetSkuIds)];
+        return ['save_mode' => 'LISTING', 'skus' => $this->retainedSkus($productDetail, $targetSkuIds, $includeMobileFields)];
     }
 
-    public function retainedSkus(array $productDetail, array $targetSkuIds = []): array
+    public function retainedSkus(array $productDetail, array $targetSkuIds = [], bool $includeMobileFields = true): array
     {
         $targets = [];
         foreach ($targetSkuIds as $targetSkuId) {
@@ -66,6 +66,7 @@ class TiktokPartialEditSkuPayloadBuilder
                 || $row['sales_attributes'] === []) {
                 throw new RuntimeException('Kontrak SKU TikTok tersisa tidak lengkap.');
             }
+            if ($includeMobileFields) $row += $this->buildMobileFields($sku);
             $survivors[] = $row;
         }
 
@@ -104,6 +105,12 @@ class TiktokPartialEditSkuPayloadBuilder
         if (is_array($salesAttributes) && $salesAttributes !== []) {
             $row['sales_attributes'] = $salesAttributes;
         }
+        return $row;
+    }
+
+    private function buildMobileFields(array $sku): array
+    {
+        $row = [];
         foreach ([
             'sku_weight' => [['value'], ['GRAM', 'KILOGRAM']],
             'sku_dimensions' => [['length', 'width', 'height'], ['CENTIMETER', 'INCH']],
