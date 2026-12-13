@@ -306,12 +306,13 @@ class OrphanVariantGateway
 
     private function definitivelyRejected(array $body, bool $shopee): bool
     {
-        if (array_key_exists('message', $body) && ! is_string($body['message'])) return false;
+        $code = $shopee ? 'error' : 'code';
         $response = $shopee ? 'response' : 'data';
+        if (array_diff(array_keys($body), [$code, $response, 'message', 'request_id']) !== []) return false;
+        foreach (['message', 'request_id'] as $textField) {
+            if (array_key_exists($textField, $body) && ! is_string($body[$textField])) return false;
+        }
         if (array_key_exists($response, $body) && $body[$response] !== []) return false;
-        if (array_key_exists($shopee ? 'code' : 'error', $body)
-            || array_key_exists($shopee ? 'data' : 'response', $body)
-            || array_key_exists('success', $body) || array_key_exists('accepted', $body)) return false;
         if ($shopee) {
             return ($body['error'] ?? null) === 'product.error_busi';
         }
