@@ -546,6 +546,18 @@ class MobileVariantShopeeGatewayTest extends TestCase
         });
     }
 
+    public function test_gita_selects_active_related_product_when_deleted_copy_has_same_parent_sku(): void
+    {
+        $this->withGitaListings(function () {
+            $snapshot = $this->gateway('active-and-deleted-copy')
+                ->snapshot('shopee-gitacollectionbjm', $this->draft());
+
+            $this->assertSame('202', $snapshot['product_id']);
+            $this->assertContains(['product_id' => '201', 'variant_id' => '0', 'seller_sku' => 'P100'], $snapshot['sku_owners']);
+            $this->assertSame(0, $this->attempts);
+        }, false);
+    }
+
     public function test_catalog_counts_all_pages_and_keeps_unrelated_tierless_sku_owner(): void
     {
         $this->withGitaListings(function () {
@@ -684,6 +696,13 @@ class MobileVariantShopeeGatewayTest extends TestCase
                 ($this->changeReadback)($tiers, $models, $gita);
             }
             $catalog = ['item' => $mode === 'short' ? [] : [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false];
+            if ($mode === 'active-and-deleted-copy' && $kind === 'get_item_list') {
+                $catalog = match ($query['item_status']) {
+                    'NORMAL' => ['item' => [['item_id' => 202]], 'total_count' => 1, 'has_next_page' => false],
+                    'SELLER_DELETE' => ['item' => [['item_id' => 201]], 'total_count' => 1, 'has_next_page' => false],
+                    default => ['total_count' => 0, 'has_next_page' => false],
+                };
+            }
             if ($mode === 'slow-page' && $kind === 'get_item_list') {
                 $this->travel(181)->seconds();
             }
@@ -696,15 +715,19 @@ class MobileVariantShopeeGatewayTest extends TestCase
             $unrelated = $gita && ($query['item_id_list'] ?? null) === '202';
 
             return Http::response(['error' => '', 'response' => match ($kind) {
-                'get_item_list' => $this->catalogPage ?? ($gita && $query['item_status'] === 'UNLIST'
+                'get_item_list' => $this->catalogPage ?? ($gita && ($query['item_status'] === 'UNLIST' || $mode === 'active-and-deleted-copy')
                     ? $catalog
                     : (! $gita && $query['item_status'] === 'NORMAL' && $this->otherProductSku !== null
                         ? ['item' => [['item_id' => 100], ['item_id' => 222]], 'total_count' => 2, 'has_next_page' => false]
                         : ['total_count' => 0, 'has_next_page' => false])),
                 'get_item_base_info' => ['item_list' => [['item_id' => (int) $query['item_id_list'],
                     'item_name' => $unrelated || $otherAgni ? 'Unrelated' : 'Catalog',
-                    'item_sku' => $otherAgni ? $this->otherProductSku : ($unrelated ? 'PARENT-ONLY' : ''),
-                    'has_model' => ! $otherAgni && ! $unrelated && ! ($gita && $mode === 'tierless')]]],
+                    'item_sku' => $mode === 'active-and-deleted-copy' ? 'P100'
+                        : ($otherAgni ? $this->otherProductSku : ($unrelated ? 'PARENT-ONLY' : '')),
+                    'item_status' => $mode === 'active-and-deleted-copy' && $gita && ($query['item_id_list'] ?? null) === '201'
+                        ? 'SELLER_DELETE' : 'NORMAL',
+                    'has_model' => ! $otherAgni && (! $unrelated || $mode === 'active-and-deleted-copy')
+                        && ! ($gita && $mode === 'tierless')]]],
                 'get_model_list' => [($mode === 'standard' ? 'standardise_tier_variation' : 'tier_variation') => $tiers, 'model' => $models],
                 default => [],
             }]);

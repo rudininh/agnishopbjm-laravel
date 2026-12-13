@@ -101,4 +101,16 @@ class MobileVariantController extends Controller
     {
         return response()->json(['data' => $this->service->retryAgni($runId)]);
     }
+
+    public function retryGita(Request $request, string $runId): JsonResponse
+    {
+        abort_if($request->all() !== [], 422, 'Coba ulang Gita tidak menerima parameter.');
+        return response()->json(['data' => $this->service->retryGita($runId)]);
+    }
+
+    public function retryTiktok(Request $request, string $runId): JsonResponse
+    {
+        abort_if($request->all() !== [], 422, 'Coba ulang TikTok tidak menerima parameter.');
+        return response()->json(['data' => $this->service->retryTiktok($runId)]);
+    }
 }

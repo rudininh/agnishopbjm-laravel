@@ -380,6 +380,109 @@ class MobileVariantRunService
         'images.agni' => 'agni_submitting', 'images.gita' => 'gita_preparing', 'images.tiktok' => 'tiktok_preparing',
     ];
 
+    public function retryGita(string $runId): array
+    {
+        $runId = strtolower($runId);
+        $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
+        abort_unless($claim->get(), 409, 'Proses varian sedang berjalan.');
+        try {
+            return DB::transaction(function () use ($runId, $claim) {
+                $run = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->first();
+                abort_unless($run, 404, 'Proses varian tidak ditemukan.');
+                $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                $gita = $state['plan']['accounts'][self::ACCOUNT_KEYS[1]] ?? [];
+                abort_unless($run->phase === 'blocked' && $run->status === 'blocked'
+                    && ($state['correction']['field'] ?? null) === 'sku_measurements'
+                    && ($state['correction']['resume'] ?? null) === 'tiktok_preparing'
+                    && ($gita['action'] ?? null) === 'blocked' && ($gita['status'] ?? null) === 'blocked'
+                    && ($gita['reason'] ?? null) === 'Produk Gita yang terkait telah dihapus.'
+                    && ! isset($state['gita_image_attempted_at'])
+                    && ! DB::table('mobile_variant_attempts')->where('run_id', $runId)
+                        ->where('account_key', self::ACCOUNT_KEYS[1])->exists()
+                    && DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)
+                        ->lockForUpdate()->value('run_id') === $runId
+                    && $claim->isOwnedByCurrentProcess(), 409, 'Proses Gita belum aman untuk dicoba ulang.');
+                $this->assertLinkedSource($run, $state);
+                $this->assertStockUnchanged($this->lockedStockQuantity((int) $run->stock_master_id), $state['agni_stock_qty']);
+                unset($state['correction'], $state['message'], $state['plan']['accounts'][self::ACCOUNT_KEYS[1]]['status'],
+                    $state['plan']['accounts'][self::ACCOUNT_KEYS[1]]['message']);
+                DB::table('mobile_variant_runs')->where('id', $runId)->update(['phase' => 'gita_preparing',
+                    'status' => 'running', 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+                return $this->show($runId);
+            }, 3);
+        } finally {
+            $claim->release();
+        }
+    }
+
+    public function retryTiktok(string $runId): array
+    {
+        abort_unless(Str::isUuid($runId), 404);
+        $runId = strtolower($runId);
+        $original = DB::table('mobile_variant_runs')->where('id', $runId)->first();
+        abort_unless($original, 404, 'Proses varian tidak ditemukan.');
+        $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
+        abort_unless($claim->get(), 409, 'Proses varian sedang berjalan.');
+        $releaseAdmission = null;
+        try {
+            return DB::transaction(function () use ($runId, $original, $claim, &$releaseAdmission) {
+                $guard = MobileVariantInterlock::lockSource($original->source_product_id);
+                abort_unless($guard->run_id === null, 409, 'Produk ini memiliki proses varian lain.');
+                $releaseAdmission = MobileVariantInterlock::claimSources([$original->source_product_id], shared: true);
+                $run = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->firstOrFail();
+                $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                $accounts = $state['plan']['accounts'] ?? [];
+                $tiktok = $accounts[self::ACCOUNT_KEYS[2]] ?? [];
+                $gita = $accounts[self::ACCOUNT_KEYS[1]] ?? [];
+                $attemptRows = DB::table('mobile_variant_attempts')->where('run_id', $runId)
+                    ->where('account_key', self::ACCOUNT_KEYS[2])->get(['mutation_kind', 'sequence', 'outcome', 'result']);
+                $attempts = $attemptRows->keyBy('mutation_kind');
+                $imageAttempt = $attempts->get('upload_image');
+                $editAttempt = $attempts->get('partial_edit');
+                $unsent = $attemptRows->count() === 1 && $editAttempt === null
+                    && ($tiktok['reason'] ?? null) === 'Snapshot akun tidak lengkap.';
+                $oldPlan = $state['tiktok_plan'] ?? null;
+                $rejected = $attemptRows->count() === 2 && $editAttempt?->sequence === 1
+                    && $editAttempt?->outcome === 'rejected'
+                    && (json_decode($editAttempt->result ?? '{}', true)['reason'] ?? null)
+                        === 'TikTok menolak produk (kode 36009004). Periksa kategori, atribut, dan data produk.'
+                    && ($tiktok['reason_code'] ?? null) === 'marketplace_rejected'
+                    && is_array($oldPlan)
+                    && hash('sha256', json_encode($oldPlan, JSON_THROW_ON_ERROR)) === ($state['tiktok_fingerprint'] ?? null)
+                    && ($oldPlan['body']['category_version'] ?? null) !== 'v2';
+                abort_unless($run->source_product_id === $original->source_product_id
+                    && $run->phase === 'completed' && $run->status === 'partial'
+                    && ($accounts[self::ACCOUNT_KEYS[0]]['status'] ?? null) === 'verified'
+                    && ($gita['status'] ?? null) === 'verified'
+                    && ($tiktok['action'] ?? null) === 'add' && ($tiktok['status'] ?? null) === 'blocked'
+                    && is_string($state['tiktok_image_id'] ?? null) && $state['tiktok_image_id'] !== ''
+                    && $imageAttempt?->sequence === 1 && $imageAttempt?->outcome === 'verified'
+                    && ($unsent || $rejected) && $claim->isOwnedByCurrentProcess(),
+                    409, 'Percobaan TikTok belum aman untuk dilanjutkan.');
+                $this->assertLinkedSource($run, $state);
+                abort_unless(DB::table('marketplace_listings')->where(['stock_master_id' => $run->stock_master_id,
+                    'account_key' => self::ACCOUNT_KEYS[1], 'remote_product_id' => $gita['product_id'],
+                    'remote_variant_id' => $gita['variant_id']])->whereRaw('is_active IS TRUE')->exists(),
+                    409, 'Relasi Gita berubah.');
+                $this->assertStockUnchanged($this->lockedStockQuantity((int) $run->stock_master_id), $state['agni_stock_qty']);
+                abort_if(DB::table('marketplace_listings')->where(['stock_master_id' => $run->stock_master_id,
+                    'account_key' => self::ACCOUNT_KEYS[2]])->exists(), 409, 'Relasi TikTok sudah berubah.');
+                if ($rejected) $state['tiktok_edit_sequence'] = 2;
+                unset($state['message'], $state['plan']['accounts'][self::ACCOUNT_KEYS[2]]['status'],
+                    $state['plan']['accounts'][self::ACCOUNT_KEYS[2]]['message'],
+                    $state['plan']['accounts'][self::ACCOUNT_KEYS[2]]['reason'],
+                    $state['plan']['accounts'][self::ACCOUNT_KEYS[2]]['reason_code']);
+                DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->update(['run_id' => $runId]);
+                DB::table('mobile_variant_runs')->where('id', $runId)->update(['phase' => 'tiktok_preparing',
+                    'status' => 'running', 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+                return $this->show($runId);
+            }, 3);
+        } finally {
+            if ($releaseAdmission !== null) $releaseAdmission();
+            $claim->release();
+        }
+    }
+
     public function correct(string $runId, array $input): array
     {
         $runId = strtolower($runId);
@@ -713,7 +816,7 @@ class MobileVariantRunService
                 $phase = $channel.'_planning';
             } else {
                 $draft += ['stock' => $quantity, 'image_id' => $state[$imageKey] ?? null];
-                $plan = $tiktok ? $gateway->prepare($draft, $identity) : $gateway->prepare($account, $draft, $identity);
+                $plan = $tiktok ? $gateway->prepare($draft, $identity, $snapshot) : $gateway->prepare($account, $draft, $identity);
                 if ($tiktok) {
                     $plan += ['verified_source' => $draft['verified_source'], 'variation_values' => $draft['variation_values'], 'stock' => $quantity];
                 } else {
@@ -789,6 +892,8 @@ class MobileVariantRunService
     {
         $account = self::ACCOUNT_KEYS[2];
         $plan = $state['tiktok_plan'];
+        $sequence = $state['tiktok_edit_sequence'] ?? 1;
+        abort_unless(is_int($sequence) && $sequence >= 1 && $sequence <= 100, 409, 'Urutan percobaan TikTok tidak valid.');
         if (DB::transactionLevel() > 0 || ! $claim->isOwnedByCurrentProcess()
             || $state['tiktok_fingerprint'] !== hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR))) {
             return $this->snapshot($run);
@@ -797,10 +902,10 @@ class MobileVariantRunService
         $attempts = app(MobileVariantAttemptService::class);
         $verify = fn () => $gateway->verify($plan);
         $previous = DB::table('mobile_variant_attempts')->where(['run_id' => $run->id, 'account_key' => $account,
-            'mutation_kind' => 'partial_edit', 'sequence' => 1])->first();
+            'mutation_kind' => 'partial_edit', 'sequence' => $sequence])->first();
         $coordinationLost = false;
         if ($previous !== null) {
-            $result = $attempts->reconcile($run->id, $account, 'partial_edit', 1, $verify);
+            $result = $attempts->reconcile($run->id, $account, 'partial_edit', $sequence, $verify);
             // A worker can stop after durable proof but before linking. Confirm that proof is still current.
             if ($previous->outcome === 'verified') {
                 $fresh = $verify();
@@ -818,7 +923,7 @@ class MobileVariantRunService
             $lease->renew();
             return $this->saveTarget($run, $state, $claim, 'tiktok_preparing');
         } else {
-            $result = $attempts->dispatch($run->id, $account, 'partial_edit', 1,
+            $result = $attempts->dispatch($run->id, $account, 'partial_edit', $sequence,
                 function () use ($run, $state, $plan, $gateway, $lease, $claim, &$coordinationLost) {
                     $send = $gateway->prepareSubmission($plan);
                     try {
@@ -885,7 +990,7 @@ class MobileVariantRunService
             }
             if ($rejectedReadback !== null) {
                 DB::table('mobile_variant_attempts')->where(['run_id' => $run->id, 'account_key' => self::ACCOUNT_KEYS[2],
-                    'mutation_kind' => 'partial_edit', 'sequence' => 1, 'outcome' => 'verified'])
+                    'mutation_kind' => 'partial_edit', 'sequence' => $state['tiktok_edit_sequence'] ?? 1, 'outcome' => 'verified'])
                     ->update(['outcome' => 'rejected', 'result' => json_encode($rejectedReadback, JSON_THROW_ON_ERROR)]);
             }
             $accounts = &$state['plan']['accounts'];

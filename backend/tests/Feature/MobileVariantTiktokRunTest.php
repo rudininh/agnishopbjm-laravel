@@ -189,7 +189,7 @@ class MobileVariantTiktokRunTest extends TestCase
         $this->assertSame($gita, $result['accounts'][self::GITA]['status']);
         $this->assertSame('verified', $result['accounts'][self::AGNI]['status']);
         $body = $this->sent[0];
-        $this->assertSame(['save_mode', 'skus'], array_keys($body));
+        $this->assertSame(['save_mode', 'category_version', 'skus'], array_keys($body));
         $this->assertCount(2, $body['skus']);
         [$sibling, $blue] = $body['skus'];
         $this->assertSame('901', $sibling['id']);
@@ -433,6 +433,24 @@ class MobileVariantTiktokRunTest extends TestCase
         $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id, 'outcome' => 'rejected']);
         $this->assertDatabaseMissing('mobile_variant_guards', ['run_id' => $this->id]);
         $this->assertSame(['GET'], array_values(array_unique(array_column($this->requests, 0))));
+    }
+
+    public function test_definitive_rejection_can_dispatch_a_new_attempt_sequence_after_replanning(): void
+    {
+        $this->handoff();
+        $this->assertSame('tiktok_mutating', $this->step()['phase']);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $this->id,
+            'account_key' => self::TIKTOK, 'mutation_kind' => 'partial_edit', 'sequence' => 1,
+            'attempted_at' => now(), 'outcome' => 'rejected', 'result' => json_encode(['reason' => 'definitive rejection'])]);
+        $state = $this->state();
+        $state['tiktok_edit_sequence'] = 2;
+        DB::table('mobile_variant_runs')->where('id', $this->id)->update(['state' => json_encode($state)]);
+
+        $this->step();
+
+        $this->assertCount(1, $this->sent);
+        $this->assertDatabaseHas('mobile_variant_attempts', ['run_id' => $this->id,
+            'account_key' => self::TIKTOK, 'mutation_kind' => 'partial_edit', 'sequence' => 2]);
     }
 
     public static function laterAuditRejections(): array

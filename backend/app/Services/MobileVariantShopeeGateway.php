@@ -92,6 +92,7 @@ class MobileVariantShopeeGateway
         $selected = $accountKey === self::AGNI ? $source : null;
         $links = $accountKey === self::GITA ? $this->gitaLinks($sourceId) : [];
         $titleMatches = [];
+        $deletedRelated = false;
 
         if ($accountKey === self::AGNI) {
             $catalog[$sourceId] ??= $source['base']['item_status'] ?? 'NORMAL';
@@ -111,14 +112,18 @@ class MobileVariantShopeeGateway
                 }
             }
             if ($accountKey === self::GITA && $this->gitaRelated($sourceId, $source, $product, $links)) {
-                $this->need(! in_array($status, ['SELLER_DELETE', 'SHOPEE_DELETE'], true), 'Produk Gita yang terkait telah dihapus.');
-                $candidates[] = $id;
-                $selected = $product;
+                if (in_array($status, ['SELLER_DELETE', 'SHOPEE_DELETE'], true)) {
+                    $deletedRelated = true;
+                } else {
+                    $candidates[] = $id;
+                    $selected = $product;
+                }
             } elseif ($accountKey === self::GITA && $this->key($source['base']['item_name']) === $this->key($product['base']['item_name'])) {
                 $titleMatches[] = $id;
             }
         }
 
+        $this->need($candidates !== [] || ! $deletedRelated, 'Produk Gita yang terkait telah dihapus.');
         $this->need(count($candidates) <= 1 && ! array_diff($links, $candidates)
             && ($candidates !== [] || $titleMatches === []), 'Relasi produk Gita tidak pasti.');
         $this->need($selected === null || $selected['tiers'] !== [], 'Tier variasi Shopee tidak sesuai.');

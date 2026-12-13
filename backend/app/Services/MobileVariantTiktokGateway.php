@@ -123,12 +123,12 @@ class MobileVariantTiktokGateway
         }
     }
 
-    public function prepare(array $draft, array $identity): array
+    public function prepare(array $draft, array $identity, ?array $snapshot = null): array
     {
         $this->need(($identity['account_key'] ?? null) === self::ACCOUNT && ctype_digit($identity['product_id'] ?? '')
             && in_array($identity['action'] ?? null, ['edit','add'], true), 'Identitas TikTok tidak sesuai.');
         $this->variants->assertTargetShop($identity['shop_id']);
-        $this->assertOwnership($draft, $identity);
+        $this->assertOwnership($draft, $identity, $snapshot);
         $target = $this->variants->target($identity['product_id']);
         $before = $rows = $this->payload->retained($target, true);
         $edit = $identity['action'] === 'edit';
@@ -187,6 +187,9 @@ class MobileVariantTiktokGateway
         foreach (['sku_weight', 'sku_dimensions'] as $field) {
             $row[$field] = $draft[$field] ?? $row[$field];
         }
+        foreach (['length', 'width', 'height'] as $side) {
+            $row['sku_dimensions'][$side] = (string) $row['sku_dimensions'][$side];
+        }
         $rows[$index] = $row;
         // A temporary ID lets the shared validator check the complete writable SKU set before TikTok assigns its ID.
         $validation = $rows;
@@ -194,12 +197,12 @@ class MobileVariantTiktokGateway
         $this->payload->retained(['skus' => $validation]);
         return $identity + ['source_product_id' => $draft['source_product_id'], 'seller_sku' => $row['seller_sku'], 'before' => $before,
             'before_product_packages' => array_intersect_key($target, array_flip(['package_weight', 'package_dimensions'])),
-            'body' => ['save_mode' => 'LISTING', 'skus' => $rows, ...($packageFields ?? [])]];
+            'body' => ['save_mode' => 'LISTING', 'category_version' => 'v2', 'skus' => $rows, ...($packageFields ?? [])]];
     }
 
-    private function assertOwnership(array $draft, array $identity): void
+    private function assertOwnership(array $draft, array $identity, ?array $snapshot = null): void
     {
-        $snapshot = $this->snapshot($draft);
+        $snapshot ??= $this->snapshot($draft);
         $this->need($snapshot['shop_id'] === $identity['shop_id'] && $snapshot['product_id'] === $identity['product_id'], 'Relasi produk TikTok berubah.');
         foreach ($snapshot['sku_owners'] as $owner) {
             $this->need($owner['seller_sku'] !== $draft['seller_sku'] || ($owner['product_id'] === $identity['product_id']
@@ -248,14 +251,12 @@ class MobileVariantTiktokGateway
             $review = $this->products->target($plan['product_id'], true);
             $live = $this->products->target($plan['product_id']);
             $this->variants->assertTargetShop($plan['shop_id']);
-            foreach ([$review, $live] as $product) {
-                foreach (['weight', 'dimensions'] as $kind) {
-                    $field = 'package_'.$kind;
-                    if (isset($plan['body'][$field])) {
-                        $this->need($this->validPackage($product[$field] ?? null, $kind)
-                            && (new StockHubTiktokPackageTemplate())->matches($plan['body'][$field], $product[$field], $kind),
-                            'Ukuran paket produk TikTok belum terverifikasi.');
-                    }
+            foreach (['weight', 'dimensions'] as $kind) {
+                $field = 'package_'.$kind;
+                if (isset($plan['body'][$field])) {
+                    $this->need($this->validPackage($review[$field] ?? null, $kind)
+                        && (new StockHubTiktokPackageTemplate())->matches($plan['body'][$field], $review[$field], $kind),
+                        'Ukuran paket produk TikTok belum terverifikasi.');
                 }
             }
             $id = $this->provenId($review, $plan);
@@ -265,6 +266,14 @@ class MobileVariantTiktokGateway
             }
             if ($id !== null && in_array($status, ['PENDING','AUDITING'], true)) {
                 return ['status' => 'under_review', 'variant_id' => $id, 'product_id' => $plan['product_id']];
+            }
+            foreach (['weight', 'dimensions'] as $kind) {
+                $field = 'package_'.$kind;
+                if (isset($plan['body'][$field])) {
+                    $this->need($this->validPackage($live[$field] ?? null, $kind)
+                        && (new StockHubTiktokPackageTemplate())->matches($plan['body'][$field], $live[$field], $kind),
+                        'Ukuran paket produk TikTok belum terverifikasi.');
+                }
             }
             if ($id !== null && $status === 'APPROVED' && ($live['audit']['status'] ?? null) === 'APPROVED'
                 && in_array($live['status'] ?? null, ['ACTIVATE','ACTIVE',4], true) && $id === $this->provenId($live, $plan)) {
@@ -289,9 +298,13 @@ class MobileVariantTiktokGateway
             }
             if ($got['sales_attributes'] !== $row['sales_attributes']) { return null; }
             if ($got['inventory'] !== $row['inventory']) { return null; }
-            foreach (['sku_dimensions', 'sku_weight', 'pre_sale'] as $field) {
-                if (($got[$field] ?? null) != ($row[$field] ?? null)) { return null; }
+            foreach (['sku_dimensions' => 'dimensions', 'sku_weight' => 'weight'] as $field => $kind) {
+                $expected = $row[$field] ?? null;
+                $observed = $got[$field] ?? null;
+                if ($observed != $expected && (! is_array($expected) || ! is_array($observed)
+                    || ! (new StockHubTiktokPackageTemplate())->matches($expected, $observed, $kind))) return null;
             }
+            if (($got['pre_sale'] ?? null) != ($row['pre_sale'] ?? null)) return null;
             if ($row['seller_sku'] !== $plan['seller_sku']) {
                 $actualPrice = $got['price'];
                 $expectedPrice = $row['price'];

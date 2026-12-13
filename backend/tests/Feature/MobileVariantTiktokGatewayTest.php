@@ -108,6 +108,36 @@ class MobileVariantTiktokGatewayTest extends TestCase
         $this->assertSame(['product_id'=>'90','variant_id'=>'901','seller_sku'=>'INT-10-RED'], $snap['sku_owners'][0]);
     }
 
+    public function test_prepare_reuses_the_fresh_account_snapshot_for_ownership(): void
+    {
+        $gateway = app(MobileVariantTiktokGateway::class);
+        $draft = $this->draft();
+        $snapshot = $gateway->snapshot($draft);
+        $plan = $gateway->prepare($draft, ['account_key' => 'tiktok-agnishopbjm', 'shop_id' => '33',
+            'product_id' => '90', 'action' => 'add', 'variant_id' => null], $snapshot);
+
+        $this->assertCount(2, $plan['body']['skus']);
+        $this->assertCount(1, Http::recorded(fn ($request) => str_contains($request->url(), '/product/202502/products/search')));
+        $this->assertSame(0, $this->edits);
+    }
+
+    public function test_new_sku_dimensions_use_string_values_required_by_partial_edit(): void
+    {
+        $draft = $this->draft();
+        $draft['sku_dimensions'] = ['length' => 1, 'width' => 1, 'height' => 1, 'unit' => 'CENTIMETER'];
+        $snapshot = app(MobileVariantTiktokGateway::class)->snapshot($draft);
+        $plan = app(MobileVariantTiktokGateway::class)->prepare($draft, ['account_key' => 'tiktok-agnishopbjm',
+            'shop_id' => '33', 'product_id' => '90', 'action' => 'add', 'variant_id' => null], $snapshot);
+
+        $this->assertSame(['length' => '1', 'width' => '1', 'height' => '1', 'unit' => 'CENTIMETER'],
+            $plan['body']['skus'][1]['sku_dimensions']);
+    }
+
+    public function test_indonesian_partial_edit_declares_category_version_v2(): void
+    {
+        $this->assertSame('v2', $this->plan()['body']['category_version'] ?? null);
+    }
+
     public function test_zero_existing_dimensions_require_explicit_measurement_and_repair_all_skus(): void
     {
         $zero = ['length' => '0', 'width' => '0', 'height' => '0', 'unit' => 'CENTIMETER'];
@@ -135,6 +165,32 @@ class MobileVariantTiktokGatewayTest extends TestCase
         $this->live = $this->review;
         $this->assertSame('unverified', $gateway->verify($plan)['status']);
         $this->review['package_dimensions'] = $this->live['package_dimensions'] = $this->draft()['sku_dimensions'];
+        $this->assertSame('verified', $gateway->verify($plan)['status']);
+    }
+
+    public function test_review_pending_with_new_package_dimensions_does_not_require_live_dimensions_yet(): void
+    {
+        $zero = ['length' => '0', 'width' => '0', 'height' => '0', 'unit' => 'CENTIMETER'];
+        $this->live['package_dimensions'] = $zero;
+        $this->live['skus'][0]['sku_dimensions'] = $zero;
+        $this->review = $this->live;
+        $gateway = app(MobileVariantTiktokGateway::class);
+        $plan = $this->plan();
+        $this->review['skus'] = [$plan['body']['skus'][0], ['id' => '902'] + $plan['body']['skus'][1]];
+        $this->review['package_dimensions'] = $plan['body']['package_dimensions'];
+        $this->review['audit']['status'] = 'AUDITING';
+
+        $this->assertSame('under_review', $gateway->verify($plan)['status']);
+    }
+
+    public function test_approved_sku_weight_readback_accepts_equivalent_kilograms(): void
+    {
+        $gateway = app(MobileVariantTiktokGateway::class);
+        $plan = $this->plan();
+        $this->review['skus'] = [$plan['body']['skus'][0], ['id' => '902'] + $plan['body']['skus'][1]];
+        $this->review['skus'][1]['sku_weight'] = ['value' => '0.024', 'unit' => 'KILOGRAM'];
+        $this->live = $this->review;
+
         $this->assertSame('verified', $gateway->verify($plan)['status']);
     }
 

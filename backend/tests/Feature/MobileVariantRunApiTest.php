@@ -385,6 +385,107 @@ class MobileVariantRunApiTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_blocked_tiktok_measurement_run_can_reopen_unsent_gita_snapshot(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        [$agni, $gita, $tiktok] = MobileVariantRunService::ACCOUNT_KEYS;
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $agni,
+            'channel' => 'shopee', 'remote_product_id' => '100', 'remote_variant_id' => '101',
+            'remote_identity_hash' => hash('sha256', 'gita-retry'), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        $pin = ['product_id' => '100', 'variant_id' => null, 'shop_id' => '11'];
+        $source = array_replace($pin, ['status' => 'verified', 'variant_id' => '101']);
+        $state = $this->state($id) + ['source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'agni_stock_qty' => 4,
+            'plan' => ['source' => $source, 'accounts' => [$agni => $source,
+                $gita => ['action' => 'blocked', 'status' => 'blocked', 'reason' => 'Produk Gita yang terkait telah dihapus.'],
+                $tiktok => ['action' => 'add', 'status' => 'blocked']]],
+            'correction' => ['field' => 'sku_measurements', 'fields' => ['sku_dimensions'], 'resume' => 'tiktok_preparing']];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'blocked', 'status' => 'blocked',
+            'stock_master_id' => $stock, 'state' => json_encode($state)]);
+
+        $this->postJson(self::URL.'/'.$id.'/retry-gita')->assertOk()
+            ->assertJsonPath('data.phase', 'gita_preparing')->assertJsonPath('data.status', 'running');
+        $this->assertSame(null, $this->state($id)['correction'] ?? null);
+        $this->postJson(self::URL.'/'.$id.'/retry-gita')->assertConflict();
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_partial_run_reopens_tiktok_only_when_edit_was_never_attempted(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        [$agni, $gita, $tiktok] = MobileVariantRunService::ACCOUNT_KEYS;
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $agni,
+            'channel' => 'shopee', 'remote_product_id' => '100', 'remote_variant_id' => '101',
+            'remote_identity_hash' => hash('sha256', 'tiktok-retry'), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $gita,
+            'channel' => 'shopee', 'remote_product_id' => '200', 'remote_variant_id' => '201',
+            'remote_identity_hash' => hash('sha256', 'gita-verified'), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        $pin = ['product_id' => '100', 'variant_id' => null, 'shop_id' => '11'];
+        $source = array_replace($pin, ['status' => 'verified', 'variant_id' => '101']);
+        $state = $this->state($id) + ['source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'agni_stock_qty' => 4, 'tiktok_image_id' => 'uploaded-uri',
+            'plan' => ['source' => $source, 'accounts' => [$agni => $source,
+                $gita => ['action' => 'add', 'status' => 'verified', 'product_id' => '200', 'variant_id' => '201'],
+                $tiktok => ['action' => 'add', 'status' => 'blocked', 'reason' => 'Snapshot akun tidak lengkap.']]]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'completed', 'status' => 'partial',
+            'stock_master_id' => $stock, 'state' => json_encode($state)]);
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => null]);
+        DB::table('mobile_variant_attempts')->insert(['id' => (string) Str::uuid(), 'run_id' => $id,
+            'account_key' => $tiktok, 'mutation_kind' => 'upload_image', 'sequence' => 1,
+            'attempted_at' => now(), 'outcome' => 'verified']);
+
+        $this->postJson(self::URL.'/'.$id.'/retry-tiktok')->assertOk()
+            ->assertJsonPath('data.phase', 'tiktok_preparing')->assertJsonPath('data.status', 'running');
+        $this->assertSame($id, DB::table('mobile_variant_guards')->where('source_product_id', '100')->value('run_id'));
+        $this->postJson(self::URL.'/'.$id.'/retry-tiktok')->assertConflict();
+        $this->assertDatabaseCount('mobile_variant_attempts', 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_definitively_rejected_tiktok_payload_reopens_with_a_new_attempt_number(): void
+    {
+        $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
+        [$agni, $gita, $tiktok] = MobileVariantRunService::ACCOUNT_KEYS;
+        $stock = DB::table('stock_master')->insertGetId(['internal_sku' => 'BLUE', 'stock_qty' => 4]);
+        foreach ([[$agni, '100', '101'], [$gita, '200', '201']] as [$account, $product, $variant]) {
+            DB::table('marketplace_listings')->insert(['stock_master_id' => $stock, 'account_key' => $account,
+                'channel' => 'shopee', 'remote_product_id' => $product, 'remote_variant_id' => $variant,
+                'remote_identity_hash' => hash('sha256', $account), 'seller_sku' => 'BLUE', 'is_active' => true]);
+        }
+        $pin = ['product_id' => '100', 'variant_id' => null, 'shop_id' => '11'];
+        $source = array_replace($pin, ['status' => 'verified', 'variant_id' => '101']);
+        $oldPlan = ['product_id' => '300', 'body' => ['save_mode' => 'LISTING',
+            'skus' => [['seller_sku' => 'BLUE', 'sku_dimensions' => ['length' => 1, 'width' => 1, 'height' => 1,
+                'unit' => 'CENTIMETER']]]]];
+        $state = $this->state($id) + ['source_pin' => $pin, 'source_fingerprint' => hash('sha256', json_encode($pin)),
+            'agni_stock_qty' => 4, 'tiktok_image_id' => 'uploaded-uri', 'tiktok_plan' => $oldPlan,
+            'tiktok_fingerprint' => hash('sha256', json_encode($oldPlan)),
+            'plan' => ['source' => $source, 'accounts' => [$agni => $source,
+                $gita => ['action' => 'add', 'status' => 'verified', 'product_id' => '200', 'variant_id' => '201'],
+                $tiktok => ['action' => 'add', 'status' => 'blocked', 'reason_code' => 'marketplace_rejected',
+                    'product_id' => '300']]]];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'completed', 'status' => 'partial',
+            'stock_master_id' => $stock, 'state' => json_encode($state)]);
+        DB::table('mobile_variant_guards')->where('source_product_id', '100')->update(['run_id' => null]);
+        DB::table('mobile_variant_attempts')->insert([
+            ['id' => (string) Str::uuid(), 'run_id' => $id, 'account_key' => $tiktok,
+                'mutation_kind' => 'upload_image', 'sequence' => 1, 'attempted_at' => now(), 'outcome' => 'verified',
+                'result' => null],
+            ['id' => (string) Str::uuid(), 'run_id' => $id, 'account_key' => $tiktok,
+                'mutation_kind' => 'partial_edit', 'sequence' => 1, 'attempted_at' => now(), 'outcome' => 'rejected',
+                'result' => json_encode(['reason' => 'TikTok menolak produk (kode 36009004). Periksa kategori, atribut, dan data produk.'])],
+        ]);
+
+        $this->postJson(self::URL.'/'.$id.'/retry-tiktok')->assertOk()
+            ->assertJsonPath('data.phase', 'tiktok_preparing')->assertJsonPath('data.status', 'running');
+        $this->assertSame(2, $this->state($id)['tiktok_edit_sequence']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 2);
+        Http::assertNothingSent();
+    }
+
     public function test_pre_stock_incomplete_agni_snapshot_can_reopen_same_run_without_any_marketplace_attempt(): void
     {
         $id = $this->postJson(self::URL, $this->input())->assertOk()->json('data.run_id');
