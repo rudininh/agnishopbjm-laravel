@@ -37,9 +37,14 @@ final class MobileVariantDeletionController extends Controller
         return response()->json(['data' => $this->runs->step($runId)]);
     }
 
+    public function cancel(string $runId): JsonResponse
+    {
+        return response()->json(['data' => $this->runs->cancel($runId)]);
+    }
+
     public function show(string $runId): JsonResponse
     {
-        return response()->json(['data' => $this->runs->show($runId)]);
+        return response()->json(['data' => $this->runs->show($runId)], headers: ['Cache-Control' => 'no-store']);
     }
 
     public function source(string $productId): JsonResponse

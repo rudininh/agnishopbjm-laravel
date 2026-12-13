@@ -102,6 +102,9 @@ class OrphanVariantGateway
         }
         if ($accountKey === 'tiktok-agnishopbjm') {
             $payload = $this->builder->deleteSkuIds($snapshot['target_detail'], $targetIds);
+            if ($deletionRunId !== null) {
+                $payload['category_version'] = StockHubTiktokProductGateway::CATEGORY_VERSION;
+            }
             $this->call($accountKey, 'POST', '/product/202509/products/'.$snapshot['target_product_id'].'/partial_edit', [], $payload, true);
         } else {
             if (count($targetIds) !== 1) throw new RuntimeException('Shopee harus diverifikasi per varian.');
@@ -280,18 +283,17 @@ class OrphanVariantGateway
         }
         try {
             $request = Http::timeout(30)->acceptJson();
+            if ($deletion) $request = $request->withoutRedirecting();
             if (! $shopee) $request = $request->withHeaders(['x-tts-access-token' => $context['token']]);
             $url = rtrim($host, '/').$path.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986);
             $response = $method === 'GET' ? $request->get($url) : $request->withBody(json_encode($body ?? [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 'application/json')->post($url);
             $json = json_decode($response->body(), true, 512, JSON_BIGINT_AS_STRING);
-            if ($deletion && $response->successful() && is_array($json)
-                && ($shopee ? (is_string($json['error'] ?? null) && $json['error'] !== '')
-                    : (isset($json['code']) && (string) $json['code'] !== '0'))) {
+            if ($deletion && $response->successful() && is_array($json) && $this->definitivelyRejected($json, $shopee)) {
                 throw new MobileVariantDeletionRejected('Marketplace menolak penghapusan varian.');
             }
             $ok = $response->successful() && is_array($json) && ($shopee
                 ? array_key_exists('error', $json) && $json['error'] === ''
-                : isset($json['code']) && (string) $json['code'] === '0');
+                : in_array($json['code'] ?? null, [0, '0'], true));
             if (! $ok || ! is_array($json[$shopee ? 'response' : 'data'] ?? null)) throw new RuntimeException('invalid_response');
             return $json[$shopee ? 'response' : 'data'];
         } catch (MobileVariantDeletionRejected $exception) {
@@ -300,5 +302,17 @@ class OrphanVariantGateway
             // Never expose a client exception: its URL contains signed credentials.
             throw new RuntimeException('Marketplace gagal atau respons tidak lengkap. Segarkan token/katalog dan periksa kembali.');
         }
+    }
+
+    private function definitivelyRejected(array $body, bool $shopee): bool
+    {
+        if (array_key_exists('message', $body) && ! is_string($body['message'])) return false;
+        $response = $shopee ? 'response' : 'data';
+        if (array_key_exists($response, $body) && ! is_array($body[$response])) return false;
+        if ($shopee) {
+            return in_array($body['error'] ?? null, ['product.error', 'product.error_busi', 'product.invalid', 'product.error_param', 'error_param'], true);
+        }
+        $code = $body['code'] ?? null;
+        return (is_int($code) || is_string($code)) && preg_match('/^1205[0-9]{4}$/D', (string) $code) === 1;
     }
 }

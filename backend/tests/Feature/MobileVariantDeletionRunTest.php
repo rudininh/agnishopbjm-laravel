@@ -47,9 +47,11 @@ class MobileVariantDeletionRunTest extends TestCase
         $writes = [];
         $base = $this->preparedRun($writes, 'lost');
         $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
-        $this->getJson($base)->assertOk()->assertJsonPath('data.accounts.'.self::GITA.'.status', 'uncertain');
         $this->assertSame([22], $writes);
-        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/cancel")->assertConflict();
+        $this->getJson($base)->assertOk()->assertJsonPath('data.accounts.'.self::GITA.'.status', 'verified')
+            ->assertJsonPath('data.phase', self::TIKTOK);
+        $this->assertSame([22], $writes);
         $this->postJson("$base/step")->assertOk()->assertJsonPath('data.accounts.'.self::TIKTOK.'.status', 'already_absent')
             ->assertJsonPath('data.phase', self::AGNI);
         $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'completed');
@@ -89,6 +91,45 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertSame([22, 33], $writes);
         $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'completed');
         $this->assertSame([22, 33, 11], $writes);
+    }
+
+    public function test_tiktok_survivor_weight_drift_blocks_agni_until_exact_readback(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'package_drift');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        $this->assertSame([22, 33], $writes);
+        $this->getJson($base)->assertOk()->assertJsonPath('data.phase', self::AGNI);
+        $this->assertSame([22, 33], $writes);
+    }
+
+    public function test_unused_preview_can_be_cancelled_and_releases_source_guard(): void
+    {
+        $url = '/api/mobile/variant-deletions';
+        $input = ['request_key' => (string) Str::uuid(), 'source_product_id' => '100', 'source_variant_id' => '201'];
+        $id = $this->postJson($url, $input)->assertOk()->json('data.id');
+        $this->postJson("$url/$id/cancel")->assertOk()->assertJsonPath('data.status', 'cancelled');
+        $this->postJson($url, array_merge($input, ['request_key' => (string) Str::uuid()]))->assertOk();
+        Http::assertNothingSent();
+    }
+
+    public function test_malformed_rejection_is_uncertain_and_retains_guard(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'malformed');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        $this->postJson("$base/cancel")->assertConflict();
+        $this->assertSame([22], $writes);
+    }
+
+    public function test_destructive_redirect_is_uncertain_and_is_not_followed(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'redirect');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        Http::assertNotSent(static fn ($request) => str_contains($request->url(), '/redirected'));
+        $this->assertSame([22], $writes);
     }
 
     private function preparedRun(array &$writes, string $scenario): string
@@ -142,14 +183,14 @@ class MobileVariantDeletionRunTest extends TestCase
                 return ['shop_id' => (string) $shop, 'product_id' => $products[$shop], 'variants' => $variants, 'sku_owners' => []];
             });
         $tiktok = null;
-        if ($scenario === 'pending') {
-            $tiktok = $this->tiktokFixture($stock);
+        if (in_array($scenario, ['pending', 'package_drift'], true)) {
+            $tiktok = $this->tiktokFixture($stock, $scenario);
         } else {
             $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
                 'shop_id' => '33', 'product_id' => null, 'variants' => [], 'sku_owners' => [],
             ]);
         }
-        Http::fake(function ($request) use (&$writes, &$removed, $rows, $scenario, $tiktok): mixed {
+        Http::fake(function ($request, array $options) use (&$writes, &$removed, $rows, $scenario, $tiktok): mixed {
             if (str_contains($request->url(), 'tt.test')) {
                 if ($request->method() === 'GET') {
                     return Http::response(['code' => 0, 'data' => ['product' => $tiktok]]);
@@ -158,6 +199,10 @@ class MobileVariantDeletionRunTest extends TestCase
                 $this->assertDatabaseHas('mobile_variant_deletion_attempts', ['account_key' => self::TIKTOK]);
                 $this->assertSame(['402'], array_column($request['skus'], 'id'));
                 $this->assertSame($tiktok['skus'][1]['inventory'], $request['skus'][0]['inventory']);
+                $this->assertSame('v2', $request['category_version']);
+                foreach (['sku_weight', 'sku_dimensions', 'pre_sale'] as $field) {
+                    $this->assertSame($tiktok['skus'][1][$field], $request['skus'][0][$field]);
+                }
                 $writes[] = 33;
                 return Http::response(['code' => 0, 'data' => []]);
             }
@@ -177,6 +222,13 @@ class MobileVariantDeletionRunTest extends TestCase
             if ($shop === 22 && $scenario === 'rejected') {
                 return Http::response(['error' => 'product.error_busi', 'message' => 'secret=https://shop.test']);
             }
+            if ($shop === 22 && $scenario === 'malformed') {
+                return Http::response(['error' => 'product.error_busi', 'message' => ['unexpected']]);
+            }
+            if ($shop === 22 && $scenario === 'redirect') {
+                if (($options['allow_redirects'] ?? true) !== false) $writes[] = 'redirect_allowed';
+                return Http::response('', 307, ['Location' => 'https://shop.test/redirected']);
+            }
             $removed[$shop] = true;
             if ($shop === 22 && $scenario === 'lost') throw new ConnectionException('unexpected signed URL');
             return Http::response(['error' => '', 'response' => []]);
@@ -193,7 +245,7 @@ class MobileVariantDeletionRunTest extends TestCase
         return $base;
     }
 
-    private function tiktokFixture(int $stock): array
+    private function tiktokFixture(int $stock, string $scenario): array
     {
         Schema::create('tiktok_tokens', function (Blueprint $table): void {
             $table->id();
@@ -228,6 +280,9 @@ class MobileVariantDeletionRunTest extends TestCase
             $skus[] = ['id' => (string) $id, 'seller_sku' => 'INT-100-'.strtoupper($color),
                 'sales_attributes' => [['id' => 'color', 'name' => 'Color', 'value_name' => $color]],
                 'price' => ['currency' => 'IDR', 'sale_price' => '10000'],
+                'sku_weight' => ['value' => '0.5', 'unit' => 'KILOGRAM'],
+                'sku_dimensions' => ['length' => '3', 'width' => '2', 'height' => '1', 'unit' => 'CENTIMETER'],
+                'pre_sale' => ['type' => 'NONE'],
                 'inventory' => [['warehouse_id' => 'wh', 'quantity' => 2]]];
         }
         $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
@@ -236,7 +291,14 @@ class MobileVariantDeletionRunTest extends TestCase
         $readback = $this->mock(StockHubTiktokVariantGateway::class);
         $readback->shouldReceive('targetShop')->andReturn('33');
         $readback->shouldReceive('assertTargetShop')->with('33');
-        $readback->shouldReceive('target')->with('300')->once()->ordered()->andThrow(new \DomainException('Audit pending'));
+        $first = $readback->shouldReceive('target')->with('300')->once()->ordered();
+        if ($scenario === 'package_drift') {
+            $changed = $skus[1];
+            $changed['sku_weight']['value'] = '0.8';
+            $first->andReturn(['id' => '300', 'skus' => [$changed]]);
+        } else {
+            $first->andThrow(new \DomainException('Audit pending'));
+        }
         $readback->shouldReceive('target')->with('300')->once()->ordered()->andReturn(['id' => '300', 'skus' => [$skus[1]]]);
         return ['id' => '300', 'skus' => $skus];
     }

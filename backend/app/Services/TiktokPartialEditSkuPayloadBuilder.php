@@ -104,8 +104,39 @@ class TiktokPartialEditSkuPayloadBuilder
         if (is_array($salesAttributes) && $salesAttributes !== []) {
             $row['sales_attributes'] = $salesAttributes;
         }
+        foreach ([
+            'sku_weight' => [['value'], ['GRAM', 'KILOGRAM']],
+            'sku_dimensions' => [['length', 'width', 'height'], ['CENTIMETER', 'INCH']],
+        ] as $field => [$keys, $units]) {
+            if (isset($sku[$field])) {
+                $row[$field] = $this->buildMeasurement($sku[$field], $keys, $units);
+            }
+        }
+        if (isset($sku['pre_sale'])) {
+            $preSale = $sku['pre_sale'];
+            if (! is_array($preSale) || ! is_string($preSale['type'] ?? null) || trim($preSale['type']) === '') {
+                throw new RuntimeException('Kontrak prapesan SKU TikTok tersisa tidak lengkap.');
+            }
+            $row['pre_sale'] = $preSale;
+        }
 
         return $row;
+    }
+
+    private function buildMeasurement(mixed $measurement, array $keys, array $units): array
+    {
+        if (! is_array($measurement) || ! in_array($measurement['unit'] ?? null, $units, true)
+            || array_diff(array_keys($measurement), [...$keys, 'unit']) !== []) {
+            throw new RuntimeException('Kontrak ukuran SKU TikTok tersisa tidak lengkap.');
+        }
+        foreach ($keys as $key) {
+            $value = $measurement[$key] ?? null;
+            if (! $this->isCanonicalPriceValue($value) || (float) $value <= 0) {
+                throw new RuntimeException('Kontrak ukuran SKU TikTok tersisa tidak lengkap.');
+            }
+            $measurement[$key] = (string) $value;
+        }
+        return $measurement;
     }
 
     private function buildPrice(array $sku): ?array

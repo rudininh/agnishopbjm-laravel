@@ -15,7 +15,7 @@ final class MobileVariantDeletionRunService
     private const AGNI = 'shopee-agnishopbjm';
     private const GITA = 'shopee-gitacollectionbjm';
     private const TIKTOK = 'tiktok-agnishopbjm';
-    private const TERMINAL = ['completed', 'blocked'];
+    private const TERMINAL = ['completed', 'blocked', 'cancelled'];
 
     public function __construct(
         private MobileVariantDeletionGateway $gateway,
@@ -52,7 +52,7 @@ final class MobileVariantDeletionRunService
                     return $this->replay($replay, $product, $variant);
                 }
                 DB::table('mobile_variant_guards')->where('source_product_id', $product)->update(['delete_run_id' => $id]);
-                return $this->show($id);
+                return $this->stored($id);
             });
         } finally {
             if ($release !== null) $release();
@@ -152,6 +152,44 @@ final class MobileVariantDeletionRunService
 
     public function show(string $runId): array
     {
+        $run = $this->runs()->where('id', $runId)->firstOrFail();
+        if (! $this->canReadAttempt($run)) return $this->present($run);
+        return $this->serialized($runId, function (object $run): array {
+            if (! $this->canReadAttempt($run)) return $this->present($run);
+            $catalog = Cache::lock('stock-catalog-mutation', 900);
+            if (! $catalog->get()) return $this->present($run);
+            try {
+                MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
+                $state = $this->state($run);
+                return $this->readAttempt($run, $state, $state['plan']['pins'][$run->phase]);
+            } finally {
+                $catalog->release();
+            }
+        }, fallback: fn (): array => $this->stored($runId));
+    }
+
+    public function cancel(string $runId): array
+    {
+        return $this->serialized($runId, function (object $run): array {
+            if ($run->status === 'cancelled') return $this->present($run);
+            abort_if(in_array($run->status, self::TERMINAL, true) || $this->attempts($run)->exists(),
+                409, 'Proses dengan riwayat pengiriman tidak dapat dibatalkan.');
+            return DB::transaction(function () use ($run): array {
+                MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
+                $this->release($run);
+                return $this->save($run, $this->state($run), 'cancelled', 'cancelled');
+            });
+        });
+    }
+
+    private function canReadAttempt(object $run): bool
+    {
+        return ! in_array($run->status, self::TERMINAL, true)
+            && $this->attempts($run)->where('account_key', $run->phase)->exists();
+    }
+
+    private function stored(string $runId): array
+    {
         return $this->present($this->runs()->where('id', $runId)->firstOrFail());
     }
 
@@ -159,7 +197,7 @@ final class MobileVariantDeletionRunService
     {
         $id = DB::table('mobile_variant_guards')->where('source_product_id', MobileVariantInput::canonicalDecimalId($productId))
             ->value('delete_run_id');
-        return $id === null ? null : $this->show($id);
+        return $id === null ? null : $this->stored($id);
     }
 
     private function dispatch(object $run, array $state, array $pin, MarketplaceStockMirrorLease $lease): array
@@ -202,7 +240,7 @@ final class MobileVariantDeletionRunService
         return $this->readAttempt($run, $state, $pin, $lease);
     }
 
-    private function readAttempt(object $run, array $state, array $pin, MarketplaceStockMirrorLease $lease): array
+    private function readAttempt(object $run, array $state, array $pin, ?MarketplaceStockMirrorLease $lease = null): array
     {
         try {
             $fresh = $this->gateway->readback($run->source_product_id, $pin);
@@ -213,7 +251,7 @@ final class MobileVariantDeletionRunService
                     && $pin['survivor_fingerprint'] !== $this->identity->fingerprint($fresh['variants']))) {
                 return $this->wait($run, $state, 'Varian belum terbukti hilang dengan semua varian lain tetap sesuai.');
             }
-            $lease->renew();
+            $lease?->renew();
         } catch (RuntimeException|DomainException) {
             return $this->wait($run, $state, 'Hasil marketplace belum dapat diverifikasi.');
         }
@@ -344,7 +382,7 @@ final class MobileVariantDeletionRunService
         $this->runs()->where('id', $run->id)->update([
             'state' => json_encode($state, JSON_THROW_ON_ERROR), 'status' => $status, 'phase' => $phase, 'updated_at' => now(),
         ]);
-        return $this->show($run->id);
+        return $this->stored($run->id);
     }
 
     private function release(object $run): void
@@ -353,10 +391,13 @@ final class MobileVariantDeletionRunService
             ->where('delete_run_id', $run->id)->update(['delete_run_id' => null]);
     }
 
-    private function serialized(string $id, callable $operation): array
+    private function serialized(string $id, callable $operation, ?callable $fallback = null): array
     {
         $claim = Cache::lock('mobile-variant-deletion:'.$id, 900);
-        abort_unless($claim->get(), 409, 'Langkah penghapusan masih berjalan.');
+        if (! $claim->get()) {
+            if ($fallback !== null) return $fallback();
+            abort(409, 'Langkah penghapusan masih berjalan.');
+        }
         try {
             return $operation($this->runs()->where('id', $id)->firstOrFail());
         } finally {
@@ -392,6 +433,7 @@ final class MobileVariantDeletionRunService
             'stock_qty' => $plan['stock_qty'] ?? null, 'accounts' => $accounts, 'message' => $state['message'] ?? null,
             'can_prepare' => in_array($run->status, ['draft', 'ready'], true), 'can_confirm' => $run->status === 'ready',
             'can_step' => in_array($run->status, ['running', 'reconciliation_required'], true),
+            'can_cancel' => ! in_array($run->status, self::TERMINAL, true) && $attempts->isEmpty(),
         ];
     }
 

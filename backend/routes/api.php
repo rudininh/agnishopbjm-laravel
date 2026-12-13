@@ -259,6 +259,7 @@ Route::prefix('mobile')->group(function () {
     Route::post('variant-deletions/{runId}/prepare', [MobileVariantDeletionController::class, 'prepare'])->whereUuid('runId');
     Route::post('variant-deletions/{runId}/confirm', [MobileVariantDeletionController::class, 'confirm'])->whereUuid('runId');
     Route::post('variant-deletions/{runId}/step', [MobileVariantDeletionController::class, 'step'])->whereUuid('runId');
+    Route::post('variant-deletions/{runId}/cancel', [MobileVariantDeletionController::class, 'cancel'])->whereUuid('runId');
     Route::post('variant-assets', [MobileVariantController::class, 'uploadAsset']);
     Route::post('variant-runs', [MobileVariantController::class, 'start']);
     Route::get('variant-runs/source/{productId}', [MobileVariantController::class, 'source'])->whereNumber('productId');
