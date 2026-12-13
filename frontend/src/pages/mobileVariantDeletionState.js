@@ -7,16 +7,66 @@ export const deletionShops = [
   { key: 'shopee-agnishopbjm', label: 'Shopee AgniShopBJM' },
 ]
 
+const shopKeys = deletionShops.map(({ key }) => key)
 const terminalStatuses = ['completed', 'blocked', 'cancelled']
+const resolvedStatuses = ['verified', 'already_absent']
+const accountStatuses = ['waiting', 'present', 'absent', 'uncertain', ...resolvedStatuses, 'blocked', 'rejected']
+const phasesByStatus = {
+  draft: ['prepare'],
+  ready: ['confirm'],
+  running: shopKeys,
+  reconciliation_required: shopKeys,
+  blocked: ['prepare', 'confirm', ...shopKeys],
+  completed: ['complete'],
+  cancelled: ['cancelled'],
+}
+const runUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const decimalId = /^[1-9][0-9]{0,18}$/
 
 export function deletionVerified(run) {
-  return run?.status === 'completed' && deletionShops.every(({ key }) =>
-    ['verified', 'already_absent'].includes(run.accounts?.[key]?.status))
+  return run?.status === 'completed' && shopKeys.every(key => resolvedStatuses.includes(run.accounts?.[key]?.status))
+}
+
+export function deletionTerminal(run) {
+  return terminalStatuses.includes(run?.status)
 }
 
 export function canDispatchDeletion(run) {
-  const account = run?.accounts?.[run.phase]
-  return run?.status === 'running' && run.can_step && !account?.attempted_at && account?.status !== 'uncertain'
+  const index = shopKeys.indexOf(run?.phase)
+  if (run?.status !== 'running' || run.can_step !== true || index < 0) return false
+  const account = run.accounts?.[run.phase]
+  return account?.attempted_at === null && ['present', 'absent'].includes(account?.status)
+    && shopKeys.slice(0, index).every(key => resolvedStatuses.includes(run.accounts?.[key]?.status))
+}
+
+function validRun(run, productId) {
+  if (!runUuid.test(run?.id ?? '') || String(run.source_product_id) !== productId
+    || !decimalId.test(String(run.source_variant_id ?? '')) || !Object.hasOwn(phasesByStatus, run.status)
+    || !phasesByStatus[run.status].includes(run.phase)) return false
+  if (run.can_prepare !== ['draft', 'ready'].includes(run.status) || run.can_confirm !== (run.status === 'ready')
+    || run.can_step !== ['running', 'reconciliation_required'].includes(run.status) || typeof run.can_cancel !== 'boolean') return false
+  if (run.can_confirm && !/^[a-f0-9]{64}$/.test(run.revision ?? '')) return false
+  if (!shopKeys.every(key => {
+    const account = run.accounts?.[key]
+    return account?.account_key === key && accountStatuses.includes(account.status)
+      && (account.attempted_at === null || (typeof account.attempted_at === 'string' && account.attempted_at.length > 0))
+  })) return false
+  if (run.status === 'completed') return deletionVerified(run)
+  if (run.status === 'running') {
+    const account = run.accounts[run.phase]
+    // A concurrent read can see a journaled attempt before the write finishes.
+    return canDispatchDeletion(run) || (account.status === 'uncertain' && account.attempted_at !== null)
+  }
+  return true
+}
+
+function validStep(before, after) {
+  if (after.status === 'cancelled') return true
+  const index = shopKeys.indexOf(before.phase)
+  if (after.phase === before.phase) return ['running', 'reconciliation_required', 'blocked'].includes(after.status)
+  if (!resolvedStatuses.includes(after.accounts[before.phase].status)) return false
+  if (index === shopKeys.length - 1) return deletionVerified(after)
+  return after.status === 'running' && after.phase === shopKeys[index + 1]
 }
 
 export function createVariantDeletionRunner(api, storage) {
@@ -39,13 +89,14 @@ export function createVariantDeletionRunner(api, storage) {
     return run
   }
 
-  function readResponse(response, allowMissing = false) {
+  function readResponse(response, { allowMissing = false, id, variantId, transition = () => true } = {}) {
     const run = response?.data?.data
-    if (allowMissing && run === null) return save(null)
-    if (typeof run?.id !== 'string' || String(run.source_product_id) !== productId || typeof run.status !== 'string') {
+    if (allowMissing && run === null) return null
+    if (!validRun(run, productId) || (id && run.id !== id)
+      || (variantId && String(run.source_variant_id) !== variantId) || !transition(run)) {
       throw Error('Status penghapusan belum dapat dipastikan.')
     }
-    return save(run)
+    return run
   }
 
   function perform(operation) {
@@ -68,9 +119,16 @@ export function createVariantDeletionRunner(api, storage) {
     productId = String(id).replace(/^0+(?=\d)/, '')
     state.run = null
     savedRunId = null
-    try { savedRunId = storage?.getItem(storageKey()) }
+    try {
+      const storedId = storage?.getItem(storageKey())
+      if (runUuid.test(storedId ?? '')) savedRunId = storedId
+    }
     catch { /* Recover using source GET. */ }
     return refresh()
+  }
+
+  async function readSource() {
+    return readResponse(await api.source(productId), { allowMissing: true })
   }
 
   function refresh() {
@@ -78,59 +136,64 @@ export function createVariantDeletionRunner(api, storage) {
       let run
       if (savedRunId) {
         try {
-          run = readResponse(await api.show(savedRunId))
+          run = readResponse(await api.show(savedRunId), { id: savedRunId })
+          if (deletionTerminal(run)) run = (await readSource()) ?? run
         } catch (error) {
           if (error.response?.status !== 404) throw error
-          run = readResponse(await api.source(productId), true)
+          run = await readSource()
         }
-        if (terminalStatuses.includes(run?.status)) {
-          const active = await api.source?.(productId)
-          if (active?.data?.data) run = readResponse(active)
-        }
-      } else run = readResponse(await api.source(productId), true)
+      } else run = await readSource()
       state.needsStatusCheck = false
-      return run
+      return save(run)
     })
   }
 
   function start(variant) {
     if (inFlight) return inFlight
-    if (state.needsStatusCheck || (state.run && !terminalStatuses.includes(state.run.status))) return
+    if (state.needsStatusCheck || (state.run && !deletionTerminal(state.run))) return
     state.run = null
-    return perform(async () => readResponse(await api.start({
-      request_key: generateRequestKey(),
-      source_product_id: productId,
-      source_variant_id: String(variant.variant_id),
-    })))
+    return perform(async () => {
+      const variantId = String(variant.variant_id)
+      const response = await api.start({
+        request_key: generateRequestKey(),
+        source_product_id: productId,
+        source_variant_id: variantId,
+      })
+      return save(readResponse(response, { variantId, transition: run => run.status === 'draft' }))
+    })
   }
 
-  function runAction(action, allowed, payload) {
-    if (inFlight) return inFlight
-    if (!allowed || state.needsStatusCheck) return
-    return perform(async () => readResponse(await api[action](state.run.id, payload)))
+  async function applyAction(action, transition, payload) {
+    const before = state.run
+    return save(readResponse(await api[action](before.id, payload), {
+      id: before.id,
+      variantId: String(before.source_variant_id),
+      transition: after => transition(before, after),
+    }))
   }
 
   function prepare() {
-    return runAction('prepare', state.run?.can_prepare)
+    if (inFlight) return inFlight
+    if (!state.run?.can_prepare || state.needsStatusCheck) return
+    return perform(() => applyAction('prepare', (before, after) => ['draft', 'ready', 'blocked'].includes(after.status)))
   }
 
   function cancel() {
-    return runAction('cancel', state.run?.can_cancel)
-  }
-
-  async function advance() {
-    const phase = state.run.phase
-    const run = readResponse(await api.step(state.run.id))
-    return run.phase !== phase
+    if (inFlight) return inFlight
+    if (!state.run?.can_cancel || state.needsStatusCheck) return
+    return perform(() => applyAction('cancel', (before, after) => after.status === 'cancelled'))
   }
 
   function confirm() {
     if (inFlight) return inFlight
     if (!state.run?.can_confirm || state.needsStatusCheck) return
     return perform(async () => {
-      readResponse(await api.confirm(state.run.id, { revision: state.run.revision, confirm_delete: true }))
+      await applyAction('confirm', (before, after) => after.status === 'running' && after.phase === shopKeys[0],
+        { revision: state.run.revision, confirm_delete: true })
       while (!disposed && canDispatchDeletion(state.run)) {
-        if (!(await advance())) break
+        const phase = state.run.phase
+        const run = await applyAction('step', validStep)
+        if (run.phase === phase) break
       }
       return state.run
     })
@@ -139,10 +202,7 @@ export function createVariantDeletionRunner(api, storage) {
   function step() {
     if (inFlight) return inFlight
     if (state.needsStatusCheck || !canDispatchDeletion(state.run)) return
-    return perform(async () => {
-      await advance()
-      return state.run
-    })
+    return perform(() => applyAction('step', validStep))
   }
 
   function dispose() { disposed = true }

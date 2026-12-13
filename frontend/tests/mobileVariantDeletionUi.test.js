@@ -5,7 +5,9 @@ import { loadComponent, mount, tick } from './vueRendererSupport.js'
 
 const shops = ['Shopee GitaCollectionBJM', 'TikTok AgniShopBJM', 'Shopee AgniShopBJM']
 const keys = ['shopee-gitacollectionbjm', 'tiktok-agnishopbjm', 'shopee-agnishopbjm']
-const accountResults = statuses => Object.fromEntries(keys.map((key, index) => [key, { status: statuses[index] }]))
+const accountResults = statuses => Object.fromEntries(keys.map((key, index) => [key, {
+  account_key: key, status: statuses[index], attempted_at: ['uncertain', 'verified'].includes(statuses[index]) ? 'yesterday' : null,
+}]))
 
 async function panel(t, run) {
   const state = shallowReactive({ run })
@@ -52,8 +54,9 @@ test('the product keeps its row and locks marketplace editing until all shops ve
     { variant_id: '201', variant_name: 'Pelangi', seller_sku: 'INT-100-PELANGI' },
   ] }
   let reads = []
-  let current = { id: 'run-1', source_product_id: '100', source_variant_id: '201',
-    status: 'reconciliation_required', accounts: accountResults(['verified', 'uncertain', 'waiting']) }
+  let current = { id: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', source_product_id: '100', source_variant_id: '201',
+    status: 'reconciliation_required', phase: keys[1], can_prepare: false, can_confirm: false, can_step: true,
+    can_cancel: false, accounts: accountResults(['verified', 'uncertain', 'present']) }
   const services = {
     get: async url => {
       reads.push(url)
@@ -64,12 +67,13 @@ test('the product keeps its row and locks marketplace editing until all shops ve
     },
     source: async () => ({ data: { data: null } }),
     deletion: {
-      source: async () => ({ data: { data: current } }),
+      source: async () => ({ data: { data: current.status === 'completed' ? null : current } }),
       show: async () => ({ data: { data: current } }),
     },
   }
   const previous = globalThis.localStorage
-  globalThis.localStorage = { getItem: () => null }
+  let runId
+  globalThis.localStorage = { getItem: () => runId, setItem: (key, value) => { runId = value } }
   t.after(() => { if (previous) globalThis.localStorage = previous; else delete globalThis.localStorage })
   const view = mount(await loadComponent('../src/pages/MobileProductManagement.vue', services), {})
   t.after(() => view.app.unmount())
@@ -81,6 +85,30 @@ test('the product keeps its row and locks marketplace editing until all shops ve
     const button = view.button(label)
     return button.props.onClick({ currentTarget: button })
   }
+  const dialog = view.all().find(el => el.props.role === 'dialog')
+  const heading = view.all().find(el => el.props.id === 'variant-deletion-title')
+  const previousDocument = globalThis.document
+  const document = { activeElement: heading }
+  globalThis.document = document
+  t.after(() => { if (previousDocument) globalThis.document = previousDocument; else delete globalThis.document })
+  heading.focus = () => { document.activeElement = heading }
+  dialog.contains = () => true
+  dialog.querySelector = selector => selector === '#variant-deletion-title' ? heading : null
+  document.activeElement = heading
+  const close = view.button('Tutup Proses Hapus')
+  close.focus = () => { document.activeElement = close }
+  const pressTab = shiftKey => {
+    let prevented = false
+    dialog.props.onKeydown({ key: 'Tab', shiftKey, preventDefault: () => { prevented = true } })
+    assert.equal(prevented, true)
+  }
+  dialog.querySelectorAll = () => []
+  pressTab(false)
+  pressTab(true)
+  assert.equal(document.activeElement, heading)
+  dialog.querySelectorAll = () => [view.button('Periksa Status'), close]
+  pressTab(true)
+  assert.equal(document.activeElement, close)
   await activate('Tutup Proses Hapus')
   await tick()
   assert.ok(view.button('Edit Varian').props.disabled)
@@ -93,11 +121,19 @@ test('the product keeps its row and locks marketplace editing until all shops ve
   assert.equal(reads.length, 2)
 
   await activate('Status Hapus Varian')
-  current = { ...current, status: 'completed', accounts: accountResults(['verified', 'verified', 'verified']) }
+  current = { ...current, status: 'completed', phase: 'complete', can_step: false, accounts: accountResults(['verified', 'verified', 'verified']) }
   await activate('Periksa Status')
   await tick()
   assert.equal(reads.length, 4)
   await activate('Tutup Proses Hapus')
   await tick()
   assert.equal(view.button('Edit Varian'), undefined)
+  await view.all().find(el => el.props['aria-label'] === 'Tutup detail produk').props.onClick()
+  await tick()
+  const reopenedCard = view.all().find(el => el.props.class === 'product-card')
+  await reopenedCard.props.onClick({ currentTarget: reopenedCard })
+  await tick()
+  assert.equal(view.button('Tutup Proses Hapus'), undefined)
+  assert.ok(view.button('Status Hapus Varian'))
+  assert.equal(reads.length, 5)
 })

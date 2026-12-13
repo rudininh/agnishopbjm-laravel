@@ -1,14 +1,30 @@
-﻿import test from 'node:test'
+import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createVariantDeletionRunner } from '../src/pages/mobileVariantDeletionState.js'
 
 const gita = 'shopee-gitacollectionbjm'
 const tiktok = 'tiktok-agnishopbjm'
+const agni = 'shopee-agnishopbjm'
+const runId = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
 const variant = { variant_id: '201', seller_sku: 'INT-100-PELANGI' }
 const response = data => ({ data: { data } })
-const run = (status, extra = {}) => ({ id: 'run-1', source_product_id: '100', source_variant_id: '201',
-  status, phase: gita, accounts: {}, ...extra })
-const running = (extra = {}) => run('running', { can_step: true, ...extra })
+const shops = [gita, tiktok, agni]
+const run = (status, extra = {}) => {
+  const phase = extra.phase ?? ({ draft: 'prepare', ready: 'confirm', completed: 'complete', cancelled: 'cancelled' })[status] ?? gita
+  const statuses = status === 'draft' ? ['waiting', 'waiting', 'waiting'] : shops.map((key, index) =>
+    index < shops.indexOf(phase) ? 'verified' : 'present')
+  const accounts = Object.fromEntries(shops.map((key, index) => [key, {
+    account_key: key, status: statuses[index], attempted_at: statuses[index] === 'verified' ? 'yesterday' : null,
+    ...extra.accounts?.[key],
+  }]))
+  return {
+    id: runId, source_product_id: '100', source_variant_id: '201', status, phase, revision: 'a'.repeat(64),
+    can_prepare: ['draft', 'ready'].includes(status), can_confirm: status === 'ready',
+    can_step: ['running', 'reconciliation_required'].includes(status), can_cancel: false,
+    ...extra, accounts,
+  }
+}
+const running = (extra = {}) => run('running', extra)
 
 test('start pins the Agni row and stores only its returned run ID', async () => {
   const storage = new Map()
@@ -24,7 +40,7 @@ test('start pins the Agni row and stores only its returned run ID', async () => 
   await runner.selectProduct('100')
   await runner.start(variant)
   assert.equal(runner.state.run.status, 'draft')
-  assert.deepEqual([...storage], [['mobile-variant-deletion:100', 'run-1']])
+  assert.deepEqual([...storage], [['mobile-variant-deletion:100', runId]])
 })
 
 test('reload reads the saved run using GET even when a pending account can proceed', async () => {
@@ -32,9 +48,9 @@ test('reload reads the saved run using GET even when a pending account can proce
   const runner = createVariantDeletionRunner({
     show: async id => { calls.push(['GET', id]); return response(running()) },
     step: async () => { calls.push(['POST']) },
-  }, { getItem: () => 'run-1' })
+  }, { getItem: () => runId })
   await runner.selectProduct('100')
-  assert.deepEqual(calls, [['GET', 'run-1']])
+  assert.deepEqual(calls, [['GET', runId]])
   assert.equal(runner.state.run.phase, gita)
 })
 
@@ -43,7 +59,7 @@ test('an unknown step response requires a GET before the next explicit step', as
   const runner = createVariantDeletionRunner({
     show: async () => { calls.push('GET'); return response(running()) },
     step: async () => { calls.push('POST'); throw Object.assign(new Error(), { response: { status: 503 } }) },
-  }, { getItem: () => 'run-1' })
+  }, { getItem: () => runId })
   await runner.selectProduct('100')
   await runner.step()
   await runner.step()
@@ -64,7 +80,7 @@ test('concurrent step clicks share one dispatch and stop at an uncertain account
       writes++
       return new Promise(resolve => { finish = resolve })
     },
-  }, { getItem: () => 'run-1' })
+  }, { getItem: () => runId })
   await runner.selectProduct('100')
   const first = runner.step()
   const second = runner.step()
@@ -80,16 +96,16 @@ test('concurrent step clicks share one dispatch and stop at an uncertain account
 test('confirm sends the prepared revision and advances only through safe stages', async () => {
   const calls = []
   const runner = createVariantDeletionRunner({
-    show: async () => response(run('ready', { can_confirm: true, revision: 'rev' })),
+    show: async () => response(run('ready', { can_confirm: true, revision: 'a'.repeat(64) })),
     confirm: async (id, payload) => { calls.push([id, payload]); return response(running()) },
     step: async () => {
       calls.push('step')
-      return response(calls.length === 2 ? running({ phase: tiktok }) : run('blocked'))
+      return response(calls.length === 2 ? running({ phase: tiktok }) : run('blocked', { phase: tiktok }))
     },
-  }, { getItem: () => 'run-1' })
+  }, { getItem: () => runId })
   await runner.selectProduct('100')
   await runner.confirm()
-  assert.deepEqual(calls, [['run-1', { revision: 'rev', confirm_delete: true }], 'step', 'step'])
+  assert.deepEqual(calls, [[runId, { revision: 'a'.repeat(64), confirm_delete: true }], 'step', 'step'])
   assert.equal(runner.state.run.status, 'blocked')
 })
 
@@ -99,7 +115,7 @@ test('leaving the page stops automatic continuation after the current step', asy
   let notifyStarted
   const started = new Promise(resolve => { notifyStarted = resolve })
   const runner = createVariantDeletionRunner({
-    show: async () => response(run('ready', { can_confirm: true, revision: 'rev' })),
+    show: async () => response(run('ready', { can_confirm: true, revision: 'a'.repeat(64) })),
     confirm: async () => response(running()),
     step: async () => {
       writes++
@@ -107,7 +123,7 @@ test('leaving the page stops automatic continuation after the current step', asy
       notifyStarted()
       return new Promise(resolve => { finish = resolve })
     },
-  }, { getItem: () => 'run-1' })
+  }, { getItem: () => runId })
   await runner.selectProduct('100')
   const confirmed = runner.confirm()
   await started
@@ -116,3 +132,29 @@ test('leaving the page stops automatic continuation after the current step', asy
   await confirmed
   assert.equal(writes, 1)
 })
+
+for (const [description, corrupt] of [
+  ['unknown phase with no accounts', value => ({ ...value, phase: 'unknown', accounts: {} })],
+  ['different run UUID', value => ({ ...value, id: 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' })],
+  ['skipped account phase', () => running({ phase: agni })],
+  ['next account without evidence of previous deletion', value => ({
+    ...value, accounts: { ...value.accounts, [gita]: { ...value.accounts[gita], status: 'present' } },
+  })],
+]) {
+  test('pauses automatic deletion on a successful reply with ' + description, async () => {
+    const calls = []
+    const runner = createVariantDeletionRunner({
+      show: async () => response(run('ready')),
+      confirm: async () => { calls.push('confirm'); return response(running()) },
+      step: async () => {
+        calls.push('step')
+        return response(calls.length === 2 ? corrupt(running({ phase: tiktok })) : run('blocked', { phase: tiktok }))
+      },
+    }, { getItem: () => runId })
+    await runner.selectProduct('100')
+    await runner.confirm()
+    assert.deepEqual(calls, ['confirm', 'step'])
+    assert.equal(runner.state.needsStatusCheck, true)
+    assert.equal(runner.state.run.phase, gita)
+  })
+}

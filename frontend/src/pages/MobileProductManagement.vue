@@ -207,7 +207,7 @@
 
     <!-- Product Detail Modal -->
     <div v-if="selectedProductData" class="modal-backdrop" @click.self="closeModal">
-      <div ref="modal" class="modal-content" role="dialog" aria-modal="true" aria-labelledby="mobile-product-title" @keydown="modalKeys">
+      <div ref="modal" class="modal-content" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="mobile-product-title" @keydown="modalKeys">
         <div class="modal-header">
           <h2 id="mobile-product-title">{{ selectedProductData.product_name }}</h2>
           <button ref="closeButton" @click="closeModal" class="close-btn" aria-label="Tutup detail produk" :disabled="editorBusy || deletionBusy || updating">✕</button>
@@ -374,7 +374,7 @@ import { ref, reactive, computed, nextTick, shallowRef, onMounted, onBeforeUnmou
 import MobileVariantEditor from '../components/MobileVariantEditor.vue'
 import MobileVariantDeletion from '../components/MobileVariantDeletion.vue'
 import { mobileVariantDeletionService, mobileVariantService } from '@/services'
-import { createVariantDeletionRunner, deletionVerified } from './mobileVariantDeletionState'
+import { createVariantDeletionRunner, deletionTerminal, deletionVerified } from './mobileVariantDeletionState'
 import { createVariantRunner } from './mobileVariantEditorState'
 import api from '@/services/api'
 import { createAdjustmentPayload, formatDeliveryState } from './mobileStockMasterState'
@@ -412,6 +412,7 @@ const statusButton = ref(null)
 let detailLauncher
 let editorLauncher
 let deletionLauncher
+let refreshedDeletionId
 const variantLocked = computed(() => {
   const state = runner.value?.state
   return !!state && (state.busy || state.needsStatusCheck || state.canDiscardDraft || state.run?.can_repair_agni || state.run?.can_amend_agni
@@ -604,7 +605,10 @@ const selectProduct = async (product, launcher) => {
       await deletionRunner.value.selectProduct(productId)
       try { await runner.value.resume(productId) }
       catch { /* The editor keeps the saved request and offers a status check. */ }
-      if (deletionRunner.value.state.run || deletionLocked.value) openDeletion(null)
+      const deletion = deletionRunner.value.state
+      if ((deletion.run && !deletionTerminal(deletion.run)) || deletion.needsStatusCheck || deletionCatalogError.value) {
+        openDeletion(null)
+      }
       else if (runner.value.state.run || variantLocked.value) openEditor(null)
       else await nextTick(() => closeButton.value?.focus())
     } else {
@@ -657,8 +661,11 @@ async function closeDeletion() {
   ;(launchButton || deletionStatusButton.value || closeButton.value || deletionLauncher)?.focus()
 }
 
-watch(() => deletionRunner.value?.state.run, async run => {
-  if (!deletionVerified(run) || deletionCatalogLoading.value) return
+watch(() => deletionRunner.value?.state.run, async (run, previous) => {
+  if (!deletionVerified(run) || deletionCatalogLoading.value || refreshedDeletionId === run.id) return
+  if (!previous && !selectedProductData.value?.variants.some(row => String(row.variant_id) === String(run.source_variant_id))) {
+    return
+  }
   deletionCatalogLoading.value = true
   deletionCatalogError.value = ''
   try {
@@ -667,6 +674,7 @@ watch(() => deletionRunner.value?.state.run, async run => {
     selectedProductData.value = response.data.data
     for (const variant of selectedProductData.value.variants) resetForm(variant)
     if (!(await loadProducts(true))) throw Error(error.value)
+    refreshedDeletionId = run.id
   } catch {
     deletionCatalogError.value = 'Katalog belum dapat dimuat ulang. Tekan Periksa Status untuk mencoba lagi.'
   } finally {
@@ -682,12 +690,18 @@ function modalKeys(event) {
     else closeModal()
   }
   if (event.key !== 'Tab') return
-  const controls = [...modal.value.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled')]
+  const dialog = modal.value
+  const controls = [...dialog.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled')]
   const first = controls[0], last = controls.at(-1)
-  if (deletionOpen.value && !modal.value.contains(document.activeElement)) {
-    event.preventDefault()
-    ;(event.shiftKey ? last : first)?.focus()
-    return
+  if (deletionOpen.value) {
+    const heading = dialog.querySelector('#variant-deletion-title')
+    const active = document.activeElement
+    if (!first || !dialog.contains(active) || active === heading) {
+      event.preventDefault()
+      const target = (event.shiftKey ? last : first) || heading || dialog
+      target.focus()
+      return
+    }
   }
   if ((event.shiftKey && document.activeElement === first) || (!event.shiftKey && document.activeElement === last)) {
     event.preventDefault()
