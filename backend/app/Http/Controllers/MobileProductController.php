@@ -166,7 +166,7 @@ class MobileProductController extends Controller
             $guardId = MobileVariantInput::canonicalDecimalId((string) $sourceId);
             DB::table('mobile_variant_guards')->insertOrIgnore(['source_product_id' => $guardId]);
             $guard = DB::table('mobile_variant_guards')->where('source_product_id', $guardId)->lockForUpdate()->firstOrFail();
-            if ($guard->run_id !== null) {
+            if ($guard->run_id !== null || $guard->delete_run_id !== null) {
                 return response()->json(['success' => false, 'message' => 'Proses varian produk ini masih aktif. Periksa status proses varian.'], 409);
             }
             $updated = DB::table('shopee_product_model')->where('item_id', $sourceId)->where('model_id', $variantId)->update($data);

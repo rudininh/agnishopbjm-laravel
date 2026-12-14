@@ -4,11 +4,13 @@ namespace Tests\Feature;
 
 use App\Services\OrphanVariantGateway;
 use App\Services\OrphanVariantClassifier;
+use App\Services\MobileVariantDeletionRejected;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class OrphanVariantGatewayTest extends TestCase
@@ -16,6 +18,7 @@ class OrphanVariantGatewayTest extends TestCase
     use RefreshDatabase;
     private array $authorizedShops = [['id' => '33', 'cipher' => 'test-cipher']];
     private string $sourceStatus = 'NORMAL';
+    private ?string $deleteError = null;
 
     protected function setUp(): void
     {
@@ -35,7 +38,9 @@ class OrphanVariantGatewayTest extends TestCase
     private function remote(): void
     {
         Http::fake(function ($request) {
-            if (str_contains($request->url(), 'delete_model')) return Http::response(['error' => '', 'response' => []]);
+            if (str_contains($request->url(), 'delete_model')) return Http::response([
+                'error' => $this->deleteError ?? '', 'message' => 'Marketplace menolak penghapusan.', 'response' => [],
+            ]);
             if (str_contains($request->url(), 'get_item_base_info')) {
                 return Http::response(['error' => '', 'response' => ['item_list' => [[
                     'item_id' => (int) $request['item_id_list'], 'item_name' => 'Product', 'item_status' => $request['shop_id'] == 11 ? $this->sourceStatus : 'NORMAL',
@@ -57,6 +62,19 @@ class OrphanVariantGatewayTest extends TestCase
         $this->assertCount(2, $s['target_variants']);
         Http::assertSent(fn ($r) => $r['shop_id'] == 11 && $r['access_token'] === 'token-11');
         Http::assertSent(fn ($r) => $r['shop_id'] == 22 && $r['access_token'] === 'token-22');
+    }
+
+    public function test_account_product_reads_agni_model_ids_under_agni_shop(): void
+    {
+        $this->remote();
+
+        $product = app(OrphanVariantGateway::class)->accountProduct('shopee-agnishopbjm', '10');
+
+        $this->assertTrue($product['complete']);
+        $this->assertSame('11', $product['shop_id']);
+        $this->assertSame(['101'], array_column($product['variants'], 'id'));
+        Http::assertSent(fn ($request) => str_contains($request->url(), 'get_model_list')
+            && $request['shop_id'] == 11 && $request['access_token'] === 'token-11');
     }
 
     public function test_same_shop_or_expired_target_credentials_fail_before_http(): void
@@ -89,6 +107,141 @@ class OrphanVariantGatewayTest extends TestCase
             && str_contains($r->url(), 'shop_id=22'));
         $this->expectException(\RuntimeException::class);
         $gateway->delete('shopee-gitacollectionbjm', $s, ['201', '202']);
+    }
+
+    public function test_orphan_delete_does_not_touch_a_product_owned_by_mobile_deletion(): void
+    {
+        $this->remote();
+        $gateway = app(OrphanVariantGateway::class);
+        $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', '20');
+        $runId = (string) Str::uuid();
+        DB::table('mobile_variant_deletion_runs')->insert([
+            'id' => $runId, 'request_key' => (string) Str::uuid(),
+            'source_product_id' => '10', 'source_variant_id' => '101',
+            'status' => 'running', 'phase' => 'gita', 'state' => '{}',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('mobile_variant_guards')->insert([
+            'source_product_id' => '10', 'delete_run_id' => $runId,
+        ]);
+
+        try {
+            $gateway->delete('shopee-gitacollectionbjm', $snapshot, ['202']);
+            $this->fail('Orphan cleanup was admitted during mobile deletion.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+            Http::assertNotSent(fn ($request) => str_contains($request->url(), 'delete_model'));
+        }
+    }
+
+    public function test_mobile_deletion_owner_can_send_its_own_gita_delete(): void
+    {
+        $this->remote();
+        $gateway = app(OrphanVariantGateway::class);
+        $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', '20');
+        $runId = (string) Str::uuid();
+        DB::table('mobile_variant_deletion_runs')->insert([
+            'id' => $runId, 'request_key' => (string) Str::uuid(),
+            'source_product_id' => '10', 'source_variant_id' => '101',
+            'status' => 'running', 'phase' => 'gita', 'state' => '{}',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('mobile_variant_guards')->insert([
+            'source_product_id' => '10', 'delete_run_id' => $runId,
+        ]);
+
+        $this->assertTrue($gateway->delete('shopee-gitacollectionbjm', $snapshot, ['202'], $runId)['accepted']);
+        Http::assertSent(fn ($request) => str_contains($request->url(), 'delete_model')
+            && str_contains($request->url(), 'shop_id=22') && $request['model_id'] === 202);
+
+        try {
+            app(\App\Services\MobileVariantDeletionGateway::class)->prepareDelete('shopee-gitacollectionbjm', [
+                'account_key' => 'shopee-gitacollectionbjm', 'shop_id' => '99', 'source_product_id' => '10',
+                'product_id' => '20', 'complete' => true, 'variants' => $snapshot['target_variants'],
+            ], '202', $runId);
+            $this->fail('A mobile delete must reject a changed signing shop.');
+        } catch (\DomainException $exception) {
+            $this->assertStringContainsString('toko', $exception->getMessage());
+        }
+        $this->assertCount(1, Http::recorded(fn ($request) => str_contains($request->url(), 'delete_model')));
+    }
+
+    public function test_agni_delete_uses_agni_shop_and_keeps_another_model(): void
+    {
+        Http::fake(['*delete_model*' => Http::response(['error' => '', 'response' => []])]);
+        $runId = (string) Str::uuid();
+        DB::table('mobile_variant_deletion_runs')->insert([
+            'id' => $runId, 'request_key' => (string) Str::uuid(),
+            'source_product_id' => '10', 'source_variant_id' => '101',
+            'status' => 'running', 'phase' => 'agni', 'state' => '{}',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('mobile_variant_guards')->insert([
+            'source_product_id' => '10', 'delete_run_id' => $runId,
+        ]);
+        $snapshot = ['shop_id' => '11', 'complete' => true, 'variants' => [
+            ['id' => '101', 'seller_sku' => 'INT-10-PELANGI'],
+            ['id' => '102', 'seller_sku' => 'INT-10-MERAH'],
+        ]];
+
+        (app(OrphanVariantGateway::class)->prepareAgniDelete('10', $snapshot, '101', $runId))();
+
+        Http::assertSent(fn ($request) => str_contains($request->url(), 'delete_model')
+            && str_contains($request->url(), 'shop_id=11') && $request['item_id'] === 10
+            && $request['model_id'] === 101);
+    }
+
+    public function test_agni_delete_requires_its_persisted_run_guard(): void
+    {
+        Http::fake(['*delete_model*' => Http::response(['error' => '', 'response' => []])]);
+        $snapshot = ['shop_id' => '11', 'complete' => true, 'variants' => [
+            ['id' => '101', 'seller_sku' => 'INT-10-PELANGI'],
+            ['id' => '102', 'seller_sku' => 'INT-10-MERAH'],
+        ]];
+
+        try {
+            app(OrphanVariantGateway::class)->prepareAgniDelete('10', $snapshot, '101', (string) Str::uuid());
+            $this->fail('Agni delete was admitted without a persisted run owner.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+            Http::assertNothingSent();
+        }
+    }
+
+    public function test_agni_delete_refuses_the_last_model_before_http(): void
+    {
+        Http::fake(['*delete_model*' => Http::response(['error' => '', 'response' => []])]);
+        $runId = (string) Str::uuid();
+        DB::table('mobile_variant_deletion_runs')->insert([
+            'id' => $runId, 'request_key' => (string) Str::uuid(),
+            'source_product_id' => '10', 'source_variant_id' => '101',
+            'status' => 'running', 'phase' => 'agni', 'state' => '{}',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('mobile_variant_guards')->insert([
+            'source_product_id' => '10', 'delete_run_id' => $runId,
+        ]);
+        $snapshot = ['shop_id' => '11', 'complete' => true, 'variants' => [
+            ['id' => '101', 'seller_sku' => 'INT-10-PELANGI'],
+        ]];
+
+        try {
+            app(OrphanVariantGateway::class)->prepareAgniDelete('10', $snapshot, '101', $runId);
+            $this->fail('Last Agni model was sent for deletion.');
+        } catch (\RuntimeException) {
+            Http::assertNothingSent();
+        }
+    }
+
+    public function test_explicit_marketplace_delete_refusal_is_distinct_from_uncertain_transport(): void
+    {
+        $this->deleteError = 'product.error_busi';
+        $this->remote();
+        $gateway = app(OrphanVariantGateway::class);
+        $snapshot = $gateway->snapshot('shopee-gitacollectionbjm', '20');
+
+        $this->expectException(MobileVariantDeletionRejected::class);
+        $gateway->delete('shopee-gitacollectionbjm', $snapshot, ['202']);
     }
 
     public function test_missing_model_field_and_incomplete_pagination_are_rejected(): void

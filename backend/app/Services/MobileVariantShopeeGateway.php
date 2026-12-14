@@ -23,7 +23,8 @@ class MobileVariantShopeeGateway
         $shop = $this->shop($accountKey);
         $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
 
-        return $this->accountSnapshot($accountKey, $shop, $sourceId, $draft['verified_source']['shop_id'] ?? null, $read, $budget);
+        return $this->accountSnapshot($accountKey, $shop, $sourceId, $draft['verified_source']['shop_id'] ?? null,
+            $read, $budget);
     }
 
     public function tierDefinitions(string $productId): array

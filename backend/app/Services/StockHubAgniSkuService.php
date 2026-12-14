@@ -91,6 +91,7 @@ class StockHubAgniSkuService
                 $this->save($id,'submitting',$state,'SKU model terverifikasi; melanjutkan model berikutnya.'); return $this->show($id);
             }
             if($pending) {
+                MobileVariantInterlock::assertSourceAvailable($row->source_product_id);
                 // Preparation can fail without consuming the single attempt. Signing context stays in memory.
                 $send=$this->gateway->prepare($row->source_product_id,$fresh['shop_id']); $this->lease->renew();
                 $this->revision->beforeLegacyMutation();

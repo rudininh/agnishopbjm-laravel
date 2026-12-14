@@ -17,9 +17,12 @@ class StockHubTiktokProductGateway
 
     public function __construct(private MarketplaceStockMirrorTransport $transport) {}
 
-    private function call(string $account, string $method, string $path, array $query = [], ?array $body = null): array
+    private function call(string $account, string $method, string $path, array $query = [], ?array $body = null,
+        ?string $expectedShopId = null): array
     {
-        return $this->transport->call($account, $method, $path, $query, $body, 6, false);
+        return $expectedShopId === null
+            ? $this->transport->call($account, $method, $path, $query, $body, 6, false)
+            : $this->transport->call($account, $method, $path, $query, $body, 6, false, $expectedShopId);
     }
 
     public function source(string $id, bool $exactSku = false, bool $allowInactive = false): array
@@ -140,9 +143,10 @@ class StockHubTiktokProductGateway
         return Schema::hasTable('sku_mappings') && Schema::hasColumn('sku_mappings', 'tiktok_product_id') && DB::table('sku_mappings')->where('shopee_item_id', $source)->whereNotNull('tiktok_product_id')->where('tiktok_product_id', '<>', '')->exists();
     }
 
-    public function page(?string $cursor): array
+    public function page(?string $cursor, ?string $expectedShopId = null): array
     {
-        $data = $this->call(self::TARGET, 'POST', '/product/202502/products/search', ['page_size' => 50, ...($cursor !== null ? ['page_token' => $cursor] : [])], ['status' => 'ALL']);
+        $data = $this->call(self::TARGET, 'POST', '/product/202502/products/search',
+            ['page_size' => 50, ...($cursor !== null ? ['page_token' => $cursor] : [])], ['status' => 'ALL'], $expectedShopId);
         $this->require(is_array($data['products'] ?? null) && array_is_list($data['products']) && array_key_exists('next_page_token', $data) && is_string($data['next_page_token']), 'Paginasi katalog TikTok tidak lengkap.');
         $ids = array_map(fn ($p) => (string) ($p['id'] ?? ''), $data['products']);
         foreach ($ids as $id) { $this->require(ctype_digit($id), 'Identitas katalog TikTok tidak lengkap.'); }
@@ -150,21 +154,24 @@ class StockHubTiktokProductGateway
         return ['ids' => $ids, 'next' => $data['next_page_token'] === '' ? null : $data['next_page_token'], 'total' => $data['total_count'] ?? null];
     }
 
-    public function target(string $id, bool $review = false): array
+    public function target(string $id, bool $review = false, ?string $expectedShopId = null): array
     {
-        return $this->targetSnapshot($id, $review);
+        return $this->targetSnapshot($id, $review, expectedShopId: $expectedShopId);
     }
 
-    private function targetSnapshot(string $id, bool $review, bool $forVerification = false): array
+    private function targetSnapshot(string $id, bool $review, bool $forVerification = false, ?string $expectedShopId = null): array
     {
         $message = 'Identitas SKU produk TikTok '.$id.' belum lengkap atau berbeda antar versi. Periksa produk ini di Seller Center lalu coba kembali.';
         $ctx = $this->transport->context(self::TARGET, false, 6);
+        $shop = $expectedShopId ?? $ctx['shop_id'];
+        $this->require($ctx['shop_id'] === $shop, 'Akun toko TikTok berubah selama proses. Periksa akun dan coba kembali.');
         try {
-            $data = $this->call(self::TARGET, 'GET', '/product/202309/products/'.$id, $review ? ['return_under_review_version' => 'true'] : []);
+            $data = $this->call(self::TARGET, 'GET', '/product/202309/products/'.$id,
+                $review ? ['return_under_review_version' => 'true'] : [], expectedShopId: $expectedShopId);
         } catch (StockHubTiktokReviewVersionUnavailable) {
             $this->require($review, $message);
             $this->assertTargetShop($ctx['shop_id']);
-            $data = $this->call(self::TARGET, 'GET', '/product/202309/products/'.$id);
+            $data = $this->call(self::TARGET, 'GET', '/product/202309/products/'.$id, expectedShopId: $expectedShopId);
             $this->assertTargetShop($ctx['shop_id']);
             $normal = $data['product'] ?? $data;
             $this->require(is_array($normal), $message);
@@ -191,7 +198,7 @@ class StockHubTiktokProductGateway
 
         $this->require($review && $this->approvedActive($p), $message);
         $this->assertTargetShop($ctx['shop_id']);
-        $data = $this->call(self::TARGET, 'GET', '/product/202309/products/'.$id);
+        $data = $this->call(self::TARGET, 'GET', '/product/202309/products/'.$id, expectedShopId: $expectedShopId);
         $normal = $data['product'] ?? $data;
         $this->assertTargetShop($ctx['shop_id']);
         $this->require(is_array($normal), $message);

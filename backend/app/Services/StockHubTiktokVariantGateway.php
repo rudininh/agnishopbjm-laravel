@@ -23,19 +23,37 @@ class StockHubTiktokVariantGateway
     public function targetShop(): string { return $this->transport->context(StockHubTiktokProductGateway::TARGET, false, 6)['shop_id']; }
     public function assertTargetShop(string $shopId): void { $this->products->assertTargetShop($shopId); }
 
-    public function target(string $id): array
+    public function target(string $id, bool $normalizeMeasurements = false, ?string $expectedShopId = null): array
     {
-        $shop = $this->targetShop();
-        $review = $this->products->target($id, true);
-        $live = $this->products->target($id);
+        $shop = $expectedShopId ?? $this->targetShop();
+        $review = $expectedShopId === null ? $this->products->target($id, true) : $this->products->target($id, true, $shop);
+        $live = $expectedShopId === null ? $this->products->target($id) : $this->products->target($id, false, $shop);
         $this->assertTargetShop($shop);
         foreach ([$review, $live] as $product) {
             $this->require(in_array($product['status'] ?? null, ['ACTIVATE','ACTIVE',4], true)
                 && ($product['audit']['status'] ?? null) === 'APPROVED', 'Produk TikTok memiliki perubahan tertunda atau belum aktif. Selesaikan pemeriksaan di Seller Center.');
         }
-        $canonical = function (array $product): array {
+        $canonical = function (array $product) use ($normalizeMeasurements): array {
             $rows = $this->payload->retained($product, true);
             usort($rows, fn ($a, $b) => strcmp($a['id'], $b['id']));
+            if ($normalizeMeasurements) {
+                $packages = new StockHubTiktokPackageTemplate();
+                foreach (['weight', 'dimensions'] as $kind) {
+                    $packageField = 'package_'.$kind;
+                    $value = $product[$packageField] ?? null;
+                    if (is_array($value) && $packages->matches($value, $value, $kind)) {
+                        $product[$packageField] = $packages->canonicalMeasurement($value, $kind);
+                    }
+                    $skuField = 'sku_'.$kind;
+                    foreach ($rows as &$row) {
+                        $value = $row[$skuField] ?? null;
+                        if (is_array($value) && $packages->matches($value, $value, $kind)) {
+                            $row[$skuField] = $packages->canonicalMeasurement($value, $kind);
+                        }
+                    }
+                    unset($row);
+                }
+            }
             return ['skus' => $rows, 'package_weight' => $product['package_weight'] ?? null, 'package_dimensions' => $product['package_dimensions'] ?? null];
         };
         if ($canonical($review) !== $canonical($live)) { throw new StockHubTiktokVariantIdentityRepairRequired('Versi aktif dan pemeriksaan produk TikTok berbeda. Selesaikan perubahan di Seller Center atau periksa Perbaiki Mengikuti Agni.'); }

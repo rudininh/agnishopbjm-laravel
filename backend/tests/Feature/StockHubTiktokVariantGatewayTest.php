@@ -134,6 +134,16 @@ class StockHubTiktokVariantGatewayTest extends TestCase
         $this->assertSame(27000, $p->prepare($g->source('10'), $g->target('90'), 27000)['price']);
     }
 
+    public function test_deletion_readback_accepts_equivalent_measurement_units_across_approved_versions(): void
+    {
+        $this->review['skus'][0]['sku_weight'] = ['value' => '0.1', 'unit' => 'KILOGRAM'];
+        $this->live['skus'][0]['sku_weight'] = ['value' => '100', 'unit' => 'GRAM'];
+        $target = app(StockHubTiktokVariantGateway::class)->target('90', normalizeMeasurements: true);
+
+        $this->assertSame($this->live['skus'][0]['sku_weight'], $target['skus'][0]['sku_weight']);
+        Http::assertNotSent(static fn ($request) => $request->method() !== 'GET');
+    }
+
     public function test_pending_edit_blocks_preparation_even_when_live_is_active(): void
     {
         $this->review['audit']['status'] = 'AUDITING';

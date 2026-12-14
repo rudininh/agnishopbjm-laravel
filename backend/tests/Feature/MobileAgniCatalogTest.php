@@ -241,6 +241,28 @@ class MobileAgniCatalogTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_price_write_is_blocked_during_active_variant_deletion(): void
+    {
+        $this->product('10', '11', 'Agni product');
+        $this->model('10', '101', 'Red', 'RED', 5);
+        $runId = (string) \Illuminate\Support\Str::uuid();
+        DB::table('mobile_variant_deletion_runs')->insert([
+            'id' => $runId, 'request_key' => (string) \Illuminate\Support\Str::uuid(),
+            'source_product_id' => '10', 'source_variant_id' => '101',
+            'status' => 'running', 'phase' => 'gita', 'state' => '{}',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('mobile_variant_guards')->insert([
+            'source_product_id' => '10', 'delete_run_id' => $runId,
+        ]);
+
+        $this->postJson('/api/mobile/products/update-stock-price', [
+            'marketplace' => 'shopee', 'product_id' => '10', 'variant_id' => '101',
+            'price' => 2400, 'cost_price' => 500,
+        ])->assertConflict();
+        $this->assertSame(0, (int) DB::table('shopee_product_model')->where('model_id', '101')->value('price'));
+    }
+
     public function test_price_save_rejects_other_accounts_and_stock_writes(): void
     {
         $this->actingAs(User::factory()->create(), 'sanctum');

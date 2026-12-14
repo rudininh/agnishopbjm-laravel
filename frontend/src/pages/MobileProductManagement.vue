@@ -10,7 +10,7 @@
       <div>
         <p class="variant-entry-eyebrow">VARIAN PRODUK</p>
         <h2 id="variant-entry-title">Kelola varian di 3 marketplace</h2>
-        <p>Pilih produk Shopee Agni di bawah untuk menambah atau mengedit variannya. Harga dan foto Gita serta TikTok dapat berbeda; stok mengikuti Stock Master.</p>
+        <p>Pilih produk Shopee Agni di bawah untuk menambah, mengedit, atau menghapus variannya. Harga dan foto Gita serta TikTok dapat berbeda; stok mengikuti Stock Master.</p>
         <div class="variant-entry-channels" aria-label="Marketplace yang dikelola">
           <span>Shopee AgniShopBJM</span><span>Shopee GitaCollectionBJM</span><span>TikTok AgniShopBJM</span>
         </div>
@@ -35,7 +35,7 @@
           <code>{{ lanAccessUrl }}</code>.
         </li>
         <li>Jika suatu saat alamat tersebut berubah, cari IP komputer melalui Command Prompt dengan menjalankan <code>ipconfig</code>, lalu gunakan nilai IPv4 Address pada jaringan yang sedang dipakai.</li>
-        <li>Pilih produk Agni untuk melihat varian, mengubah harga, atau memulai proses varian tiga marketplace.</li>
+        <li>Pilih produk Agni untuk melihat varian, mengubah harga, atau memulai proses tambah, edit, dan hapus varian tiga marketplace.</li>
       </ol>
     </details>
 
@@ -178,7 +178,7 @@
             <span>Stok Shopee Agni: {{ product.shopee_stock ?? '—' }}</span>
             <span v-if="product.updated_at"> · Data {{ formatCachedAt(product.updated_at) }}</span>
           </div>
-          <span class="product-variant-action">Buka untuk tambah atau edit varian ›</span>
+          <span class="product-variant-action">Buka untuk tambah, edit, atau hapus varian ›</span>
           <div class="destination-list">
             <div v-for="account in comparisonAccounts" :key="account.key" :class="['destination-card', destinationSummary(product, account.key).tone]">
               <strong>{{ account.label }}</strong>
@@ -207,13 +207,17 @@
 
     <!-- Product Detail Modal -->
     <div v-if="selectedProductData" class="modal-backdrop" @click.self="closeModal">
-      <div ref="modal" class="modal-content" role="dialog" aria-modal="true" aria-labelledby="mobile-product-title" @keydown="modalKeys">
+      <div ref="modal" class="modal-content" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="mobile-product-title" @keydown="modalKeys">
         <div class="modal-header">
           <h2 id="mobile-product-title">{{ selectedProductData.product_name }}</h2>
-          <button ref="closeButton" @click="closeModal" class="close-btn" aria-label="Tutup detail produk" :disabled="editorBusy || updating">✕</button>
+          <button ref="closeButton" @click="closeModal" class="close-btn" aria-label="Tutup detail produk" :disabled="editorBusy || deletionBusy || updating">✕</button>
         </div>
 
-        <div v-if="editorOpen" class="modal-body">
+        <div v-if="deletionOpen" class="modal-body">
+          <MobileVariantDeletion :runner="deletionRunner" :variant="deletingVariant"
+            :catalog-loading="deletionCatalogLoading" :catalog-error="deletionCatalogError" @close="closeDeletion" />
+        </div>
+        <div v-else-if="editorOpen" class="modal-body">
           <MobileVariantEditor :product="selectedProductData" :variant="editingVariant" :runner="runner"
             @busy="editorBusy = $event" @close="closeEditor" />
         </div>
@@ -245,9 +249,12 @@
 
           <!-- Variants List -->
           <div class="variants-section">
+            <button v-if="deletionRunner.state.run || deletionRunner.state.needsStatusCheck" type="button"
+              ref="deletionStatusButton" class="btn-secondary" :disabled="deletionBusy"
+              @click="openDeletion(null, $event.currentTarget)">Status Hapus Varian</button>
             <button v-if="variantLocked || runner.state.run" type="button" ref="statusButton" class="btn-primary"
-              :disabled="runner.state.busy" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
-            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
+              :disabled="runner.state.busy || deletionLocked" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
+            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating || deletionLocked" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
             <h3>Varian Produk ({{ selectedProductData.variants.length }})</h3>
             <p v-if="!selectedProductData.variants.length" class="catalog-note">Produk Shopee Agni ini belum memiliki data varian yang dapat dibandingkan.</p>
             
@@ -275,8 +282,11 @@
                 </button>
               </div>
 
-              <button type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || updating || !!runner.state.run"
+              <button type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || deletionLocked || updating || !!runner.state.run"
                 @click="openEditor(variant, $event.currentTarget)">Edit Varian</button>
+              <button type="button" :data-delete-id="variant.variant_id" class="btn-secondary"
+                :disabled="variantLocked || deletionLocked || updating || stockAdjustmentSubmitting"
+                @click="openDeletion(variant, $event.currentTarget)">Hapus Varian</button>
               <div class="variant-marketplace-comparisons">
                 <div v-for="account in comparisonAccounts" :key="account.key" :class="['variant-comparison', variantComparison(variant, account.key).tone]">
                   <strong>{{ account.label }}</strong>
@@ -331,7 +341,7 @@
                   <div class="form-actions">
                     <button 
                       @click="updateVariant(variant)"
-                      :disabled="updating || variantLocked"
+                      :disabled="updating || variantLocked || deletionLocked"
                       class="btn-primary"
                     >
                       {{ updating ? 'Menyimpan...' : '💾 Simpan' }}
@@ -360,9 +370,11 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, nextTick, shallowRef, onMounted } from 'vue'
+import { ref, reactive, computed, nextTick, shallowRef, onMounted, onBeforeUnmount, watch } from 'vue'
 import MobileVariantEditor from '../components/MobileVariantEditor.vue'
-import { mobileVariantService } from '@/services'
+import MobileVariantDeletion from '../components/MobileVariantDeletion.vue'
+import { mobileVariantDeletionService, mobileVariantService } from '@/services'
+import { createVariantDeletionRunner, deletionTerminal, deletionVerified } from './mobileVariantDeletionState'
 import { createVariantRunner } from './mobileVariantEditorState'
 import api from '@/services/api'
 import { createAdjustmentPayload, formatDeliveryState } from './mobileStockMasterState'
@@ -378,6 +390,19 @@ const searchQuery = ref('')
 const products = ref([])
 const selectedProductData = ref(null)
 const runner = shallowRef(null)
+const deletionRunner = shallowRef(null)
+const deletionOpen = ref(false)
+const deletingVariant = ref(null)
+const deletionStatusButton = ref(null)
+const deletionCatalogLoading = ref(false)
+const deletionCatalogError = ref('')
+const deletionBusy = computed(() => deletionRunner.value?.state.busy || deletionCatalogLoading.value)
+const deletionLocked = computed(() => {
+  const state = deletionRunner.value?.state
+  return deletionBusy.value || state?.needsStatusCheck
+    || (!!state?.run && !['blocked', 'cancelled'].includes(state.run.status)
+      && (!deletionVerified(state.run) || !!deletionCatalogError.value))
+})
 const editorOpen = ref(false)
 const editingVariant = ref(null)
 const editorBusy = ref(false)
@@ -386,6 +411,8 @@ const closeButton = ref(null)
 const statusButton = ref(null)
 let detailLauncher
 let editorLauncher
+let deletionLauncher
+let refreshedDeletionId
 const variantLocked = computed(() => {
   const state = runner.value?.state
   return !!state && (state.busy || state.needsStatusCheck || state.canDiscardDraft || state.run?.can_repair_agni || state.run?.can_amend_agni
@@ -453,6 +480,7 @@ const loadProducts = async (reset = true) => {
       
       currentPage.value = response.data.pagination.current_page
       totalPages.value = response.data.pagination.last_page
+      return true
     } else {
       error.value = response.data.message || 'Gagal memuat produk'
     }
@@ -561,6 +589,8 @@ const selectProduct = async (product, launcher) => {
 
     if (response.data.success) {
       runner.value = createVariantRunner(mobileVariantService, globalThis.localStorage)
+      deletionRunner.value = createVariantDeletionRunner(mobileVariantDeletionService, globalThis.localStorage)
+      deletionCatalogError.value = ''
       selectedProductData.value = response.data.data
       
       // Initialize edit form for all variants
@@ -572,9 +602,14 @@ const selectProduct = async (product, launcher) => {
       })
       
       expandedVariants.value = []
+      await deletionRunner.value.selectProduct(productId)
       try { await runner.value.resume(productId) }
       catch { /* The editor keeps the saved request and offers a status check. */ }
-      if (runner.value.state.run || variantLocked.value) openEditor(null)
+      const deletion = deletionRunner.value.state
+      if ((deletion.run && !deletionTerminal(deletion.run)) || deletion.needsStatusCheck || deletionCatalogError.value) {
+        openDeletion(null)
+      }
+      else if (runner.value.state.run || variantLocked.value) openEditor(null)
       else await nextTick(() => closeButton.value?.focus())
     } else {
       error.value = response.data.message || 'Gagal memuat detail produk'
@@ -588,7 +623,7 @@ const selectProduct = async (product, launcher) => {
 }
 
 function openEditor(variant, launcher) {
-  if (editorOpen.value || updating.value || runner.value.state.busy) return
+  if (editorOpen.value || deletionOpen.value || deletionLocked.value || updating.value || runner.value.state.busy) return
   editorLauncher = launcher
   const savedId = runner.value.state.run?.source_variant_id
   editingVariant.value = savedId ? selectedProductData.value.variants.find(row => String(row.variant_id) === String(savedId)) : variant
@@ -605,23 +640,80 @@ async function closeEditor() {
   ;(target || closeButton.value || editorLauncher)?.focus()
 }
 
+async function openDeletion(variant, launcher) {
+  if (editorOpen.value || deletionOpen.value || updating.value) return
+  if (variant && (variantLocked.value || deletionLocked.value || stockAdjustmentSubmitting.value)) return
+  deletionLauncher = launcher
+  deletingVariant.value = variant
+  deletionOpen.value = true
+  if (variant) {
+    const run = await deletionRunner.value.start(variant)
+    if (run?.can_prepare) await deletionRunner.value.prepare()
+  }
+}
+
+async function closeDeletion() {
+  if (deletionBusy.value) return
+  deletionOpen.value = false
+  await nextTick()
+  const id = deletingVariant.value?.variant_id
+  const launchButton = id && modal.value?.querySelector?.('[data-delete-id="' + id + '"]:enabled')
+  ;(launchButton || deletionStatusButton.value || closeButton.value || deletionLauncher)?.focus()
+}
+
+watch(() => deletionRunner.value?.state.run, async (run, previous) => {
+  if (!deletionVerified(run) || deletionCatalogLoading.value || refreshedDeletionId === run.id) return
+  if (!previous && !selectedProductData.value?.variants.some(row => String(row.variant_id) === String(run.source_variant_id))) {
+    return
+  }
+  deletionCatalogLoading.value = true
+  deletionCatalogError.value = ''
+  try {
+    const response = await api.get('/mobile/products/detail', { params: { product_id: run.source_product_id } })
+    if (!response.data.success) throw Error(response.data.message)
+    selectedProductData.value = response.data.data
+    for (const variant of selectedProductData.value.variants) resetForm(variant)
+    if (!(await loadProducts(true))) throw Error(error.value)
+    refreshedDeletionId = run.id
+  } catch {
+    deletionCatalogError.value = 'Katalog belum dapat dimuat ulang. Tekan Periksa Status untuk mencoba lagi.'
+  } finally {
+    deletionCatalogLoading.value = false
+  }
+})
+
 function modalKeys(event) {
   if (event.key === 'Escape') {
     event.preventDefault()
-    if (editorOpen.value) closeEditor()
+    if (deletionOpen.value) closeDeletion()
+    else if (editorOpen.value) closeEditor()
     else closeModal()
   }
   if (event.key !== 'Tab') return
-  const controls = [...modal.value.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled')]
+  const dialog = modal.value
+  const controls = [...dialog.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled')]
   const first = controls[0], last = controls.at(-1)
+  if (deletionOpen.value) {
+    const heading = dialog.querySelector('#variant-deletion-title')
+    const active = document.activeElement
+    if (!first || !dialog.contains(active) || active === heading) {
+      event.preventDefault()
+      const target = (event.shiftKey ? last : first) || heading || dialog
+      target.focus()
+      return
+    }
+  }
   if ((event.shiftKey && document.activeElement === first) || (!event.shiftKey && document.activeElement === last)) {
     event.preventDefault()
     ;(event.shiftKey ? last : first)?.focus()
   }
 }
 
+onBeforeUnmount(() => deletionRunner.value?.dispose())
+
 const closeModal = () => {
-  if (editorBusy.value || runner.value?.state.busy || updating.value) return
+  if (editorBusy.value || deletionBusy.value || runner.value?.state.busy || updating.value) return
+  deletionOpen.value = false
   editorOpen.value = false
   const productId = selectedProductData.value.product_id
   selectedProductData.value = null
@@ -642,7 +734,7 @@ const toggleVariant = (variantId) => {
 }
 
 const updateVariant = async (variant) => {
-  if (variantLocked.value || updating.value || editorOpen.value) return
+  if (variantLocked.value || deletionLocked.value || updating.value || editorOpen.value || deletionOpen.value) return
   try {
     updating.value = true
     const formData = editForm[variant.variant_id]

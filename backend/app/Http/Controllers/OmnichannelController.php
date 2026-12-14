@@ -3215,6 +3215,17 @@ class OmnichannelController extends Controller
 
     private function shopeeSignedPost(array $config, string $path, int $shopId, string $accessToken, array $payload, ?\Closure $verify = null): array
     {
+        if ($verify === null && isset($payload['item_id'])
+            && in_array($path, ['/api/v2/product/update_model', '/api/v2/product/delete_model'], true)) {
+            return MobileVariantInterlock::duringShopeeWrite((string) $shopId, (string) $payload['item_id'],
+                fn (?\Closure $check) => $this->sendShopeeSignedPost($config, $path, $shopId, $accessToken, $payload, $check));
+        }
+
+        return $this->sendShopeeSignedPost($config, $path, $shopId, $accessToken, $payload, $verify);
+    }
+
+    private function sendShopeeSignedPost(array $config, string $path, int $shopId, string $accessToken, array $payload, ?\Closure $verify): array
+    {
         $timestamp = time();
         $query = [
             'partner_id' => $config['partner_id'],
@@ -10147,6 +10158,8 @@ class OmnichannelController extends Controller
     private function submitTiktokPartialEditPayload(string $path, array $payload, array $context): array
     {
         if (preg_match('~^/product/\d+/products/(\d+)/partial_edit$~D', $path, $match)) {
+            $targetShop = trim((string) ($context['shop_id'] ?? ''));
+            MobileVariantInterlock::assertDeletionTargetAvailable('tiktok-agnishopbjm', $match[1], $targetShop !== '' ? $targetShop : null);
             \App\Services\StockHubTiktokVariantInterlock::assertRepairAvailable(null, $match[1]);
         }
         $config = $this->tiktokConfig();
@@ -11060,7 +11073,7 @@ class OmnichannelController extends Controller
         }
 
         if ($updateModels !== []) {
-            $responses['update_model'] = $this->shopeeSignedPost($config, '/api/v2/product/update_model', $shopId, $accessToken, $updateModelPayload, $verify);
+            $responses['update_model'] = $this->sendShopeeSignedPost($config, '/api/v2/product/update_model', $shopId, $accessToken, $updateModelPayload, $verify);
             if (($responses['update_model']['error'] ?? '') !== '') {
                 return response()->json([
                     'status' => 'error',
@@ -11274,6 +11287,11 @@ class OmnichannelController extends Controller
         $shopCipher = trim((string) ($data['shop_cipher'] ?? ''));
         if ($shopCipher === '') {
             $shopCipher = trim((string) ($context['shop_cipher'] ?? ''));
+        }
+        MobileVariantInterlock::assertDeletionTargetAvailable('tiktok-agnishopbjm', $productId, $shopId !== '' ? $shopId : null);
+        $contextShop = trim((string) ($context['shop_id'] ?? ''));
+        if ($shopCipher !== '' && $shopCipher === ($context['shop_cipher'] ?? null) && $contextShop !== $shopId) {
+            MobileVariantInterlock::assertDeletionTargetAvailable('tiktok-agnishopbjm', $productId, $contextShop ?: null);
         }
         $payloadJson = trim((string) $data['payload_json']);
 

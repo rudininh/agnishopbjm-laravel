@@ -166,6 +166,7 @@ class StockHubTiktokVariantInterlock
 
     public static function beginLegacy(string $target, array $skus, array $snapshot): ?string
     {
+        MobileVariantInterlock::assertDeletionTargetAvailable('tiktok-agnishopbjm', $target);
         if (! Schema::hasTable('stock_hub_tiktok_variant_legacy_attempts')) { return null; }
         self::assertLegacyAvailable($target); self::assertNoUnresolvedLegacy($target, [], $snapshot);
         $id = (string) Str::uuid();

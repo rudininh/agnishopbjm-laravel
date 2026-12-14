@@ -25,6 +25,7 @@ class ShopeeSkuTiktokVariantCleanupServiceTest extends TestCase
         parent::setUp();
 
         $this->api = Mockery::mock(MarketplaceApiService::class);
+        $this->api->shouldReceive('assertTiktokPartialEditAvailable')->byDefault();
         $this->app->instance(MarketplaceApiService::class, $this->api);
 
         Schema::create('stock_master', function (Blueprint $table): void {
@@ -168,6 +169,33 @@ class ShopeeSkuTiktokVariantCleanupServiceTest extends TestCase
 
         $this->assertSame('completed', $result['status']);
         $this->assertSame(['updated', 'updated'], array_column($result['items'], 'status'));
+        Http::assertNothingSent();
+    }
+
+    public function test_submit_does_not_record_a_delete_attempt_for_a_reserved_mobile_target(): void
+    {
+        $this->seedCandidate();
+        $groups = $this->mappingGroups();
+        $preview = $this->service()->createPreview($groups);
+        $this->api->shouldReceive('fetchTiktokProduct')->once()->with('tt-1')
+            ->andReturn($this->tiktokFetchResult($this->tiktokProduct([
+                $this->tiktokSku('tt-sku-sand', 'INT-54256579274-SAND', 'Sand'),
+                $this->tiktokSku('tt-sku-sand-survivor', 'INT-SURVIVOR-model-khakky', 'Survivor'),
+            ])));
+        $this->api->shouldReceive('fetchShopeeModels')->once()->with('54256579274')
+            ->andReturn($this->shopeeModelsResult([
+                $this->shopeeModel('model-khakky', 'Khakky', 'INT-54256579274-SAND'),
+            ]));
+        $this->api->shouldReceive('assertTiktokPartialEditAvailable')->with('tt-1')
+            ->andThrow(new \Symfony\Component\HttpKernel\Exception\ConflictHttpException('Reserved mobile target'));
+
+        $result = $this->service()->submit($preview['run_id'], $preview['revision'], $groups);
+
+        $this->assertSame('failed', $result['items'][0]['status']);
+        $this->assertSame('mobile_variant_pending', $result['items'][0]['block_reason']);
+        $this->assertArrayNotHasKey('tiktok_delete_attempted', $result['items'][0]['result']);
+        $this->api->shouldNotHaveReceived('partialEditTiktokProduct');
+        $this->api->shouldNotHaveReceived('updateShopeeModelSku');
         Http::assertNothingSent();
     }
 

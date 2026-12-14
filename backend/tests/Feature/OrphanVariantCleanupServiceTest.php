@@ -82,6 +82,25 @@ class OrphanVariantCleanupServiceTest extends TestCase
         $this->assertSame(0, $g->reconciles);
     }
 
+    public function test_mobile_guard_blocks_cleanup_before_an_attempt_is_journaled(): void
+    {
+        [$service, $gateway] = $this->setupService();
+        $run = $this->preview($service);
+        $this->submit($service, $run);
+        app(\App\Services\MobileVariantDeletionRunService::class)->start([
+            'request_key' => (string) \Illuminate\Support\Str::uuid(),
+            'source_product_id' => '10', 'source_variant_id' => '11',
+        ]);
+
+        $result = $service->step($run['run_id'], $run['account_key']);
+
+        $this->assertSame('blocked', $result['items'][1]['status']);
+        $this->assertSame(0, $gateway->writes);
+        $this->assertDatabaseHas('orphan_variant_cleanup_guards', [
+            'product_key' => $run['account_key'].':20', 'status' => 'clear',
+        ]);
+    }
+
     public function test_unknown_selection_and_wrong_account_are_rejected(): void
     {
         [$s, $g] = $this->setupService();
@@ -180,7 +199,7 @@ class CleanupFakeGateway extends OrphanVariantGateway
             'target_product_id' => $productId, 'source_complete' => true, 'target_complete' => true,
             'source_variants' => $this->source, 'target_variants' => $this->variants, 'mapping_conflicts' => false, 'target_detail' => []];
     }
-    public function delete(string $accountKey, array $snapshot, array $targetIds): array
+    public function delete(string $accountKey, array $snapshot, array $targetIds, ?string $deletionRunId = null): array
     {
         $this->writes++;
         if ($this->apply) $this->variants = array_values(array_filter($this->variants, fn ($v) => ! in_array($v['id'], $targetIds, true)));

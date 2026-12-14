@@ -19,7 +19,7 @@ class MobileVariantTiktokGateway
         private MarketplaceStockMirrorTransport $transport,
     ) {}
 
-    public function snapshot(array $draft, ?MobileVariantScanBudget $budget = null): array
+    public function snapshot(array $draft, ?MobileVariantScanBudget $budget = null, bool $forDeletion = false): array
     {
         $shop = $this->variants->targetShop();
         $sourceId = $draft['source_product_id'];
@@ -46,7 +46,7 @@ class MobileVariantTiktokGateway
         $cursor = $total = null;
         do {
             $budget?->check();
-            $page = $this->products->page($cursor);
+            $page = $forDeletion ? $this->products->page($cursor, $shop) : $this->products->page($cursor);
             if ($page['total'] !== null) {
                 $this->need(ctype_digit((string) $page['total']) && ($total === null || $total === (int) $page['total']), 'Jumlah katalog TikTok berubah.');
                 $total = (int) $page['total'];
@@ -56,7 +56,7 @@ class MobileVariantTiktokGateway
                 $seen[$id] = true;
                 foreach ([false, true] as $review) {
                     $budget?->check();
-                    $p = $this->products->target($id, $review);
+                    $p = $forDeletion ? $this->products->target($id, $review, $shop) : $this->products->target($id, $review);
                     foreach ($p['skus'] as $sku) {
                         $owners[] = ['product_id' => $id, 'variant_id' => (string) $sku['id'], 'seller_sku' => $sku['seller_sku']];
                     }
@@ -76,9 +76,13 @@ class MobileVariantTiktokGateway
             && count($matches) <= 1 && ($matches || ! $titles), 'Relasi produk TikTok tidak pasti.');
         $id = array_values($matches)[0] ?? null;
         $budget?->check();
-        $rows = $id === null ? [] : $this->payload->retained($this->variants->target($id), true);
+        $target = $id === null ? null : ($forDeletion
+            ? $this->variants->target($id, normalizeMeasurements: true, expectedShopId: $shop)
+            : $this->variants->target($id));
+        $rows = $target === null ? [] : $this->payload->retained($target, true);
         $this->variants->assertTargetShop($shop);
         return ['shop_id' => $shop, 'product_id' => $id, 'sku_owners' => array_values(array_unique($owners, SORT_REGULAR)),
+            ...($forDeletion ? ['detail' => $target] : []),
             'addition_contract' => $rows ? $this->additionContract($rows) : null,
             'variants' => array_map(fn ($r) => ['id' => $r['id'], 'seller_sku' => $r['seller_sku'],
                 'variation_values' => array_map(fn ($a) => ['name' => $a['name'], 'value' => $a['value_name']], $r['sales_attributes'])], $rows)];
