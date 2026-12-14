@@ -26,6 +26,14 @@ class MobileVariantDeletionRunTest extends TestCase
         DB::purge('sqlite');
         $this->artisan('migrate')->assertExitCode(0);
         Http::preventStrayRequests();
+        $this->mock(\App\Services\MarketplaceTokenRefreshService::class)
+            ->shouldReceive('refreshDueTokens')->zeroOrMoreTimes()->andReturn([
+                'status' => 'ok', 'failed' => 0, 'items' => [
+                    ['account_key' => self::AGNI, 'status' => 'ok'],
+                    ['account_key' => self::GITA, 'status' => 'ok'],
+                    ['account_key' => self::TIKTOK, 'status' => 'ok'],
+                ],
+            ]);
     }
 
     public function test_replay_and_source_guard_require_the_same_request_and_identity(): void
