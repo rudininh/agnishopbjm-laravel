@@ -3,12 +3,16 @@
 namespace App\Http\Controllers;
 
 use App\Services\MobileVariantDeletionRunService;
+use App\Services\MarketplaceTokenRefreshService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 final class MobileVariantDeletionController extends Controller
 {
-    public function __construct(private MobileVariantDeletionRunService $runs) {}
+    public function __construct(
+        private MobileVariantDeletionRunService $runs,
+        private MarketplaceTokenRefreshService $tokens,
+    ) {}
 
     public function start(Request $request): JsonResponse
     {
@@ -22,6 +26,22 @@ final class MobileVariantDeletionController extends Controller
 
     public function prepare(string $runId): JsonResponse
     {
+        try {
+            $refresh = $this->tokens->refreshDueTokens();
+        } catch (\Throwable) {
+            abort(422, 'Penyegaran token marketplace gagal. Periksa koneksi akun marketplace.');
+        }
+        $accounts = [
+            'shopee-agnishopbjm' => 'Shopee AgniShopBJM',
+            'shopee-gitacollectionbjm' => 'Shopee GitaCollectionBJM',
+            'tiktok-agnishopbjm' => 'TikTok AgniShopBJM',
+        ];
+        $items = collect($refresh['items'] ?? [])->keyBy('account_key');
+        foreach ($accounts as $key => $name) {
+            if (($items->get($key)['status'] ?? null) !== 'ok') {
+                abort(422, "Penyegaran token {$name} gagal. Periksa koneksi akun marketplace.");
+            }
+        }
         return response()->json(['data' => $this->runs->prepare($runId)]);
     }
 
