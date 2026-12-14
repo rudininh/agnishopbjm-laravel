@@ -446,6 +446,8 @@ class MobileVariantDeletionRunTest extends TestCase
             'app_key' => 'test-app', 'app_secret' => 'test-secret', 'auth_host' => 'https://tt.test', 'api_host' => 'https://tt.test',
             'redirect_url' => 'https://local.test', 'warehouse_id' => 'wh',
         ]]]);
+        config(['tiktok.app_key' => 'test-app', 'tiktok.app_secret' => 'test-secret',
+            'tiktok.auth_host' => 'https://tt.test', 'tiktok.api_host' => 'https://tt.test']);
         DB::table('marketplace_listings')->insert([
             'account_key' => self::TIKTOK, 'channel' => 'tiktok', 'stock_master_id' => $stock,
             'remote_product_id' => '300', 'remote_variant_id' => '401', 'remote_identity_hash' => hash('sha256', self::TIKTOK),
