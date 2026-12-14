@@ -166,19 +166,30 @@ class MobileVariantTiktokGatewayTest extends TestCase
         }
     }
 
-    public function test_deletion_proves_a_linked_parent_absent_from_the_complete_tiktok_catalog(): void
+    public function test_deletion_readback_does_not_send_a_live_read_to_a_replacement_shop(): void
+    {
+        $this->reviewReads = 1;
+        $this->switchShopAfterApprovedReview = true;
+        unset($this->live['shop_id'], $this->review['shop_id']);
+        DB::table('tiktok_shops')->insert(['shop_id' => '44', 'cipher' => 'foreign-cipher']);
+
+        $this->expectExceptionMessage('Akun toko TikTok berubah selama proses.');
+        try {
+            app(MobileVariantDeletionGateway::class)->readback('10', [
+                'account_key' => 'tiktok-agnishopbjm', 'product_id' => '90', 'shop_id' => '33',
+            ]);
+        } finally {
+            Http::assertNotSent(fn ($request) => str_contains($request->url(), 'shop_cipher=foreign-cipher'));
+        }
+    }
+
+    public function test_deletion_cannot_prove_a_historical_link_absent_without_shop_provenance(): void
     {
         $this->emptyCatalog = true;
         DB::table('sku_mappings')->insert(['stock_master_id' => 1, 'shopee_item_id' => '10', 'tiktok_product_id' => '90', 'shopee_model_id' => '101', 'tiktok_sku_id' => '901', 'seller_sku' => 'INT-10-RED']);
 
-        $snapshot = app(MobileVariantDeletionGateway::class)->snapshot('tiktok-agnishopbjm', '10');
-
-        $this->assertNull($snapshot['product_id']);
-        $this->assertSame([], $snapshot['sku_owners']);
-        $this->assertSame(0, $this->edits);
-
         $this->expectExceptionMessage('Relasi produk TikTok tidak pasti.');
-        app(MobileVariantTiktokGateway::class)->snapshot($this->draft());
+        app(MobileVariantDeletionGateway::class)->snapshot('tiktok-agnishopbjm', '10');
     }
 
     public function test_deletion_does_not_treat_a_stale_link_with_a_related_replacement_as_absent(): void

@@ -53,10 +53,20 @@ class MobileVariantInterlock
 
     public static function claimGitaTarget(string $shop, string $product): Closure
     {
-        return self::claimKeys([self::gitaKey($shop, $product)], true);
+        return self::claimKeys([self::shopeeTargetKey($shop, $product)], true);
     }
 
-    private static function gitaKey(string $shop, string $product): string
+    public static function claimDeletionShopeeTargets(array $pins): Closure
+    {
+        $keys = [];
+        foreach ($pins as $pin) {
+            $product = $pin['product_id'] ?? $pin['listed_product_id'];
+            if ($product !== null) $keys[] = self::shopeeTargetKey($pin['shop_id'], $product);
+        }
+        return self::claimKeys(array_unique($keys), true);
+    }
+
+    private static function shopeeTargetKey(string $shop, string $product): string
     {
         return 'mobile-variant-admission:gita:'.MobileVariantInput::canonicalDecimalId($shop)
             .':'.MobileVariantInput::canonicalDecimalId($product);
@@ -141,14 +151,15 @@ class MobileVariantInterlock
         }
 
         $connection = DB::connection();
-        $keys = self::admissionKeys($sources);
-        if ($accounts->contains($gita)) {
-            $keys[] = self::gitaKey($shop, $product);
-        }
-        $postgres = $keys && $connection->getDriverName() === 'pgsql';
-        $operation = static function () use ($keys, $sources, $accounts, $gita, $product, $shop, $write, $connection, $postgres) {
+        $keys = [...self::admissionKeys($sources), self::shopeeTargetKey($shop, $product)];
+        $postgres = $connection->getDriverName() === 'pgsql';
+        $operation = static function () use ($keys, $sources, $accounts, $agni, $gita, $product, $shop, $write, $connection, $postgres) {
             $release = self::claimKeys($keys, false);
             try {
+                self::assertDeletionTargetAvailable($agni, $product, $shop);
+                if (! $accounts->contains($gita)) {
+                    self::assertDeletionTargetAvailable($gita, $product, $shop);
+                }
                 foreach ($sources as $source) {
                     self::assertSourceAvailable($source);
                 }

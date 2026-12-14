@@ -155,12 +155,12 @@ class OrphanVariantGatewayTest extends TestCase
             && str_contains($request->url(), 'shop_id=22') && $request['model_id'] === 202);
 
         try {
-            app(\App\Services\MobileVariantDeletionGateway::class)->delete('shopee-gitacollectionbjm', [
+            app(\App\Services\MobileVariantDeletionGateway::class)->prepareDelete('shopee-gitacollectionbjm', [
                 'account_key' => 'shopee-gitacollectionbjm', 'shop_id' => '99', 'source_product_id' => '10',
                 'product_id' => '20', 'complete' => true, 'variants' => $snapshot['target_variants'],
             ], '202', $runId);
             $this->fail('A mobile delete must reject a changed signing shop.');
-        } catch (\RuntimeException $exception) {
+        } catch (\DomainException $exception) {
             $this->assertStringContainsString('toko', $exception->getMessage());
         }
         $this->assertCount(1, Http::recorded(fn ($request) => str_contains($request->url(), 'delete_model')));
@@ -184,7 +184,7 @@ class OrphanVariantGatewayTest extends TestCase
             ['id' => '102', 'seller_sku' => 'INT-10-MERAH'],
         ]];
 
-        app(OrphanVariantGateway::class)->deleteAgni('10', $snapshot, '101', $runId);
+        (app(OrphanVariantGateway::class)->prepareAgniDelete('10', $snapshot, '101', $runId))();
 
         Http::assertSent(fn ($request) => str_contains($request->url(), 'delete_model')
             && str_contains($request->url(), 'shop_id=11') && $request['item_id'] === 10
@@ -200,7 +200,7 @@ class OrphanVariantGatewayTest extends TestCase
         ]];
 
         try {
-            app(OrphanVariantGateway::class)->deleteAgni('10', $snapshot, '101', (string) Str::uuid());
+            app(OrphanVariantGateway::class)->prepareAgniDelete('10', $snapshot, '101', (string) Str::uuid());
             $this->fail('Agni delete was admitted without a persisted run owner.');
         } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
             $this->assertSame(409, $exception->getStatusCode());
@@ -226,7 +226,7 @@ class OrphanVariantGatewayTest extends TestCase
         ]];
 
         try {
-            app(OrphanVariantGateway::class)->deleteAgni('10', $snapshot, '101', $runId);
+            app(OrphanVariantGateway::class)->prepareAgniDelete('10', $snapshot, '101', $runId);
             $this->fail('Last Agni model was sent for deletion.');
         } catch (\RuntimeException) {
             Http::assertNothingSent();

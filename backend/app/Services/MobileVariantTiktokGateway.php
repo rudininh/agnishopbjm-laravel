@@ -72,9 +72,7 @@ class MobileVariantTiktokGateway
             $this->need($cursor === null || ! isset($cursors[$cursor]), 'Paginasi TikTok berulang.');
             $cursors[$cursor] = true;
         } while ($cursor !== null);
-        $linkedParentAbsent = $forDeletion && count(array_unique($linked)) === 1
-            && $matches === [] && $titles === [] && array_intersect($linked, array_keys($seen)) === [];
-        $this->need(($total === null || $total === count($seen)) && ($linkedParentAbsent || ! array_diff($linked, $matches))
+        $this->need(($total === null || $total === count($seen)) && ! array_diff($linked, $matches)
             && count($matches) <= 1 && ($matches || ! $titles), 'Relasi produk TikTok tidak pasti.');
         $id = array_values($matches)[0] ?? null;
         $budget?->check();

@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use Closure;
+use DomainException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -98,6 +100,12 @@ class OrphanVariantGateway
 
     public function delete(string $accountKey, array $snapshot, array $targetIds, ?string $deletionRunId = null): array
     {
+        ($this->prepareDelete($accountKey, $snapshot, $targetIds, $deletionRunId))();
+        return ['accepted' => true];
+    }
+
+    public function prepareDelete(string $accountKey, array $snapshot, array $targetIds, ?string $deletionRunId = null): Closure
+    {
         if ($deletionRunId === null) {
             $this->assertCleanupAvailable($accountKey, $snapshot);
         } else {
@@ -113,35 +121,37 @@ class OrphanVariantGateway
         }
         $context = $this->context($accountKey);
         if ($deletionRunId !== null && ($snapshot['target_shop_id'] ?? null) !== $context['shop_id']) {
-            throw new RuntimeException('Identitas toko tujuan berubah sebelum penghapusan.');
+            throw new DomainException('Identitas toko tujuan berubah sebelum penghapusan.');
         }
         if ($accountKey === 'tiktok-agnishopbjm') {
             $payload = $this->builder->deleteSkuIds($snapshot['target_detail'], $targetIds, includeMobileFields: $deletionRunId !== null);
             if ($deletionRunId !== null) {
                 $payload['category_version'] = StockHubTiktokProductGateway::CATEGORY_VERSION;
             }
-            $this->request($context, false, 'POST', '/product/202509/products/'.$snapshot['target_product_id'].'/partial_edit', [], $payload, true);
-        } else {
-            if (count($targetIds) !== 1) throw new RuntimeException('Shopee harus diverifikasi per varian.');
-            $this->request($context, true, 'POST', '/api/v2/product/delete_model', [], [
-                'item_id' => (int) $snapshot['target_product_id'], 'model_id' => (int) $targetIds[0],
-            ], true);
+            return fn () => $this->request($context, false, 'POST', '/product/202509/products/'.$snapshot['target_product_id'].'/partial_edit', [], $payload, true);
         }
-        return ['accepted' => true];
+        if (count($targetIds) !== 1) throw new RuntimeException('Shopee harus diverifikasi per varian.');
+        return fn () => $this->request($context, true, 'POST', '/api/v2/product/delete_model', [], [
+            'item_id' => (int) $snapshot['target_product_id'], 'model_id' => (int) $targetIds[0],
+        ], true);
     }
 
-    public function deleteAgni(string $productId, array $snapshot, string $variantId, string $deletionRunId): void
+    public function prepareAgniDelete(string $productId, array $snapshot, string $variantId, string $deletionRunId): Closure
     {
         MobileVariantInterlock::assertDeletionOwner($productId, $deletionRunId);
-        $shop = $this->context('shopee-agnishopbjm')['shop_id'];
+        unset($this->contexts['shopee-agnishopbjm']);
+        $context = $this->context('shopee-agnishopbjm');
+        if (($snapshot['shop_id'] ?? null) !== $context['shop_id']) {
+            throw new DomainException('Identitas toko Agni berubah sebelum penghapusan.');
+        }
         $ids = array_column($snapshot['variants'] ?? [], 'id');
         if (! ctype_digit($productId) || ! ctype_digit($variantId) || $variantId === '0'
-            || ($snapshot['complete'] ?? false) !== true || ($snapshot['shop_id'] ?? null) !== $shop
+            || ($snapshot['complete'] ?? false) !== true
             || count($ids) < 2 || count(array_unique($ids)) !== count($ids)
             || ! in_array($variantId, $ids, true)) {
             throw new RuntimeException('Varian Agni tidak dapat dihapus dari snapshot ini.');
         }
-        $this->call('shopee-agnishopbjm', 'POST', '/api/v2/product/delete_model', [], [
+        return fn () => $this->request($context, true, 'POST', '/api/v2/product/delete_model', [], [
             'item_id' => (int) $productId, 'model_id' => (int) $variantId,
         ], true);
     }

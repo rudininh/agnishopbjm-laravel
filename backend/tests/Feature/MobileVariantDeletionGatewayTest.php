@@ -48,7 +48,7 @@ class MobileVariantDeletionGatewayTest extends TestCase
     public function test_delete_rejects_a_snapshot_from_another_account_before_http(): void
     {
         $this->expectException(\DomainException::class);
-        app(MobileVariantDeletionGateway::class)->delete('shopee-gitacollectionbjm', [
+        app(MobileVariantDeletionGateway::class)->prepareDelete('shopee-gitacollectionbjm', [
             'account_key' => 'tiktok-agnishopbjm', 'source_product_id' => '100',
             'product_id' => '200', 'complete' => true, 'variants' => [
                 ['id' => '201', 'seller_sku' => 'INT-100-PELANGI'],

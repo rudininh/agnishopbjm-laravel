@@ -35,7 +35,7 @@ final class MobileVariantDeletionIdentity
             $productId = $snapshot['product_id'] === null ? null : (string) $snapshot['product_id'];
             $linked = $owner['listings'][$account] ?? null;
             $targetId = $account === 'shopee-agnishopbjm' ? $sourceVariantId : ($linked['variant_id'] ?? null);
-            $this->need($account === 'shopee-agnishopbjm' || $linked === null || $productId === null
+            $this->need($account === 'shopee-agnishopbjm' || $linked === null
                 || (string) $linked['product_id'] === $productId, 'Relasi produk tujuan berubah.');
             $target = $productId === null || $targetId === null ? null : $this->variantById($snapshot['variants'], (string) $targetId);
             $sameSku = array_values(array_filter($snapshot['variants'], static fn (array $v): bool => $v['seller_sku'] === $sku));

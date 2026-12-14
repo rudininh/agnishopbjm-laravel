@@ -16,7 +16,7 @@ class MobileVariantShopeeGateway
 
     public function __construct(private MarketplaceStockMirrorTransport $transport) {}
 
-    public function snapshot(string $accountKey, array $draft, ?MobileVariantScanBudget $budget = null, bool $forDeletion = false): array
+    public function snapshot(string $accountKey, array $draft, ?MobileVariantScanBudget $budget = null): array
     {
         $this->channel($accountKey);
         $sourceId = $this->id($draft['source_product_id']);
@@ -24,7 +24,7 @@ class MobileVariantShopeeGateway
         $read = $this->transport->prepareShopeeVariantRead($accountKey, $shop);
 
         return $this->accountSnapshot($accountKey, $shop, $sourceId, $draft['verified_source']['shop_id'] ?? null,
-            $read, $budget, forDeletion: $forDeletion);
+            $read, $budget);
     }
 
     public function tierDefinitions(string $productId): array
@@ -82,7 +82,7 @@ class MobileVariantShopeeGateway
     }
 
     private function accountSnapshot(string $accountKey, string $shop, string $sourceId, ?string $sourceShop,
-        Closure $read, ?MobileVariantScanBudget $budget, array $knownProducts = [], bool $forDeletion = false): array
+        Closure $read, ?MobileVariantScanBudget $budget, array $knownProducts = []): array
     {
         $source = $accountKey === self::AGNI
             ? ($knownProducts[$sourceId] ?? $this->product($read, $sourceId))
@@ -125,11 +125,7 @@ class MobileVariantShopeeGateway
         }
 
         $this->need($candidates !== [] || ! $deletedRelated, 'Produk Gita yang terkait telah dihapus.');
-        $linkedParentAbsent = $forDeletion && count($links) === 1
-            && $candidates === [] && $titleMatches === [] && ! isset($catalog[$links[0]])
-            && array_intersect(array_filter(array_column($source['variants'], 'seller_sku'), 'strlen'),
-                array_column($owners, 'seller_sku')) === [];
-        $this->need(count($candidates) <= 1 && ($linkedParentAbsent || ! array_diff($links, $candidates))
+        $this->need(count($candidates) <= 1 && ! array_diff($links, $candidates)
             && ($candidates !== [] || $titleMatches === []), 'Relasi produk Gita tidak pasti.');
         $this->need($selected === null || $selected['tiers'] !== [], 'Tier variasi Shopee tidak sesuai.');
         $id = $accountKey === self::AGNI ? $sourceId : ($candidates[0] ?? null);

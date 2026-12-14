@@ -103,11 +103,9 @@ final class MobileVariantDeletionRunService
                 $releaseTarget = null;
                 try {
                     return DB::transaction(function () use ($run, $plan, &$releaseTarget): array {
-                        $gita = $plan['pins'][self::GITA];
-                        $gitaProduct = $gita['product_id'] ?? $gita['listed_product_id'];
-                        if ($gitaProduct !== null) {
-                            $releaseTarget = MobileVariantInterlock::claimGitaTarget($gita['shop_id'], $gitaProduct);
-                        }
+                        $releaseTarget = MobileVariantInterlock::claimDeletionShopeeTargets([
+                            $plan['pins'][self::AGNI], $plan['pins'][self::GITA],
+                        ]);
                         $this->assertDestinationReservations($run, $plan);
                         $this->assertCurrentOwner($run, $plan);
                         $this->runs()->where('id', $run->id)->update(['stock_master_id' => $plan['stock_master_id']]);
@@ -229,6 +227,7 @@ final class MobileVariantDeletionRunService
                 $this->assertPin($state['plan']['pins'][self::AGNI], $source, $state['plan']['seller_sku']);
             }
             $this->assertDestinationReservations($run, $state['plan']);
+            $send = $pin['status'] === 'present' ? $this->gateway->prepareDelete($account, $fresh, $pin['variant_id'], $run->id) : null;
             $lease->renew();
             $this->assertCurrentOwner($run, $state['plan']);
         } catch (MobileVariantIncompleteRead) {
@@ -239,7 +238,7 @@ final class MobileVariantDeletionRunService
             return $this->wait($run, $state, 'Snapshot marketplace belum dapat diperiksa. Coba lagi.', attempted: false);
         }
 
-        if ($pin['status'] === 'absent') return $this->verified($run, $state, $pin, 'already_absent');
+        if ($send === null) return $this->verified($run, $state, $pin, 'already_absent');
 
         // End this transaction before calling a marketplace. An existing marker is readback-only.
         abort_if(DB::transactionLevel() !== 0, 503, 'Pencatatan percobaan tidak tersedia.');
@@ -253,7 +252,7 @@ final class MobileVariantDeletionRunService
 
         try {
             $lease->renew();
-            $this->gateway->delete($account, $fresh, $pin['variant_id'], $run->id);
+            $send();
         } catch (MobileVariantDeletionRejected) {
             return $this->block($run, $state, 'Marketplace menolak penghapusan varian.', rejected: true);
         } catch (Throwable) {
@@ -372,6 +371,7 @@ final class MobileVariantDeletionRunService
         foreach ($plan['pins'] as $account => $pin) {
             $listing = $owner['listings'][$account] ?? [];
             if (($listing['product_id'] ?? null) !== $pin['listed_product_id'] || ($listing['variant_id'] ?? null) !== $pin['listed_variant_id']
+                || ($pin['product_id'] === null && $pin['listed_product_id'] !== null)
                 || ($account === $run->phase && $pin['status'] === 'present'
                     && (! ($listing['is_active'] ?? false) || $listing['seller_sku'] !== $plan['seller_sku']))) {
                 throw new DomainException('Relasi varian berubah.');

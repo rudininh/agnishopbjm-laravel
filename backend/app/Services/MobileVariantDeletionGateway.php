@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Closure;
 use DomainException;
 
 final class MobileVariantDeletionGateway
@@ -25,7 +26,7 @@ final class MobileVariantDeletionGateway
         $budget = new MobileVariantScanBudget($accountKey === 'tiktok-agnishopbjm' ? 360 : 180);
         $raw = $accountKey === 'tiktok-agnishopbjm'
             ? $this->tiktok->snapshot(['source_product_id' => $sourceProductId], $budget, forDeletion: true)
-            : $this->shopee->snapshot($accountKey, ['source_product_id' => $sourceProductId], $budget, forDeletion: true);
+            : $this->shopee->snapshot($accountKey, ['source_product_id' => $sourceProductId], $budget);
         if (! is_string($raw['shop_id'] ?? null) || $raw['shop_id'] === ''
             || ! array_key_exists('product_id', $raw) || ! is_array($raw['variants'] ?? null)
             || ! array_is_list($raw['variants']) || ! is_array($raw['sku_owners'] ?? null)) {
@@ -68,8 +69,8 @@ final class MobileVariantDeletionGateway
             return $this->snapshot($account, $sourceProductId);
         }
 
-        $shop = $this->tiktokReadback->targetShop();
-        $product = $this->tiktokReadback->target($pin['product_id'], normalizeMeasurements: true);
+        $shop = $pin['shop_id'];
+        $product = $this->tiktokReadback->target($pin['product_id'], normalizeMeasurements: true, expectedShopId: $shop);
         $this->tiktokReadback->assertTargetShop($shop);
         $variants = array_map(static fn (array $sku): array => ['id' => (string) $sku['id']], $product['skus']);
         return ['account_key' => $account, 'product_id' => $pin['product_id'], 'shop_id' => $shop,
@@ -99,7 +100,7 @@ final class MobileVariantDeletionGateway
         return $this->identity->fingerprint($rows);
     }
 
-    public function delete(string $accountKey, array $snapshot, string $variantId, string $runId): void
+    public function prepareDelete(string $accountKey, array $snapshot, string $variantId, string $runId): Closure
     {
         $productId = $snapshot['product_id'] ?? null;
         $sourceId = $snapshot['source_product_id'] ?? null;
@@ -114,10 +115,9 @@ final class MobileVariantDeletionGateway
         }
         if ($accountKey === 'shopee-agnishopbjm') {
             if ($productId !== $sourceId) throw new DomainException('Produk sumber Agni tidak sesuai.');
-            $this->products->deleteAgni($productId, $snapshot, $variantId, $runId);
-            return;
+            return $this->products->prepareAgniDelete($productId, $snapshot, $variantId, $runId);
         }
-        $this->products->delete($accountKey, [
+        return $this->products->prepareDelete($accountKey, [
             'account_key' => $accountKey, 'source_product_id' => $sourceId,
             'target_product_id' => $productId, 'target_variants' => $variants, 'target_shop_id' => $snapshot['shop_id'] ?? null,
             'target_detail' => $snapshot['detail'] ?? null,

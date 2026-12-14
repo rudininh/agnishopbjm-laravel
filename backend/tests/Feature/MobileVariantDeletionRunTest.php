@@ -61,19 +61,17 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertDatabaseCount('mobile_variant_deletion_attempts', 2);
     }
 
-    public function test_proven_absent_gita_parent_reconciles_the_old_listing_without_an_attempt(): void
+    public function test_absent_gita_parent_does_not_clear_a_historical_listing_without_shop_provenance(): void
     {
         $writes = [];
         $base = $this->preparedRun($writes, 'absent_gita_parent');
 
-        $this->postJson("$base/step")->assertOk()
-            ->assertJsonPath('data.accounts.'.self::GITA.'.status', 'already_absent')
-            ->assertJsonPath('data.phase', self::TIKTOK);
+        $this->getJson($base)->assertOk()->assertJsonPath('data.status', 'blocked');
 
         $this->assertSame([], $writes);
         $this->assertDatabaseCount('mobile_variant_deletion_attempts', 0);
         $this->assertDatabaseHas('marketplace_listings', ['account_key' => self::GITA,
-            'remote_product_id' => '200', 'remote_variant_id' => '301', 'is_active' => false]);
+            'remote_product_id' => '200', 'remote_variant_id' => '301', 'is_active' => true]);
         $this->assertDatabaseHas('stock_master', ['internal_sku' => 'INT-100-GREEN', 'stock_qty' => 9]);
     }
 
@@ -147,6 +145,34 @@ class MobileVariantDeletionRunTest extends TestCase
         config(['shopee.account_key' => self::GITA, 'shopee.host' => 'https://shop.test']);
         $this->expectException(\Symfony\Component\HttpKernel\Exception\ConflictHttpException::class);
         app(\App\Services\MarketplaceApiService::class)->updateShopeeModelSku('200', '301', 'new-sku');
+    }
+
+    public function test_explicit_shopee_credentials_cannot_bypass_pins_after_token_deactivation(): void
+    {
+        $writes = [];
+        $this->preparedRun($writes, 'legacy_shopee_sku');
+        DB::table('shopee_tokens')->update(['is_active' => false]);
+
+        foreach ([['11', '100'], ['22', '200']] as [$shop, $product]) {
+            try {
+                \App\Services\MobileVariantInterlock::duringShopeeWrite($shop, $product, static fn () => null);
+                $this->fail('The pinned signed shop was admitted.');
+            } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException) {
+                Http::assertNotSent(static fn ($request) => $request->method() === 'POST');
+            }
+        }
+        $this->assertSame('unrelated', \App\Services\MobileVariantInterlock::duringShopeeWrite('99', '200', static fn () => 'unrelated'));
+    }
+
+    public function test_shop_change_during_source_preflight_blocks_without_journaling_an_attempt(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'destination_shop_drift');
+
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'blocked');
+
+        $this->assertSame([], $writes);
+        $this->assertDatabaseCount('mobile_variant_deletion_attempts', 0);
     }
 
     public function test_generated_tiktok_payload_is_blocked_only_for_pinned_shop_and_product(): void
@@ -315,7 +341,7 @@ class MobileVariantDeletionRunTest extends TestCase
                 'shop_id' => '33', 'product_id' => null, 'variants' => [], 'sku_owners' => [],
             ]);
         }
-        Http::fake(function ($request, array $options) use (&$writes, &$removed, $rows, $scenario, $tiktok): mixed {
+        Http::fake(function ($request, array $options) use (&$writes, &$removed, &$reads, $rows, $scenario, $tiktok): mixed {
             if (str_contains($request->url(), 'tt.test')) {
                 if ($request->method() === 'GET') {
                     return Http::response(['code' => 0, 'data' => ['product' => $tiktok]]);
@@ -341,6 +367,9 @@ class MobileVariantDeletionRunTest extends TestCase
                 ]]]]);
             }
             if ($request->method() === 'GET') {
+                if ($scenario === 'destination_shop_drift' && $shop === 11 && $reads[11] > 1) {
+                    DB::table('shopee_tokens')->where('account_key', self::GITA)->update(['shop_id' => 44]);
+                }
                 return Http::response(['error' => '', 'response' => ['model' => $rows($shop)]]);
             }
             $this->assertSame(0, DB::transactionLevel());
@@ -382,7 +411,7 @@ class MobileVariantDeletionRunTest extends TestCase
                 'plan' => ['pins' => [self::GITA => ['product_id' => '200', 'shop_id' => '22']]],
             ])]);
         }
-        if (in_array($scenario, ['orphan_pending', 'competing_target'], true)) {
+        if (in_array($scenario, ['orphan_pending', 'competing_target', 'absent_gita_parent'], true)) {
             $this->postJson("$base/prepare")->assertOk();
             return $base;
         }
@@ -449,10 +478,10 @@ class MobileVariantDeletionRunTest extends TestCase
             $reformatted = $skus[1];
             $reformatted['sku_weight'] = ['value' => '500', 'unit' => 'GRAM'];
             $reformatted['sku_dimensions'] = ['length' => '2', 'width' => '1', 'height' => '1', 'unit' => 'INCH'];
-            $readback->shouldReceive('target')->with('300', true)->once()->andReturn(['id' => '300', 'skus' => [$reformatted]]);
+            $readback->shouldReceive('target')->with('300', true, '33')->once()->andReturn(['id' => '300', 'skus' => [$reformatted]]);
             return ['id' => '300', 'skus' => $skus];
         }
-        $first = $readback->shouldReceive('target')->with('300', true)->once()->ordered();
+        $first = $readback->shouldReceive('target')->with('300', true, '33')->once()->ordered();
         if ($scenario === 'package_drift') {
             $changed = $skus[1];
             $changed['sku_weight']['value'] = '0.8';
@@ -460,7 +489,7 @@ class MobileVariantDeletionRunTest extends TestCase
         } else {
             $first->andThrow(new \DomainException('Audit pending'));
         }
-        $readback->shouldReceive('target')->with('300', true)->once()->ordered()->andReturn(['id' => '300', 'skus' => [$skus[1]]]);
+        $readback->shouldReceive('target')->with('300', true, '33')->once()->ordered()->andReturn(['id' => '300', 'skus' => [$skus[1]]]);
         return ['id' => '300', 'skus' => $skus];
     }
 }

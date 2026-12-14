@@ -568,20 +568,14 @@ class MobileVariantShopeeGatewayTest extends TestCase
         });
     }
 
-    public function test_mobile_deletion_proves_a_stale_linked_gita_parent_absent(): void
+    public function test_mobile_deletion_cannot_prove_a_historical_gita_link_absent_without_shop_provenance(): void
     {
         $this->withGitaListings(function () {
             $gateway = $this->gateway('empty-gita');
             $this->app->instance(MobileVariantShopeeGateway::class, $gateway);
 
-            $snapshot = app(\App\Services\MobileVariantDeletionGateway::class)->snapshot('shopee-gitacollectionbjm', '100');
-
-            $this->assertNull($snapshot['product_id']);
-            $this->assertSame([], $snapshot['sku_owners']);
-            $this->assertSame(0, $this->attempts);
-
             $this->expectExceptionMessage('Relasi produk Gita tidak pasti.');
-            $gateway->snapshot('shopee-gitacollectionbjm', $this->draft());
+            app(\App\Services\MobileVariantDeletionGateway::class)->snapshot('shopee-gitacollectionbjm', '100');
         });
     }
 
