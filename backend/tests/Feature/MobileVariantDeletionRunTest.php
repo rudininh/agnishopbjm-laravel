@@ -200,7 +200,8 @@ class MobileVariantDeletionRunTest extends TestCase
         $writes = [];
         $base = $this->preparedRun($writes, 'pending');
         $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::TIKTOK);
-        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required');
+        $this->postJson("$base/step")->assertOk()->assertJsonPath('data.status', 'reconciliation_required')
+            ->assertJsonPath('data.message', 'TikTok sedang meninjau perubahan varian. Tunggu persetujuan di Seller Center, lalu pilih Periksa Status. Penghapusan tidak dikirim ulang.');
         $this->assertSame([22, 33], $writes);
         $this->postJson("$base/step")->assertOk()->assertJsonPath('data.phase', self::AGNI);
         $this->assertSame([22, 33], $writes);
@@ -497,7 +498,7 @@ class MobileVariantDeletionRunTest extends TestCase
             $changed['sku_weight']['value'] = '0.8';
             $first->andReturn(['id' => '300', 'skus' => [$changed]]);
         } else {
-            $first->andThrow(new \DomainException('Audit pending'));
+            $first->andThrow(new \DomainException('Produk TikTok memiliki perubahan tertunda atau belum aktif. Selesaikan pemeriksaan di Seller Center.'));
         }
         $readback->shouldReceive('target')->with('300', true, '33')->once()->ordered()->andReturn(['id' => '300', 'skus' => [$skus[1]]]);
         return ['id' => '300', 'skus' => $skus];

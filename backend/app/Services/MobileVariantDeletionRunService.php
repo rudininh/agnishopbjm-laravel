@@ -273,7 +273,13 @@ final class MobileVariantDeletionRunService
                 return $this->wait($run, $state, 'Varian belum terbukti hilang dengan semua varian lain tetap sesuai.');
             }
             $lease?->renew();
-        } catch (RuntimeException|DomainException) {
+        } catch (DomainException $error) {
+            if ($pin['account_key'] === self::TIKTOK
+                && $error->getMessage() === 'Produk TikTok memiliki perubahan tertunda atau belum aktif. Selesaikan pemeriksaan di Seller Center.') {
+                return $this->wait($run, $state, 'TikTok sedang meninjau perubahan varian. Tunggu persetujuan di Seller Center, lalu pilih Periksa Status. Penghapusan tidak dikirim ulang.');
+            }
+            return $this->wait($run, $state, 'Hasil marketplace belum dapat diverifikasi.');
+        } catch (RuntimeException) {
             return $this->wait($run, $state, 'Hasil marketplace belum dapat diverifikasi.');
         }
         return $this->verified($run, $state, $pin, 'verified');
