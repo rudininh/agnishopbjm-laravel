@@ -26,6 +26,12 @@ final class MobileVariantDeletionController extends Controller
 
     public function prepare(string $runId): JsonResponse
     {
+        $this->refreshTokens();
+        return response()->json(['data' => $this->runs->prepare($runId)]);
+    }
+
+    private function refreshTokens(): void
+    {
         try {
             $refresh = $this->tokens->refreshDueTokens();
         } catch (\Throwable) {
@@ -42,7 +48,6 @@ final class MobileVariantDeletionController extends Controller
                 abort(422, "Penyegaran token {$name} gagal. Periksa koneksi akun marketplace.");
             }
         }
-        return response()->json(['data' => $this->runs->prepare($runId)]);
     }
 
     public function confirm(Request $request, string $runId): JsonResponse
@@ -54,6 +59,7 @@ final class MobileVariantDeletionController extends Controller
 
     public function step(string $runId): JsonResponse
     {
+        $this->refreshTokens();
         return response()->json(['data' => $this->runs->step($runId)]);
     }
 
