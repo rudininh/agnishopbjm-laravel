@@ -414,6 +414,66 @@ class MobileVariantShopeeGateway
         return true;
     }
 
+    // delete_model can leave the option (and its image) in Seller Centre.
+    // A recorded update is read back only, including after a lost response.
+    public function cleanupDeletedOptions(array $pin, ?array $receipt, Closure $record): bool
+    {
+        $account = $pin['account_key'];
+        $this->channel($account);
+        $id = $this->id($pin['product_id']);
+        $shop = $this->id($pin['shop_id']);
+        $read = $this->transport->prepareShopeeVariantRead($account, $shop);
+        $identity = new MobileVariantDeletionIdentity();
+        $load = function () use ($read, $id, $identity, $pin) {
+            $product = $this->product($read, $id);
+            $this->need($product['models'] !== [] && !isset($product['models'][$pin['variant_id']])
+                && !in_array($pin['target']['seller_sku'], array_column($product['variants'], 'seller_sku'), true)
+                && $identity->fingerprint(array_values($product['variants'])) === $pin['survivor_fingerprint'],
+                'Model Shopee berubah setelah penghapusan.');
+            return $product;
+        };
+        $product = $load();
+        if ($receipt === null) {
+            $models = $product['models'];
+            $this->need($identity->fingerprint(array_values($models)) === $pin['contract']
+                && $pin['target']['id'] === $pin['variant_id'], 'Data model Shopee berubah.');
+            $standard = $product['tier_key'] === 'standardise_tier_variation';
+            $list = $standard ? 'variation_option_list' : 'option_list';
+            $tiers = $product['tiers'];
+            $values = $pin['target']['variation_values'];
+            $this->need(count($tiers) === count($values), 'Tingkat variasi Shopee berubah.');
+            foreach ($tiers as $i => $tier) {
+                $this->need($this->tierName($tier, $standard) === $values[$i]['name'], 'Nama variasi Shopee berubah.');
+                foreach ($tier[$list] as $index => $option) {
+                    if ($this->optionName($option, $standard) !== $values[$i]['value']) continue;
+                    foreach ($models as $model) {
+                        if ($model['tier_index'][$i] === $index) continue 3;
+                    }
+                    array_splice($tiers[$i][$list], $index, 1);
+                    foreach ($models as $key => $model) {
+                        if ($model['tier_index'][$i] > $index) $models[$key]['tier_index'][$i]--;
+                    }
+                    break;
+                }
+            }
+            if ($tiers === $product['tiers']) return true;
+            $body = ['item_id' => (int) $id, $product['tier_key'] => $tiers,
+                'model_list' => array_map(fn ($m) => ['model_id' => (int) $m['model_id'], 'tier_index' => $m['tier_index']], array_values($models))];
+            $send = $this->transport->prepareShopeeVariantMutation($account, $shop, '/api/v2/product/update_tier_variation');
+            $receipt = ['body' => $body, 'contract' => $identity->fingerprint(array_values($models))];
+            $record($receipt);
+            try {
+                $send($body);
+            } catch (\RuntimeException) {
+                // Shopee can apply the tier update without returning a response object.
+                // Only the subsequent product read can establish success.
+            }
+            $product = $load();
+        }
+        return $identity->fingerprint(array_values($product['models'])) === $receipt['contract']
+            && $this->matchesTierMutation($product, $receipt['body']);
+    }
+
     public function verify(string $accountKey, array $plan): array
     {
         $this->channel($accountKey);
