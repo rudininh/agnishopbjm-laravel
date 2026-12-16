@@ -649,6 +649,54 @@ class MobileVariantShopeeGatewayTest extends TestCase
         $this->assertSame(1, $this->attempts);
     }
 
+    public function test_deleted_option_cleanup_reindexes_only_unused_target_and_never_reposts(): void
+    {
+        $gateway = $this->gateway('standard');
+        $identity = new \App\Services\MobileVariantDeletionIdentity();
+        $models = [];
+        $this->changeReadback = function (&$tiers, &$rows) use (&$models) {
+            $options = &$tiers[0]['variation_option_list'];
+            $options = [['variation_option_name' => 'Other', 'variation_option_id' => 30], $options[0]];
+            if (!$this->attempts) array_splice($options, 1, 0, [['variation_option_name' => 'Gone', 'variation_option_id' => 0]]);
+            $rows[0]['tier_index'] = [$this->attempts ? 1 : 2];
+            $models = $rows;
+        };
+        $gateway->tierDefinitions('100');
+        $pin = ['account_key' => 'shopee-agnishopbjm', 'shop_id' => '11', 'product_id' => '100', 'variant_id' => '102',
+            'target' => ['id' => '102', 'seller_sku' => 'GONE', 'variation_values' => [['name' => 'Color', 'value' => 'Gone']]],
+            'contract' => $identity->fingerprint($models),
+            'survivor_fingerprint' => $identity->fingerprint([['id' => '101', 'seller_sku' => 'OLD',
+                'variation_values' => [['name' => 'Color', 'value' => 'Red']]]])];
+        $receipt = null;
+        $record = function ($data) use (&$receipt) {
+            $this->assertSame(0, $this->attempts);
+            $receipt = $data;
+        };
+        $this->assertTrue($gateway->cleanupDeletedOptions($pin, null, $record));
+        $this->assertNotNull($receipt);
+        $this->assertTrue($gateway->cleanupDeletedOptions($pin, $receipt, $record));
+        $this->assertSame(1, $this->attempts);
+        Http::assertSent(fn ($request) => $request->method() === 'POST'
+            && array_column($request['standardise_tier_variation'][0]['variation_option_list'], 'variation_option_name') === ['Other', 'Red']
+            && $request['model_list'] === [['model_id' => 101, 'tier_index' => [1]]]);
+    }
+
+    public function test_deleted_options_still_used_by_other_models_are_kept(): void
+    {
+        $gateway = $this->gateway('shared');
+        $identity = new \App\Services\MobileVariantDeletionIdentity();
+        $models = [];
+        $this->changeReadback = function (&$tiers, &$rows) use (&$models) { $models = $rows; };
+        $gateway->tierDefinitions('100');
+        $variants = array_map(fn ($row) => ['id' => (string) $row['model_id'], 'seller_sku' => $row['model_sku'],
+            'variation_values' => [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => $row['tier_index'][1] ? 'M' : 'S']]], $models);
+        $pin = ['account_key' => 'shopee-agnishopbjm', 'shop_id' => '11', 'product_id' => '100', 'variant_id' => '103',
+            'target' => ['id' => '103', 'seller_sku' => 'GONE', 'variation_values' => [['name' => 'Color', 'value' => 'Red'], ['name' => 'Size', 'value' => 'L']]],
+            'contract' => $identity->fingerprint($models), 'survivor_fingerprint' => $identity->fingerprint($variants)];
+        $this->assertTrue($gateway->cleanupDeletedOptions($pin, null, fn () => $this->fail('Shared option removed')));
+        $this->assertSame(0, $this->attempts);
+    }
+
     private function gateway(string $mode = 'normal'): MobileVariantShopeeGateway
     {
         $transport = $this->getMockBuilder(MarketplaceStockMirrorTransport::class)
