@@ -32,8 +32,9 @@ final class MobileVariantDeletionRunService
             || (string) (int) $variant !== $variant, 422, 'ID produk atau varian tidak valid.');
         $requestKey = strtolower($input['request_key']);
         $release = null;
+        $manualLock = null;
         try {
-            return DB::transaction(function () use ($product, $variant, $requestKey, &$release): array {
+            return DB::transaction(function () use ($input, $product, $variant, $requestKey, &$release, &$manualLock): array {
                 $replay = $this->runs()->where('request_key', $requestKey)->first();
                 if ($replay !== null) return $this->replay($replay, $product, $variant);
 
@@ -42,33 +43,70 @@ final class MobileVariantDeletionRunService
                 $replay = $this->runs()->where('request_key', $requestKey)->first();
                 if ($replay !== null) return $this->replay($replay, $product, $variant);
 
-                abort_if($guard->run_id !== null || $guard->delete_run_id !== null, 409, 'Proses varian produk masih aktif.');
+                abort_if($guard->delete_run_id !== null, 409, 'Penghapusan varian produk masih aktif.');
+                $state = [];
+                if ($guard->run_id !== null) {
+                    $lock = Cache::lock('mobile-variant-step:'.$guard->run_id, 900);
+                    abort_unless($lock->get(), 409, 'Proses varian produk masih berjalan. Coba lagi setelah selesai.');
+                    $manualLock = $lock;
+                    $manual = DB::table('mobile_variant_runs')->where('id', $guard->run_id)
+                        ->where('source_product_id', $product)->lockForUpdate()->first();
+                    abort_unless($manual && MobileVariantInterlock::canPauseForDeletion($manual, $this->state($manual)),
+                        409, 'Proses varian produk masih aktif.');
+                    $state['resume_manual_id'] = $manual->id;
+                }
                 $id = (string) Str::uuid();
                 $added = $this->runs()->insertOrIgnore([
                     'id' => $id, 'request_key' => $requestKey, 'source_product_id' => $product, 'source_variant_id' => $variant,
-                    'status' => 'draft', 'phase' => 'prepare', 'state' => '{}', 'created_at' => now(), 'updated_at' => now(),
+                    'status' => 'draft', 'phase' => 'prepare', 'state' => json_encode((object) $state, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now(),
                 ]);
                 if (! $added) {
                     $replay = $this->runs()->where('request_key', $requestKey)->firstOrFail();
                     return $this->replay($replay, $product, $variant);
                 }
-                DB::table('mobile_variant_guards')->where('source_product_id', $product)->update(['delete_run_id' => $id]);
+                DB::table('mobile_variant_guards')->where('source_product_id', $product)->update(['run_id' => null, 'delete_run_id' => $id]);
+                if (!empty($input['local_preview'])) {
+                    $run = $this->runs()->find($id);
+                    try {
+                        $owner = $this->owner($run);
+                        $sku = $owner['listings'][self::AGNI]['seller_sku'] ?? '';
+                        abort_unless(is_string($sku) && trim($sku) !== '' && $sku === ($input['seller_sku'] ?? null),
+                            409, 'SKU tidak sesuai dengan Stock Master. Muat ulang produk.');
+                        $this->assertStockSku($owner['stock'], $sku);
+                    } catch (DomainException $error) {
+                        abort(409, $error->getMessage());
+                    }
+                    $state['intent'] = [
+                        'seller_sku' => $sku, 'stock_master_id' => $owner['stock_master_id'],
+                        'variant_name' => $owner['stock']->variant_name, 'stock_qty' => (int) $owner['stock']->stock_qty,
+                        'listings' => $owner['listings'], 'revision' => bin2hex(random_bytes(32)),
+                    ];
+                    return $this->save($run, $state, 'ready', 'confirm');
+                }
                 return $this->stored($id);
             });
         } finally {
+            $manualLock?->release();
             if ($release !== null) $release();
         }
     }
 
-    public function prepare(string $runId): array
+    public function prepare(string $runId, bool $worker = false): array
     {
-        return $this->serialized($runId, function (object $run): array {
+        return $this->serialized($runId, function (object $run) use ($worker): array {
+            $state = $this->state($run);
+            abort_unless($worker === ($run->queued_at !== null) && (!isset($state['intent'])
+                || ($worker && isset($state['confirmed_at']))), 409, 'Pratinjau ini dikelola oleh antrean.');
             abort_unless(in_array($run->status, ['draft', 'ready'], true), 409, 'Pratinjau tidak tersedia pada tahap ini.');
             MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
             $lease = app(MarketplaceStockMirrorLease::class);
             try {
                 $lease->acquire();
                 $owner = $this->owner($run);
+                if ($worker && ($owner['stock_master_id'] !== $state['intent']['stock_master_id']
+                    || $owner['listings'] !== $state['intent']['listings'])) {
+                    return $this->block($run, [], 'Relasi varian berubah sejak konfirmasi. Periksa produk kembali.');
+                }
                 foreach ([self::AGNI, self::GITA, self::TIKTOK] as $account) {
                     $lease->renew();
                     $views[$account] = $this->gateway->snapshot($account, $run->source_product_id);
@@ -82,6 +120,9 @@ final class MobileVariantDeletionRunService
                     return $this->block($run, [], $error->getMessage());
                 }
                 $this->assertStockSku($owner['stock'], $plan['seller_sku']);
+                if ($worker && $plan['seller_sku'] !== $state['intent']['seller_sku']) {
+                    return $this->block($run, [], 'SKU varian berubah sejak konfirmasi. Periksa produk kembali.');
+                }
                 foreach ($plan['pins'] as $account => &$pin) {
                     if ($pin['status'] === 'present') {
                         $pin['contract'] = $this->gateway->contract($views[$account], $pin['variant_id']);
@@ -109,6 +150,9 @@ final class MobileVariantDeletionRunService
                         $this->assertDestinationReservations($run, $plan);
                         $this->assertCurrentOwner($run, $plan);
                         $this->runs()->where('id', $run->id)->update(['stock_master_id' => $plan['stock_master_id']]);
+                        if ($run->queued_at !== null) {
+                            return $this->save($run, ['plan' => $plan, 'results' => []], 'running', $plan['order'][0]);
+                        }
                         return $this->save($run, ['plan' => $plan, 'results' => []], 'ready', 'confirm');
                     });
                 } finally {
@@ -128,22 +172,31 @@ final class MobileVariantDeletionRunService
         });
     }
 
-    public function confirm(string $runId, string $revision): array
+    public function confirm(string $runId, string $revision, bool $enqueue = false): array
     {
-        return $this->serialized($runId, function (object $run) use ($revision): array {
+        return $this->serialized($runId, function (object $run) use ($revision, $enqueue): array {
             $state = $this->state($run);
-            abort_unless(($state['plan']['revision'] ?? null) === $revision, 409, 'Revisi pratinjau tidak sesuai.');
+            abort_unless(($state['intent']['revision'] ?? $state['plan']['revision'] ?? null) === $revision, 409, 'Revisi pratinjau tidak sesuai.');
             if (isset($state['confirmed_at'])) return $this->present($run);
             abort_unless($run->status === 'ready', 409, 'Pratinjau belum siap.');
             MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
             $state['confirmed_at'] = now()->toIso8601String();
+            if (isset($state['intent']) || $enqueue) {
+                return DB::transaction(function () use ($run, $state) {
+                    $this->runs()->where('id', $run->id)->update(['queued_at' => now()]);
+                    return isset($state['intent'])
+                        ? $this->save($run, $state, 'draft', 'prepare')
+                        : $this->save($run, $state, 'running', $state['plan']['order'][0]);
+                });
+            }
             return $this->save($run, $state, 'running', $state['plan']['order'][0]);
         });
     }
 
-    public function step(string $runId): array
+    public function step(string $runId, bool $worker = false): array
     {
-        return $this->serialized($runId, function (object $run): array {
+        return $this->serialized($runId, function (object $run) use ($worker): array {
+            abort_unless($worker === ($run->queued_at !== null), 409, 'Penghapusan ini dikelola oleh antrean.');
             if (in_array($run->status, self::TERMINAL, true)) return $this->present($run);
             abort_unless(in_array($run->status, ['running', 'reconciliation_required'], true), 409, 'Konfirmasi penghapusan diperlukan.');
             MobileVariantInterlock::assertDeletionOwner($run->source_product_id, $run->id);
@@ -167,7 +220,7 @@ final class MobileVariantDeletionRunService
     public function show(string $runId): array
     {
         $run = $this->runs()->where('id', $runId)->firstOrFail();
-        if (! $this->canReadAttempt($run)) return $this->present($run);
+        if ($run->queued_at !== null || ! $this->canReadAttempt($run)) return $this->present($run);
         return $this->serialized($runId, function (object $run): array {
             if (! $this->canReadAttempt($run)) return $this->present($run);
             $catalog = Cache::lock('stock-catalog-mutation', 900);
@@ -263,6 +316,15 @@ final class MobileVariantDeletionRunService
 
     private function readAttempt(object $run, array $state, array $pin, ?MarketplaceStockMirrorLease $lease = null): array
     {
+        $cleanup = $run->queued_at !== null && $pin['account_key'] !== self::TIKTOK;
+        if ($cleanup) {
+            $attempt = $this->attempts($run)->where('account_key', $pin['account_key'])->firstOrFail();
+            $receipt = json_decode($attempt->result ?? '{}', true, flags: JSON_THROW_ON_ERROR)['option_cleanup'] ?? null;
+            if ($receipt !== null) {
+                // Removing an option can shift surviving tier indexes. Verify the recorded new layout.
+                return $this->finishShopeeOptions($run, $state, $pin, $attempt, $receipt, $lease);
+            }
+        }
         try {
             $fresh = $this->gateway->readback($run->source_product_id, $pin);
             if (! $this->sameProduct($pin, $fresh)
@@ -282,6 +344,32 @@ final class MobileVariantDeletionRunService
         } catch (RuntimeException) {
             return $this->wait($run, $state, 'Hasil marketplace belum dapat diverifikasi.');
         }
+        if ($cleanup) return $this->finishShopeeOptions($run, $state, $pin, $attempt, null, $lease);
+        return $this->verified($run, $state, $pin, 'verified');
+    }
+
+    private function finishShopeeOptions(object $run, array $state, array $pin, object $attempt, ?array $receipt,
+        ?MarketplaceStockMirrorLease $lease): array
+    {
+        $verified = false;
+        try {
+            $verified = app(MobileVariantShopeeGateway::class)->cleanupDeletedOptions($pin, $receipt,
+                function (array $update) use ($run, $state, $attempt, $lease) {
+                    if (!$lease || DB::transactionLevel() !== 0) throw new RuntimeException('Worker tidak tersedia.');
+                    $lease->renew();
+                    $this->assertCurrentOwner($run, $state['plan']);
+                    $this->assertDestinationReservations($run, $state['plan']);
+                    $claimed = $this->attempts($run)->where('id', $attempt->id)->whereNull('result')
+                        ->whereNull('outcome')->update([
+                            'result' => json_encode(['option_cleanup' => $update], JSON_THROW_ON_ERROR),
+                            'updated_at' => now(),
+                        ]);
+                    if ($claimed !== 1) throw new RuntimeException('Pembaruan opsi sudah tercatat.');
+                });
+        } catch (DomainException|RuntimeException) {
+            // Keep the deletion marker. The worker must never submit delete_model again.
+        }
+        if (!$verified) return $this->wait($run, $state, 'Model terhapus. Opsi variasi Shopee belum terverifikasi.');
         return $this->verified($run, $state, $pin, 'verified');
     }
 
@@ -356,6 +444,7 @@ final class MobileVariantDeletionRunService
                 'seller_sku' => $listing->seller_sku, 'is_active' => (bool) $listing->active,
             ];
         }
+        ksort($listings);
         return ['stock_master_id' => $id, 'stock' => $stock, 'listings' => $listings];
     }
 
@@ -426,6 +515,8 @@ final class MobileVariantDeletionRunService
 
     private function save(object $run, array $state, string $status, string $phase): array
     {
+        // A new preview replaces the plan but must retain the suspended draft.
+        $state += array_intersect_key($this->state($run), array_flip(['resume_manual_id', 'intent', 'confirmed_at']));
         $this->runs()->where('id', $run->id)->update([
             'state' => json_encode($state, JSON_THROW_ON_ERROR), 'status' => $status, 'phase' => $phase, 'updated_at' => now(),
         ]);
@@ -435,7 +526,9 @@ final class MobileVariantDeletionRunService
     private function release(object $run): void
     {
         DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)
-            ->where('delete_run_id', $run->id)->update(['delete_run_id' => null]);
+            ->where('delete_run_id', $run->id)->update([
+                'delete_run_id' => null, 'run_id' => $this->state($run)['resume_manual_id'] ?? null,
+            ]);
     }
 
     private function serialized(string $id, callable $operation, ?callable $fallback = null): array
@@ -458,11 +551,40 @@ final class MobileVariantDeletionRunService
         return $this->present($run);
     }
 
-    private function present(object $run): array
+    public function queue(): array
+    {
+        $recent = $this->runs()->whereNotNull('queued_at')->orderByDesc('queued_at')->limit(30)->select('id');
+        $runs = $this->runs()->whereNotNull('queued_at')
+            ->where(fn ($q) => $q->whereNotIn('status', self::TERMINAL)
+                ->orWhereIn('id', DB::query()->fromSub($recent, 'recent')))
+            ->orderByDesc('queued_at')->get();
+        $attempts = DB::table('mobile_variant_deletion_attempts')->whereIn('run_id', $runs->pluck('id'))->get()->groupBy('run_id');
+        return $runs->map(function ($run) use ($attempts) {
+            $view = $this->present($run, $attempts->get($run->id, collect())->keyBy('account_key'));
+            if ($run->status === 'draft' && !$run->checked_at) $view['status'] = 'queued';
+            return $view + [
+                'operation' => 'delete', 'run_id' => $run->id, 'required_fields' => [],
+                'queue_notice' => match ($run->status) {
+                    'cancelled' => 'Penghapusan dibatalkan sebelum dikirim.',
+                    'blocked' => $view['message'] ?? 'Penghapusan terhenti. Periksa data varian.',
+                    'completed' => 'Varian sudah tidak ada di ketiga toko. Stock Master tetap tersimpan.',
+                    default => $run->queue_notice ?? match ($run->status) {
+                    'draft' => $run->checked_at ? 'Server memeriksa katalog tiga toko. Jika terputus, pemeriksaan akan diulang.' : 'Menunggu pemeriksaan katalog oleh server.',
+                    'running' => 'Menghapus dan memverifikasi varian di setiap toko.',
+                    'reconciliation_required' => $view['message'] === 'Model terhapus. Opsi variasi Shopee belum terverifikasi.'
+                        ? $view['message'] : 'Server akan memeriksa hasil marketplace tanpa mengirim ulang penghapusan.',
+                    default => null,
+                    },
+                },
+            ];
+        })->all();
+    }
+
+    private function present(object $run, ?\Illuminate\Support\Collection $attempts = null): array
     {
         $state = $this->state($run);
-        $plan = $state['plan'] ?? [];
-        $attempts = $this->attempts($run)->get()->keyBy('account_key');
+        $plan = $state['plan'] ?? $state['intent'] ?? [];
+        $attempts ??= $this->attempts($run)->get()->keyBy('account_key');
         $accounts = [];
         foreach ([self::GITA, self::TIKTOK, self::AGNI] as $account) {
             $pin = $plan['pins'][$account] ?? [];
@@ -475,6 +597,7 @@ final class MobileVariantDeletionRunService
         }
         return [
             'id' => $run->id, 'source_product_id' => $run->source_product_id, 'source_variant_id' => $run->source_variant_id,
+            'queued_by_server' => $run->queued_at !== null, 'queued_at' => $run->queued_at,
             'status' => $run->status, 'phase' => $run->phase, 'revision' => $plan['revision'] ?? null,
             'seller_sku' => $plan['seller_sku'] ?? null, 'variant_name' => $plan['variant_name'] ?? null,
             'stock_qty' => $plan['stock_qty'] ?? null, 'accounts' => $accounts, 'message' => $state['message'] ?? null,
