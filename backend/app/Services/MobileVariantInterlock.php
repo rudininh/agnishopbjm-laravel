@@ -20,6 +20,18 @@ class MobileVariantInterlock
         return DB::table('mobile_variant_guards')->where('source_product_id', $id)->lockForUpdate()->firstOrFail();
     }
 
+    public static function canPauseForDeletion(object $run, array $state): bool
+    {
+        return $run->operation === 'add' && $run->phase === 'prepare'
+            && in_array($run->status, ['draft', 'running'], true)
+            && !isset($run->stock_master_id) && !isset($run->source_variant_id)
+            && empty($state['queued_by_server']) && !isset($state['plan'])
+            && !DB::table('mobile_variant_attempts')->where('run_id', $run->id)->exists()
+            && !DB::table('mobile_variant_queue')->where('run_id', $run->id)->exists()
+            && !DB::table('mobile_variant_runs')->where('source_product_id', $run->source_product_id)
+                ->where('status', 'queued')->exists();
+    }
+
     public static function assertLegacyStartAvailable(string $source): void
     {
         $guard = self::lockSource($source);

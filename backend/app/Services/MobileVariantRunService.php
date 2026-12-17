@@ -25,12 +25,12 @@ class MobileVariantRunService
 
     public function __construct(private MobileVariantInput $input, private MobileVariantImages $images) {}
 
-    public function start(array $input): array
+    public function start(array $input, bool $enqueue = false): array
     {
         $input = $this->input->normalize($input);
         $requestKey = $input['request_key'];
         $productId = $input['source_product_id'];
-        $hash = hash('sha256', json_encode($input, JSON_THROW_ON_ERROR));
+        $hash = hash('sha256', ($enqueue ? 'queue:' : '').json_encode($input, JSON_THROW_ON_ERROR));
 
         if ($existing = $this->findRequest($requestKey)) {
             return $this->replay($existing, $hash);
@@ -39,14 +39,14 @@ class MobileVariantRunService
         // Concurrent starts share admission. The durable source row serializes their request replay.
         $releaseAdmission = null;
         try {
-            return DB::transaction(function () use ($input, $requestKey, $productId, $hash, &$releaseAdmission): array {
+            return DB::transaction(function () use ($input, $requestKey, $productId, $hash, $enqueue, &$releaseAdmission): array {
                 $lockedGuard = MobileVariantInterlock::lockSource($productId);
 
                 if ($existing = $this->findRequest($requestKey)) {
                     return $this->replay($existing, $hash);
                 }
 
-                abort_if($lockedGuard->run_id !== null || $lockedGuard->delete_run_id !== null, 409, 'Produk ini masih memiliki proses varian aktif.');
+                abort_if((! $enqueue && $lockedGuard->run_id !== null) || $lockedGuard->delete_run_id !== null, 409, 'Produk ini masih memiliki proses varian aktif.');
                 $releaseAdmission = MobileVariantInterlock::claimSources([$productId], shared: true);
                 try {
                     StockHubTiktokVariantInterlock::assertAdditionAvailable($productId);
@@ -65,14 +65,20 @@ class MobileVariantRunService
                     'source_product_id' => $productId,
                     'source_variant_id' => $input['source_variant_id'] ?? null,
                     'operation' => $input['operation'],
-                    'status' => 'draft',
-                    'phase' => 'prepare',
-                    'state' => json_encode(['input' => $input, 'account_keys' => self::ACCOUNT_KEYS], JSON_THROW_ON_ERROR),
+                    'status' => $enqueue ? 'queued' : 'draft',
+                    'phase' => $enqueue ? 'queued' : 'prepare',
+                    'state' => json_encode(['input' => $input, 'account_keys' => self::ACCOUNT_KEYS,
+                        ...($enqueue ? ['queued_by_server' => true] : [])], JSON_THROW_ON_ERROR),
                     'created_at' => $timestamp,
                     'updated_at' => $timestamp,
                 ];
                 DB::table('mobile_variant_runs')->insert($row);
-                DB::table('mobile_variant_guards')->where('source_product_id', $productId)->update(['run_id' => $runId]);
+                if ($enqueue) {
+                    DB::table('mobile_variant_queue')->insert(['run_id' => $runId]);
+                }
+                if ($lockedGuard->run_id === null) {
+                    DB::table('mobile_variant_guards')->where('source_product_id', $productId)->update(['run_id' => $runId]);
+                }
 
                 return $this->snapshot((object) $row);
             }, 3);
@@ -87,6 +93,126 @@ class MobileVariantRunService
                 $releaseAdmission();
             }
         }
+    }
+
+    // Only an unsent manual add blocked before stock recording may lend its guard.
+    public function yieldManualSkuCorrections(): void
+    {
+        $products = DB::table('mobile_variant_guards as g')
+            ->join('mobile_variant_runs as m', 'm.id', '=', 'g.run_id')
+            ->whereNull('g.delete_run_id')->where('m.status', 'blocked')->whereNull('m.stock_master_id')
+            ->whereExists(fn ($q) => $q->selectRaw('1')->from('mobile_variant_runs as r')
+                ->whereColumn('r.source_product_id', 'g.source_product_id')->where('r.status', 'queued'))
+            ->pluck('g.source_product_id');
+
+        foreach ($products as $product) {
+            DB::transaction(function () use ($product) {
+                $guard = MobileVariantInterlock::lockSource($product);
+                if ($guard->delete_run_id || ! $guard->run_id) return;
+                $manual = DB::table('mobile_variant_runs')->where('id', $guard->run_id)
+                    ->where('source_product_id', $product)->where('operation', 'add')
+                    ->where('status', 'blocked')->where('phase', 'blocked')->whereNull('stock_master_id')
+                    ->lockForUpdate()->first();
+                if (! $manual) return;
+                $old = json_decode($manual->state, true, flags: JSON_THROW_ON_ERROR);
+                if (! $this->unsentManualCorrection($manual->id, $old)) return;
+
+                $next = DB::table('mobile_variant_runs as r')
+                    ->join('mobile_variant_queue as q', 'q.run_id', '=', 'r.id')
+                    ->where('r.source_product_id', $product)->where('r.status', 'queued')
+                    ->orderBy('q.id')->lockForUpdate()->first(['r.id', 'r.state']);
+                if (! $next) return;
+                $state = json_decode($next->state, true, flags: JSON_THROW_ON_ERROR);
+                if (empty($state['queued_by_server']) || $state['input']['seller_sku'] === $old['input']['seller_sku']
+                    || $state['input']['variation_values'] === $old['input']['variation_values']) return;
+                $state['resume_manual_id'] = $manual->id;
+                DB::table('mobile_variant_runs')->where('id', $next->id)
+                    ->update(['state' => json_encode($state, JSON_THROW_ON_ERROR)]);
+                DB::table('mobile_variant_guards')->where('source_product_id', $product)->update(['run_id' => $next->id]);
+            }, 3);
+        }
+    }
+
+    // The finishing transaction hands off ownership without a gap for competing writes.
+    private function releaseSource(stdClass $run): void
+    {
+        $guard = MobileVariantInterlock::lockSource($run->source_product_id);
+        if ($guard->run_id !== $run->id) return;
+        $resume = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR)['resume_manual_id'] ?? null;
+        if ($resume && ! $this->manualStillWaiting($run, $resume)) $resume = null;
+        $next = $resume ?? DB::table('mobile_variant_runs as r')
+            ->join('mobile_variant_queue as q', 'q.run_id', '=', 'r.id')
+            ->where('r.source_product_id', $run->source_product_id)->where('r.status', 'queued')
+            ->orderBy('q.id')->lockForUpdate()->value('q.run_id');
+        DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => $next]);
+    }
+
+    public function queuedRequest(string $key): ?array
+    {
+        $run = $this->findRequest(strtolower($key));
+        if (! $run || empty(json_decode($run->state, true)['queued_by_server'])) return null;
+        return $this->snapshot($run);
+    }
+
+    public function queue(): array
+    {
+        // Keep all outstanding work and a bounded history. Avoid a query per run on mobile polls.
+        $recent = DB::table('mobile_variant_queue')->orderByDesc('id')->limit(30)->select('id');
+        return DB::table('mobile_variant_queue as q')
+            ->join('mobile_variant_runs as r', 'r.id', '=', 'q.run_id')
+            ->leftJoin('mobile_variant_guards as g', 'g.run_id', '=', 'r.id')
+            ->where(fn ($query) => $query->whereNotNull('g.run_id')->orWhere('r.status', 'queued')
+                ->orWhereIn('q.id', DB::query()->fromSub($recent, 'recent')))
+            ->select(['r.*', 'q.notice', 'g.run_id as owner_id'])
+            ->selectSub(DB::table('mobile_variant_attempts as a')->select('a.result')
+                ->whereColumn('a.run_id', 'r.id')->where('a.account_key', self::ACCOUNT_KEYS[0])
+                ->where('a.mutation_kind', 'add_model')->orderByDesc('a.sequence')->limit(1), 'model_result')
+            ->orderByDesc('q.id')->get()
+            ->map(function ($row) {
+                $state = json_decode($row->state, true, flags: JSON_THROW_ON_ERROR);
+                $field = $state['correction']['field'] ?? null;
+                $accounts = $this->publicAccounts($state);
+                if ($row->status === 'running') {
+                    $active = match (explode('_', $row->phase)[0]) {
+                        'stock', 'agni' => self::ACCOUNT_KEYS[0],
+                        'gita' => self::ACCOUNT_KEYS[1],
+                        'tiktok' => self::ACCOUNT_KEYS[2],
+                        default => null,
+                    };
+                    if ($active && isset($accounts[$active])) $accounts[$active]['status'] ??= 'running';
+                }
+                return $this->queueInfo($row, $state) + [
+                    'run_id' => $row->id, 'source_product_id' => $row->source_product_id,
+                    'source_variant_id' => $row->source_variant_id, 'operation' => $row->operation,
+                    'status' => $row->status, 'phase' => $row->phase, 'queue_notice' => $row->notice ?? match (true) {
+                        $row->status === 'queued' && ! $row->owner_id => 'Menunggu proses sebelumnya pada produk ini. Periksa juga draf manual pada detail produk.',
+                        $row->phase === 'prepare' => 'Memeriksa katalog tiga toko. Belum ada perubahan yang dikirim.',
+                        $row->phase === 'stock_recording' => 'Memeriksa data varian dan stok awal.',
+                        $row->phase === 'agni_submitting' => 'Menyiapkan foto Shopee Agni.',
+                        $row->phase === 'agni_planning' && isset($state['agni_image_id']) => 'Foto Shopee Agni sudah diunggah. Menyiapkan perubahan varian.',
+                        $row->phase === 'agni_planning' => 'Menyiapkan perubahan varian Shopee Agni.',
+                        $row->phase === 'gita_preparing' => 'Memeriksa katalog Shopee Gita.',
+                        $row->phase === 'tiktok_preparing' => 'Memeriksa katalog TikTok.',
+                        $row->status === 'running' && str_ends_with($row->phase, '_mutating') => 'Mengirim perubahan atau memeriksa hasil di toko.',
+                        $row->status === 'blocked' && str_contains(json_decode($row->model_result ?? '{}', true)['reason'] ?? '', 'product.error_price_ratio,')
+                            => 'Shopee menolak perbandingan harga antarvarian. Buka detail untuk mengoreksi harga.',
+                        $row->status === 'blocked' && in_array($state['plan']['source']['reason'] ?? null,
+                            ['Snapshot akun tidak lengkap.', MobileVariantScanBudget::EXHAUSTED], true)
+                            => 'Katalog Agni belum terbaca lengkap. Buka detail untuk memeriksa ulang.',
+                        default => null,
+                    },
+                    'accounts' => $accounts ?: (object) [],
+                    'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field ? [$field] : []),
+                ];
+            })->all();
+    }
+
+    private function queueInfo(stdClass $run, array $state): array
+    {
+        if (empty($state['queued_by_server'])) return [];
+        return ['queued_by_server' => true, 'queued_at' => $run->created_at,
+            'seller_sku' => $state['input']['seller_sku'],
+            'variant_name' => implode(' / ', array_column($state['input']['variation_values'], 'value'))];
     }
 
     public function show(string $runId): array
@@ -118,10 +244,12 @@ class MobileVariantRunService
         try {
             return DB::transaction(function () use ($runId, $original, &$releaseAdmission) {
                 $guard = MobileVariantInterlock::lockSource($original->source_product_id);
-                abort_unless($guard->run_id === null, 409, 'Produk ini memiliki proses varian lain.');
+                abort_if($guard->delete_run_id !== null, 409, 'Produk ini sedang dalam proses hapus varian.');
                 $releaseAdmission = MobileVariantInterlock::claimSources([$original->source_product_id], shared: true);
                 $run = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->firstOrFail();
                 $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                abort_unless($guard->run_id === null || ($guard->run_id === ($state['resume_manual_id'] ?? null)
+                    && $this->canRetrySourcePreparation($run, $state)), 409, 'Produk ini memiliki proses varian lain.');
                 abort_unless($run->source_product_id === $original->source_product_id
                     && ($this->canRetrySourcePreparation($run, $state) || $this->canRetryAgni($run, $state)
                         || $this->busyAgniTierRetrySequence($run, $state) !== null),
@@ -198,6 +326,21 @@ class MobileVariantRunService
             && DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') === null;
     }
 
+    private function manualStillWaiting(stdClass $run, string $id): bool
+    {
+        $manual = DB::table('mobile_variant_runs')->where('id', $id)->where('source_product_id', $run->source_product_id)
+            ->where('operation', 'add')->where('status', 'blocked')->where('phase', 'blocked')->whereNull('stock_master_id')->first();
+        if (! $manual) return false;
+        return $this->unsentManualCorrection($id, json_decode($manual->state, true, flags: JSON_THROW_ON_ERROR));
+    }
+
+    private function unsentManualCorrection(string $id, array $old): bool
+    {
+        return empty($old['queued_by_server']) && ($old['correction']['field'] ?? null) === 'seller_sku'
+            && ($old['correction']['resume'] ?? null) === 'prepare'
+            && ! DB::table('mobile_variant_attempts')->where('run_id', $id)->exists();
+    }
+
     private function canRetrySourcePreparation(stdClass $run, array $state): bool
     {
         if ($run->operation !== 'add' || $run->phase !== 'blocked' || $run->status !== 'blocked'
@@ -208,8 +351,8 @@ class MobileVariantRunService
                 ['Snapshot akun tidak lengkap.', MobileVariantScanBudget::EXHAUSTED], true)
             || DB::table('mobile_variant_attempts')->where('run_id', $run->id)->exists()) return false;
 
-        return DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)
-            ->value('run_id') === null;
+        $owner = DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id');
+        return $owner === null || ($owner === ($state['resume_manual_id'] ?? null) && $this->manualStillWaiting($run, $owner));
     }
 
     private function busyAgniTierRetrySequence(stdClass $run, array $state): ?int
@@ -279,7 +422,7 @@ class MobileVariantRunService
                 $run = DB::table('mobile_variant_runs')->where('id', $runId)->lockForUpdate()->firstOrFail();
                 $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
                 $active = $run->phase !== 'blocked';
-                abort_unless($guard->run_id === ($active ? $runId : null)
+                abort_unless($guard->delete_run_id === null && $this->repairOwnerMatches($run, $state, $active, $guard->run_id)
                     && $run->source_product_id === $original->source_product_id,
                     409, 'Produk ini memiliki proses varian lain.');
                 $sequence = $this->agniModelRepairSequence($run, $state, $active);
@@ -297,7 +440,7 @@ class MobileVariantRunService
                 $state['input'] = $this->input->normalize($draft);
                 $state['agni_repair_sequence'] = $sequence;
                 $state['agni_repair_payload_hash'] = $payloadHash;
-                if ($active) $state['agni_amendment_confirmed'] = true;
+                if ($active || ! empty($state['queued_by_server'])) $state['agni_amendment_confirmed'] = true;
                 $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] = 'running';
                 unset($state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason'],
                     $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason_code'], $state['message']);
@@ -311,6 +454,13 @@ class MobileVariantRunService
             if ($releaseAdmission !== null) $releaseAdmission();
             $stepLock->release();
         }
+    }
+
+    private function repairOwnerMatches(stdClass $run, array $state, bool $active, ?string $owner): bool
+    {
+        if ($active) return $owner === $run->id;
+        return $owner === null || (! empty($state['queued_by_server']) && $owner === ($state['resume_manual_id'] ?? null)
+            && $this->manualStillWaiting($run, $owner));
     }
 
     private function agniModelRepairSequence(stdClass $run, array $state, bool $active = false): ?int
@@ -339,7 +489,8 @@ class MobileVariantRunService
             || ($plan['shop_id'] ?? null) !== ($pin['shop_id'] ?? null)
             || (($plan['image_id'] ?? null) !== null
                 && (! is_string($state['agni_image_id'] ?? null) || $state['agni_image_id'] === ''))
-            || DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id') !== ($active ? $run->id : null)
+            || ! $this->repairOwnerMatches($run, $state, $active,
+                DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->value('run_id'))
             || DB::table('marketplace_listings')->where('stock_master_id', $run->stock_master_id)->exists()) {
             return null;
         }
@@ -380,6 +531,51 @@ class MobileVariantRunService
         'sku_measurements' => 'tiktok_preparing',
         'images.agni' => 'agni_submitting', 'images.gita' => 'gita_preparing', 'images.tiktok' => 'tiktok_preparing',
     ];
+
+    // Operator recovery for a queued run which stopped before either destination was touched.
+    public function resumeUnsentTargets(string $runId): bool
+    {
+        $original = DB::table('mobile_variant_runs')->where('id', $runId)->firstOrFail();
+        $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
+        if (! $claim->get()) return false;
+        $release = null;
+        try {
+            return DB::transaction(function () use ($original, $runId, $claim, &$release) {
+                $guard = MobileVariantInterlock::lockSource($original->source_product_id);
+                $query = DB::table('mobile_variant_runs')->where('id', $runId);
+                $run = $query->lockForUpdate()->firstOrFail();
+                $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                if ($run->phase !== 'completed' || $run->status !== 'partial' || empty($state['queued_by_server'])
+                    || $guard->delete_run_id !== null || ! $this->repairOwnerMatches($run, $state, false, $guard->run_id)
+                    || ! DB::table('mobile_variant_queue')->where('run_id', $runId)->exists()
+                    || DB::table('mobile_variant_attempts')->where('run_id', $runId)
+                        ->whereIn('account_key', [self::ACCOUNT_KEYS[1], self::ACCOUNT_KEYS[2]])->exists()
+                    || DB::table('marketplace_listings')->where('stock_master_id', $run->stock_master_id)
+                        ->whereIn('account_key', [self::ACCOUNT_KEYS[1], self::ACCOUNT_KEYS[2]])->exists()) return false;
+                foreach (['gita' => self::ACCOUNT_KEYS[1], 'tiktok' => self::ACCOUNT_KEYS[2]] as $channel => $account) {
+                    $target = $state['plan']['accounts'][$account] ?? [];
+                    if (($target['status'] ?? null) !== 'blocked' || ($target['action'] ?? null) !== 'blocked'
+                        || ($target['reason'] ?? null) !== 'Snapshot akun tidak lengkap.'
+                        || isset($state[$channel.'_image_attempted_at']) || isset($state[$channel.'_image_id'])
+                        || isset($state[$channel.'_plan'])) return false;
+                    unset($state['plan']['accounts'][$account]['status'], $state['plan']['accounts'][$account]['message']);
+                }
+                $release = MobileVariantInterlock::claimSources([$run->source_product_id], shared: true);
+                StockHubTiktokVariantInterlock::assertAdditionAvailable($run->source_product_id);
+                StockHubTiktokVariantInterlock::assertRepairAvailable($run->source_product_id);
+                $this->assertLinkedSource($run, $state);
+                $this->assertStockUnchanged($this->lockedStockQuantity((int) $run->stock_master_id), $state['agni_stock_qty']);
+                if (! $claim->isOwnedByCurrentProcess()) return false;
+                DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)->update(['run_id' => $runId]);
+                $query->update(['phase' => 'gita_preparing', 'status' => 'running',
+                    'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+                return true;
+            });
+        } finally {
+            if ($release) $release();
+            $claim->release();
+        }
+    }
 
     public function retryGita(string $runId): array
     {
@@ -603,6 +799,12 @@ class MobileVariantRunService
         $lease = app(MarketplaceStockMirrorLease::class);
         $releaseTarget = null;
         try {
+            if ($current['phase'] === 'prepare' && !DB::table('mobile_variant_guards')
+                ->where('source_product_id', $current['source_product_id'])
+                ->where('run_id', $runId)->whereNull('delete_run_id')->exists()) {
+                throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException(
+                    'Draf dijeda. Selesaikan atau batalkan penghapusan terlebih dahulu.');
+            }
             try {
                 $lease->acquire();
             } catch (MarketplaceOperationBusy) {
@@ -689,7 +891,7 @@ class MobileVariantRunService
                         if ($field !== null && $locked->stock_master_id === null) {
                             $state['correction'] = ['field' => $field, 'resume' => 'prepare'];
                         } else {
-                            DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
+                            $this->releaseSource($run);
                         }
                     }
                     $query->update(['phase' => $phase, 'status' => $status,
@@ -732,6 +934,7 @@ class MobileVariantRunService
             $lease->renew();
             return $finish($state, 'submitted_unverified', $unknownImage);
         }
+        $readingCatalog = false;
         try {
             $this->assertLinkedSource($run, $state);
             abort_if(($target['action'] ?? 'blocked') === 'blocked' && ! $refreshIncomplete,
@@ -741,8 +944,10 @@ class MobileVariantRunService
             if (! $tiktok) {
                 $draft['verified_source']['variation_values'] = $state['agni_plan']['variation_values'] ?? $draft['variation_values'];
             }
+            $readingCatalog = true;
             $snapshot = $tiktok ? $gateway->snapshot($draft, $budget) : $gateway->snapshot($account, $draft, $budget);
             $budget->check();
+            $readingCatalog = false;
             // After Agni is linked, use its proven model to resolve the stock owner even for an original add.
             $identityDraft = array_replace($draft, ['operation' => 'edit', 'source_variant_id' => $source['variant_id']]);
             $identity = app(MobileVariantIdentity::class)->prepare($identityDraft, [
@@ -840,6 +1045,14 @@ class MobileVariantRunService
         } catch (DomainException|\RuntimeException|HttpClientException $e) {
             if ($e instanceof QueryException || $e instanceof MarketplaceOperationBusy) {
                 throw $e;
+            }
+            if ($readingCatalog && ! empty($state['queued_by_server'])
+                && (! ($e instanceof DomainException) || $e instanceof MobileVariantIncompleteRead)
+                && ($state['catalog_retries'][$channel] ?? 0) < 2) {
+                $state['catalog_retries'][$channel] = ($state['catalog_retries'][$channel] ?? 0) + 1;
+                $lease->renew();
+                return $this->saveTarget($run, $state, $claim, $run->phase)
+                    + ['step_notice' => "Pembacaan katalog {$label} terputus. Server akan memeriksa ulang."];
             }
             $state['plan']['accounts'][$account]['reason'] = $this->safeTargetSnapshotReason($account, $e)
                 ?? 'Snapshot akun tidak lengkap.';
@@ -1007,9 +1220,12 @@ class MobileVariantRunService
             $uncertain = DB::table('mobile_variant_attempts')->where('run_id', $run->id)
                 ->where(fn ($q) => $q->whereNull('outcome')->orWhereNotIn('outcome', ['verified', 'rejected']))->exists();
             if ($terminal && ! $uncertain) {
-                DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
+                $this->releaseSource($run);
                 $phase = 'completed';
-                $runStatus = in_array('blocked', array_column($accounts, 'status'), true) ? 'partial' : 'completed';
+                $statuses = array_column($accounts, 'status');
+                $partial = in_array('blocked', $statuses, true)
+                    || (! empty($state['queued_by_server']) && in_array('skipped', $statuses, true));
+                $runStatus = $partial ? 'partial' : 'completed';
             } else {
                 $phase = $retryPhase ?? 'awaiting_reconciliation';
                 $runStatus = $status === 'under_review' ? 'under_review' : 'submitted_unverified';
@@ -1214,7 +1430,7 @@ class MobileVariantRunService
                 $state['plan']['accounts'][$account]['status'] = 'blocked';
                 $state['plan']['accounts'][$account]['reason'] = $message;
                 $updates += ['phase' => 'blocked', 'status' => 'blocked'];
-                DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
+                $this->releaseSource($run);
             }
 
             $query->update($updates + ['state' => json_encode($state, JSON_THROW_ON_ERROR)]);
@@ -1407,7 +1623,7 @@ class MobileVariantRunService
                         $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] = 'blocked';
                         $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason_code'] = 'preflight_blocked';
                     }
-                    DB::table('mobile_variant_guards')->where('run_id', $run->id)->update(['run_id' => null]);
+                    $this->releaseSource($run);
                 }
             }
             $status = match ($message) {
@@ -1790,9 +2006,10 @@ class MobileVariantRunService
         };
         return [
             'run_id' => $run->id,
-            'status' => in_array($run->status, ['draft', 'running', 'blocked', 'partial', 'completed',
+            ...$this->queueInfo($run, $state),
+            'status' => in_array($run->status, ['queued', 'draft', 'running', 'blocked', 'partial', 'completed',
                 'under_review', 'submitted_unverified'], true) ? $run->status : 'blocked',
-            'phase' => in_array($run->phase, ['prepare', 'stock_recording', 'agni_submitting', 'agni_planning',
+            'phase' => in_array($run->phase, ['queued', 'prepare', 'stock_recording', 'agni_submitting', 'agni_planning',
                 'agni_mutating', 'gita_preparing', 'gita_planning', 'gita_mutating', 'tiktok_preparing', 'tiktok_planning',
                 'tiktok_mutating', 'awaiting_reconciliation', 'completed', 'blocked'], true) ? $run->phase : 'blocked',
             'source_product_id' => $run->source_product_id,
@@ -1802,6 +2019,7 @@ class MobileVariantRunService
             'can_retry_agni' => $canRetrySource || $canRetryBusyTier || $this->canRetryAgni($run, $state),
             'can_repair_agni' => $canRepairAgni,
             'can_amend_agni' => $canAmendAgni,
+            'can_pause_for_deletion' => MobileVariantInterlock::canPauseForDeletion($run, $state),
             'agni_amendment_submitted' => ($state['agni_amendment_confirmed'] ?? false) === true,
             'agni_repair' => $canRepairAgni || $canAmendAgni
                 ? ['price' => $state['input']['prices']['agni'], 'sku_weight' => $state['input']['sku_weight'] ?? null] : null,
@@ -1809,6 +2027,7 @@ class MobileVariantRunService
             'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field === null ? [] : [$field]),
             'accounts' => $accounts ?: (object) [],
             'message' => $message ?? match ($run->phase) {
+                'queued' => 'Varian tersimpan di server dan masuk antrean.',
                 'stock_recording' => 'Identitas varian telah diperiksa.',
                 'agni_submitting' => isset($state['agni_image_attempted_at']) ? self::AGNI_IMAGE_UNCONFIRMED : 'Stok varian siap.',
                 'agni_planning' => isset($state['agni_tier_retry_sequence'])
