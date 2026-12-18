@@ -20,6 +20,9 @@ class MobileVariantAutoAdvanceTest extends TestCase
         parent::setUp();
         config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:']);
         DB::purge('sqlite');
+        Schema::create('mobile_variant_queue', function (Blueprint $table) {
+            $table->uuid('run_id')->primary();
+        });
         Schema::create('mobile_variant_runs', function (Blueprint $table) {
             $table->uuid('id')->primary();
             $table->string('source_product_id');

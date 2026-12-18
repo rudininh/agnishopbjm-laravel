@@ -36,6 +36,7 @@ class MobileVariantTiktokRunTest extends TestCase
     private string $sourceSku = 'BLUE';
     private string $imageBytes = '';
     private int $uploads = 0;
+    private bool $failCatalogRead = false;
 
     protected function setUp(): void
     {
@@ -99,6 +100,10 @@ class MobileVariantTiktokRunTest extends TestCase
             return Http::response(['code' => 0, 'data' => ['products' => $this->absent ? [] : [['id' => '90']], 'next_page_token' => '']]);
         }
         if ($path === '/product/202309/products/90') {
+            if ($this->failCatalogRead) {
+                $this->failCatalogRead = false;
+                return Http::response([], 503);
+            }
             return Http::response(['code' => 0, 'data' => str_contains($r->url(), 'return_under_review_version') ? $this->review : $this->live]);
         }
         if (str_ends_with($path, '/images/upload')) {
@@ -127,7 +132,7 @@ class MobileVariantTiktokRunTest extends TestCase
         return json_decode(DB::table('mobile_variant_runs')->where('id', $this->id)->value('state'), true, flags: JSON_THROW_ON_ERROR);
     }
 
-    private function handoff(string $action = 'add', string $gita = 'verified', bool $image = false): void
+    private function handoff(string $action = 'add', string $gita = 'verified', bool $image = false, bool $enqueue = false): void
     {
         $this->absent = $action === 'skip';
         $editing = $action === 'edit';
@@ -144,7 +149,7 @@ class MobileVariantTiktokRunTest extends TestCase
             $this->imageBytes = file_get_contents($file->getRealPath());
             $draft['images']['tiktok'] = app(MobileVariantImages::class)->store($file, $draft['request_key'])['asset_id'];
         }
-        $this->id = app(MobileVariantRunService::class)->start($draft)['run_id'];
+        $this->id = app(MobileVariantRunService::class)->start($draft, $enqueue)['run_id'];
         $source = ['account_key' => self::AGNI, 'product_id' => '10', 'variant_id' => '102', 'shop_id' => '11',
             'action' => 'edit', 'status' => 'verified', 'seller_sku' => 'BLUE'];
         $target = ['account_key' => self::TIKTOK, 'shop_id' => '33', 'product_id' => $this->absent ? null : '90',
@@ -160,6 +165,52 @@ class MobileVariantTiktokRunTest extends TestCase
             'plan' => ['source' => $source, 'accounts' => [self::AGNI => $source, self::GITA => ['status' => $gita], self::TIKTOK => $target]]];
         DB::table('mobile_variant_runs')->where('id', $this->id)->update(['stock_master_id' => $this->stock, 'phase' => 'tiktok_preparing',
             'status' => 'running', 'state' => json_encode($state)]);
+    }
+
+    public function test_recover_only_unsent_destination_catalogs_without_repeating_agni(): void
+    {
+        $this->handoff(enqueue: true);
+        $state = $this->state();
+        $state['agni_stock_qty'] = 7;
+        foreach ([self::GITA, self::TIKTOK] as $account) {
+            $state['plan']['accounts'][$account] = ['action' => 'blocked', 'status' => 'blocked',
+                'reason' => 'Snapshot akun tidak lengkap.'];
+        }
+        DB::table('mobile_variant_guards')->where('run_id', $this->id)->update(['run_id' => null]);
+        $query = DB::table('mobile_variant_runs')->where('id', $this->id);
+        $query->update(['status' => 'partial', 'phase' => 'completed',
+            'state' => json_encode($state + ['tiktok_image_attempted_at' => 'attempted'])]);
+        $service = app(MobileVariantRunService::class);
+        $this->assertFalse($service->resumeUnsentTargets($this->id));
+        $query->update(['state' => json_encode($state)]);
+        $this->assertTrue($service->resumeUnsentTargets($this->id));
+        $this->assertFalse($service->resumeUnsentTargets($this->id));
+        $this->assertSame('gita_preparing', $service->show($this->id)['phase']);
+        $this->assertSame('verified', $this->state()['plan']['accounts'][self::AGNI]['status']);
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $this->id]);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
+    public function test_transient_catalog_get_does_not_abort_variant_or_repeat_write(): void
+    {
+        $this->handoff(enqueue: true);
+        $this->failCatalogRead = true;
+        $this->assertSame('tiktok_mutating', $this->step()['phase']);
+        $this->assertSame([], $this->sent);
+    }
+
+    public function test_queue_rechecks_interrupted_catalog_before_any_upload_with_bounded_attempts(): void
+    {
+        $this->handoff(enqueue: true);
+        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->times(3)
+            ->andThrow(new \RuntimeException('interrupted catalog'));
+        for ($i = 0; $i < 2; $i++) {
+            $result = $this->step();
+            $this->assertSame('tiktok_preparing', $result['phase']);
+            $this->assertStringContainsString('katalog', $result['step_notice']);
+        }
+        $this->assertSame('partial', $this->step()['status']);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
     }
 
     private function step(): array
@@ -219,6 +270,37 @@ class MobileVariantTiktokRunTest extends TestCase
         $this->assertDatabaseMissing('mobile_variant_guards', ['run_id' => $this->id]);
         $this->assertSame($result, $this->step());
         $this->assertSame(['GET'], array_values(array_unique(array_column($this->requests, 0))));
+    }
+
+    public function test_queue_worker_verifies_after_timeout_and_review_with_no_duplicate_write(): void
+    {
+        $this->handoff('edit', enqueue: true);
+        $this->mock(\App\Services\MarketplaceTokenRefreshService::class)
+            ->shouldReceive('refreshDueTokens')->andReturn(['items' => array_map(
+                fn ($key) => ['account_key' => $key, 'status' => 'ok'], MobileVariantRunService::ACCOUNT_KEYS)]);
+        $worker = app(\App\Services\MobileVariantAutoAdvanceService::class);
+        $this->timeout = true;
+        $worker->processQueue();
+        $this->assertCount(1, $this->sent);
+        $this->assertDatabaseHas('mobile_variant_runs', ['id' => $this->id, 'status' => 'submitted_unverified']);
+        $this->review['skus'] = $this->sent[0]['skus'];
+        $this->review['audit']['status'] = 'AUDITING';
+        $this->requests = [];
+        $worker->processQueue();
+        $this->assertDatabaseHas('mobile_variant_runs', ['id' => $this->id, 'status' => 'under_review']);
+        $this->review['audit']['status'] = 'APPROVED';
+        $this->live = $this->review;
+        $worker->processQueue();
+        $this->assertDatabaseHas('mobile_variant_runs', ['id' => $this->id, 'status' => 'completed']);
+        $this->assertSame(0, $worker->processQueue()['checked']);
+        $this->assertSame(['GET'], array_values(array_unique(array_column($this->requests, 0))));
+        $this->assertCount(1, $this->sent);
+    }
+
+    public function test_queue_does_not_report_all_done_when_a_marketplace_was_skipped(): void
+    {
+        $this->handoff('skip', enqueue: true);
+        $this->assertSame('partial', $this->step()['status']);
     }
 
     public function test_missing_parent_skips_and_releases_guard(): void
