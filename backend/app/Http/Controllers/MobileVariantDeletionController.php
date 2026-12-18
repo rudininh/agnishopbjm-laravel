@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\RefreshesMobileVariantTokens;
 use App\Services\MobileVariantDeletionRunService;
 use App\Services\MarketplaceTokenRefreshService;
 use Illuminate\Http\JsonResponse;
@@ -9,6 +10,8 @@ use Illuminate\Http\Request;
 
 final class MobileVariantDeletionController extends Controller
 {
+    use RefreshesMobileVariantTokens;
+
     public function __construct(
         private MobileVariantDeletionRunService $runs,
         private MarketplaceTokenRefreshService $tokens,
@@ -26,28 +29,8 @@ final class MobileVariantDeletionController extends Controller
 
     public function prepare(string $runId): JsonResponse
     {
-        $this->refreshTokens();
+        $this->refreshMobileVariantTokens();
         return response()->json(['data' => $this->runs->prepare($runId)]);
-    }
-
-    private function refreshTokens(): void
-    {
-        try {
-            $refresh = $this->tokens->refreshDueTokens();
-        } catch (\Throwable) {
-            abort(422, 'Penyegaran token marketplace gagal. Periksa koneksi akun marketplace.');
-        }
-        $accounts = [
-            'shopee-agnishopbjm' => 'Shopee AgniShopBJM',
-            'shopee-gitacollectionbjm' => 'Shopee GitaCollectionBJM',
-            'tiktok-agnishopbjm' => 'TikTok AgniShopBJM',
-        ];
-        $items = collect($refresh['items'] ?? [])->keyBy('account_key');
-        foreach ($accounts as $key => $name) {
-            if (($items->get($key)['status'] ?? null) !== 'ok') {
-                abort(422, "Penyegaran token {$name} gagal. Periksa koneksi akun marketplace.");
-            }
-        }
     }
 
     public function confirm(Request $request, string $runId): JsonResponse
@@ -59,7 +42,7 @@ final class MobileVariantDeletionController extends Controller
 
     public function step(string $runId): JsonResponse
     {
-        $this->refreshTokens();
+        $this->refreshMobileVariantTokens();
         return response()->json(['data' => $this->runs->step($runId)]);
     }
 

@@ -38,6 +38,13 @@ class MobileVariantRunApiTest extends TestCase
             $table->timestamps();
         });
         Http::preventStrayRequests();
+        $this->mock(\App\Services\MarketplaceTokenRefreshService::class)
+            ->shouldReceive('refreshDueTokens')->zeroOrMoreTimes()->andReturn([
+                'status' => 'ok', 'items' => array_map(
+                    static fn (string $key): array => ['account_key' => $key, 'status' => 'ok'],
+                    ['shopee-agnishopbjm', 'shopee-gitacollectionbjm', 'tiktok-agnishopbjm']
+                ),
+            ]);
     }
 
     private function input(): array

@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\RefreshesMobileVariantTokens;
+use App\Services\MarketplaceTokenRefreshService;
 use App\Services\MobileVariantImages;
 use App\Services\MobileVariantRunService;
 use App\Services\MobileVariantShopeeGateway;
@@ -12,7 +14,12 @@ use Illuminate\Validation\ValidationException;
 
 class MobileVariantController extends Controller
 {
-    public function __construct(private MobileVariantRunService $service) {}
+    use RefreshesMobileVariantTokens;
+
+    public function __construct(
+        private MobileVariantRunService $service,
+        private MarketplaceTokenRefreshService $tokens,
+    ) {}
 
     public function start(Request $request): JsonResponse
     {
@@ -59,6 +66,8 @@ class MobileVariantController extends Controller
     public function step(Request $request, string $runId): JsonResponse
     {
         abort_if($request->all() !== [], 422, 'Langkah varian tidak menerima parameter.');
+        $this->service->show($runId);
+        $this->refreshMobileVariantTokens();
         try {
             return response()->json(['data' => $this->service->step($runId)]);
         } catch (\Symfony\Component\HttpKernel\Exception\NotFoundHttpException $exception) {
@@ -94,6 +103,7 @@ class MobileVariantController extends Controller
 
     public function tiers(string $productId, MobileVariantShopeeGateway $gateway): JsonResponse
     {
+        $this->refreshMobileVariantTokens();
         return response()->json(['data' => $gateway->tierDefinitions($productId)]);
     }
 
