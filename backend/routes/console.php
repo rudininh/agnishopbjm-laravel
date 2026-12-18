@@ -19,6 +19,12 @@ Artisan::command('about:agnishop', function (): void {
     $this->info('AgniShop Banjarmasin API');
 });
 
+Artisan::command('mobile-variants:process-queue', function (): int {
+    $result = app(MobileVariantAutoAdvanceService::class)->processQueue();
+    $this->line(json_encode($result, JSON_THROW_ON_ERROR));
+    return $result['errors'] > 0 ? 1 : 0;
+});
+
 Artisan::command('mobile-variants:advance', function (): int {
     $result = app(MobileVariantAutoAdvanceService::class)->run();
     $this->line(sprintf('Varian: diperiksa=%d, maju=%d, menunggu=%d, gagal=%d.',
