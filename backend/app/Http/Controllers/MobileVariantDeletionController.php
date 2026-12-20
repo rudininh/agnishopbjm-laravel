@@ -23,6 +23,8 @@ final class MobileVariantDeletionController extends Controller
             'request_key' => ['required', 'uuid'],
             'source_product_id' => ['required', 'regex:/^[0-9]{1,19}$/D'],
             'source_variant_id' => ['required', 'regex:/^[0-9]{1,19}$/D'],
+            'local_preview' => ['sometimes', 'boolean'],
+            'seller_sku' => ['nullable', 'string', 'max:255'],
         ]);
         return response()->json(['data' => $this->runs->start($input)]);
     }
@@ -37,7 +39,7 @@ final class MobileVariantDeletionController extends Controller
     {
         $input = $request->validate(['revision' => ['required', 'regex:/^[a-f0-9]{64}$/D']]);
         abort_unless($request->input('confirm_delete') === true, 422, 'Konfirmasi penghapusan diperlukan.');
-        return response()->json(['data' => $this->runs->confirm($runId, $input['revision'])]);
+        return response()->json(['data' => $this->runs->confirm($runId, $input['revision'], $request->boolean('enqueue'))]);
     }
 
     public function step(string $runId): JsonResponse

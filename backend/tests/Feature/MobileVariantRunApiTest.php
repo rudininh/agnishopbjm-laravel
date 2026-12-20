@@ -21,6 +21,90 @@ class MobileVariantRunApiTest extends TestCase
 {
     private const URL = '/api/mobile/variant-runs';
     private const AGNI = 'shopee-agnishopbjm';
+    private const QUEUE = '/api/mobile/variant-queue';
+
+    public function test_queue_accepts_repeated_product_and_recovers_lost_response_without_marketplace_calls(): void
+    {
+        $input = $this->input();
+        $id = $this->postJson(self::QUEUE, $input)->assertStatus(202)
+            ->assertJsonPath('data.status', 'queued')->assertJsonPath('data.queued_by_server', true)->json('data.run_id');
+        $this->postJson(self::QUEUE, $input)->assertStatus(202)->assertJsonPath('data.run_id', $id);
+        $this->postJson(self::QUEUE, [...$input, 'seller_sku' => 'OTHER'])->assertConflict();
+        $edit = [...$this->input(), 'operation' => 'edit', 'source_variant_id' => '900', 'seller_sku' => 'RED'];
+        unset($edit['initial_stock']);
+        $second = $this->postJson(self::QUEUE, $edit)->assertStatus(202)->json('data.run_id');
+        $this->getJson(self::QUEUE.'/request/'.$edit['request_key'])->assertJsonPath('data.run_id', $second);
+        $this->getJson(self::QUEUE.'/request/'.Str::uuid())->assertJsonPath('data', null);
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);
+        $this->getJson(self::QUEUE)->assertJsonCount(2, 'data')->assertJsonPath('data.0.seller_sku', 'RED')
+            ->assertJsonPath('data.1.variant_name', 'Blue')->assertDontSee($input['request_key']);
+        $this->postJson(self::URL.'/'.$second.'/step')->assertConflict();
+        $this->assertDatabaseCount('mobile_variant_runs', 2);
+        Http::assertNothingSent();
+    }
+
+    public function test_worker_hands_product_to_next_job_in_order_and_manual_worker_ignores_queue(): void
+    {
+        $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([]);
+        $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('snapshot')->andReturn([]);
+        foreach (['ONE', 'TWO', 'THREE'] as $sku) {
+            $ids[] = $this->postJson(self::QUEUE, [...$this->input(), 'seller_sku' => $sku])->assertStatus(202)->json('data.run_id');
+        }
+        $worker = app(\App\Services\MobileVariantAutoAdvanceService::class);
+        $worker->processQueue(maxSteps: 0);
+        $this->assertSame(0, $worker->run()['checked']);
+        foreach ($ids as $id) {
+            $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);
+            $this->assertSame(1, $worker->processQueue()['advanced']);
+            $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.status', 'blocked');
+        }
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data', null);
+        Http::assertNothingSent();
+    }
+
+    public function test_duplicate_manual_sku_yields_to_queue_and_is_restored_without_submission(): void
+    {
+        $this->mockCatalog();
+        $manual = $this->postJson(self::URL, $this->input())->json('data.run_id');
+        $this->postJson(self::URL.'/'.$manual.'/step')->assertJsonPath('data.required_fields', ['seller_sku']);
+        $id = $this->postJson(self::QUEUE, [...$this->input(), 'seller_sku' => 'RED',
+            'variation_values' => [['name' => 'Color', 'value' => 'Red']]])->assertStatus(202)->json('data.run_id');
+        $worker = app(\App\Services\MobileVariantAutoAdvanceService::class);
+        $worker->processQueue(maxSteps: 0);
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);
+        $this->getJson(self::QUEUE)->assertJsonPath('data.0.queue_notice', 'Memeriksa katalog tiga toko. Belum ada perubahan yang dikirim.');
+        $this->postJson(self::URL.'/'.$manual.'/correct', ['seller_sku' => 'NEW'])->assertConflict();
+        $this->mock(MobileVariantShopeeGateway::class)->shouldReceive('snapshot')->andReturn([]);
+        $worker->processQueue();
+        $this->getJson(self::QUEUE)->assertJsonPath('data.0.queue_notice', 'Katalog Agni belum terbaca lengkap. Buka detail untuk memeriksa ulang.');
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $manual)
+            ->assertJsonPath('data.required_fields', ['seller_sku']);
+        $this->postJson(self::URL.'/'.$id.'/retry-agni')->assertOk()->assertJsonPath('data.phase', 'prepare');
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
+
+    public function test_worker_only_handles_queue_head_and_resumes_after_correction(): void
+    {
+        $this->mockCatalog();
+        $legacy = [...$this->input(), 'source_product_id' => '500'];
+        $manual = $this->postJson(self::URL, $legacy)->assertOk()->json('data.run_id');
+        $this->postJson(self::QUEUE, $legacy)->assertConflict();
+        $id = $this->postJson(self::QUEUE, $this->input())->assertStatus(202)->json('data.run_id');
+        $second = $this->postJson(self::QUEUE, [...$this->input(), 'seller_sku' => 'GREEN'])->assertStatus(202)->json('data.run_id');
+        $this->artisan('mobile-variants:process-queue')->assertSuccessful();
+        $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.required_fields', ['seller_sku']);
+        $this->getJson(self::URL.'/'.$manual)->assertJsonPath('data.status', 'draft');
+        $this->getJson(self::URL.'/'.$second)->assertJsonPath('data.status', 'queued');
+        $this->postJson(self::URL.'/'.$id.'/correct', ['seller_sku' => 'RED'])->assertOk()->assertJsonPath('data.queued_by_server', true);
+        app(\App\Services\MobileVariantAutoAdvanceService::class)->processQueue(maxSteps: 1);
+        $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.phase', 'stock_recording');
+        $this->getJson(self::QUEUE)->assertJsonPath('data.1.accounts.'.self::AGNI.'.status', 'running');
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['phase' => 'agni_planning',
+            'state' => json_encode($this->state($id) + ['agni_image_id' => 'uploaded'])]);
+        $this->getJson(self::QUEUE)->assertJsonPath('data.1.queue_notice', 'Foto Shopee Agni sudah diunggah. Menyiapkan perubahan varian.');
+        $this->assertDatabaseCount('mobile_variant_attempts', 0);
+    }
 
     protected function setUp(): void
     {
@@ -165,6 +249,25 @@ class MobileVariantRunApiTest extends TestCase
         $this->postJson($url, ['price' => 9999, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']])->assertConflict();
         $this->assertDatabaseCount('mobile_variant_attempts', 3);
         Http::assertNothingSent();
+    }
+
+    public function test_queue_can_repair_rejected_price_while_original_manual_sku_still_waits(): void
+    {
+        [$id] = $this->rejectedAgniModelRun();
+        $this->mockCatalog();
+        $manual = $this->postJson(self::URL, $this->input())->json('data.run_id');
+        $this->postJson(self::URL.'/'.$manual.'/step')->assertJsonPath('data.required_fields', ['seller_sku']);
+        $state = $this->state($id) + ['queued_by_server' => true, 'resume_manual_id' => $manual];
+        DB::table('mobile_variant_runs')->where('id', $id)->update(['state' => json_encode($state)]);
+        DB::table('mobile_variant_queue')->insert(['run_id' => $id]);
+        $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.can_repair_agni', true);
+        DB::table('mobile_variant_attempts')->where('run_id', $id)->where('mutation_kind', 'add_model')
+            ->update(['result' => json_encode(['reason' => 'Shopee menolak add_model (kode product.error_price_ratio, HTTP 200).'])]);
+        $this->getJson(self::QUEUE)->assertJsonPath('data.0.queue_notice', 'Shopee menolak perbandingan harga antarvarian. Buka detail untuk mengoreksi harga.');
+        $this->postJson(self::URL.'/'.$id.'/repair-agni', ['price' => 20000,
+            'sku_weight' => ['value' => '100', 'unit' => 'GRAM']])->assertOk()->assertJsonPath('data.agni_amendment_submitted', true);
+        $this->getJson(self::URL.'/source/100')->assertJsonPath('data.run_id', $id);
+        $this->assertDatabaseCount('mobile_variant_attempts', 3);
     }
 
     public function test_agni_model_repair_keeps_a_distinct_gita_price(): void
