@@ -220,6 +220,53 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertSame([22, 33], $writes);
     }
 
+    private function manualAdd(): string
+    {
+        return $this->postJson('/api/mobile/variant-runs', [
+            'request_key' => (string) Str::uuid(), 'operation' => 'add', 'source_product_id' => '100',
+            'variation_values' => [['name' => 'Warna', 'value' => 'Biru']],
+            'seller_sku' => 'INT-100-BIRU', 'prices' => ['agni' => 10000], 'initial_stock' => 0,
+        ])->assertOk()->json('data.run_id');
+    }
+
+    public function test_manual_draft_survives_preview_confirmation_and_verified_deletion(): void
+    {
+        $manual = $this->manualAdd();
+        $writes = [];
+        $base = $this->preparedRun($writes, 'success');
+        foreach (range(1, 3) as $step) {
+            $result = $this->postJson("$base/step")->assertOk();
+        }
+        $result->assertJsonPath('data.status', 'completed');
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $manual, 'delete_run_id' => null]);
+        $this->assertDatabaseHas('mobile_variant_runs', ['id' => $manual, 'phase' => 'prepare']);
+    }
+
+    public function test_unsent_manual_add_yields_to_deletion_and_returns_after_cancel(): void
+    {
+        $manual = $this->manualAdd();
+        $row = DB::table('mobile_variant_runs')->where('id', $manual);
+        $row->update(['status' => 'running']);
+        $url = '/api/mobile/variant-deletions';
+        $input = ['request_key' => (string) Str::uuid(), 'source_product_id' => '100', 'source_variant_id' => '201'];
+        $this->getJson('/api/mobile/variant-runs/source/100')->assertJsonPath('data.can_pause_for_deletion', true);
+        $lock = \Illuminate\Support\Facades\Cache::lock('mobile-variant-step:'.$manual, 900);
+        $lock->get();
+        try {
+            $this->postJson($url, $input)->assertConflict();
+        } finally {
+            $lock->release();
+        }
+        $id = $this->postJson($url, $input)->assertOk()->json('data.id');
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => null, 'delete_run_id' => $id]);
+        $this->postJson("/api/mobile/variant-runs/$manual/step")->assertConflict();
+        $this->postJson("$url/$id/cancel")->assertOk();
+        $this->assertDatabaseHas('mobile_variant_guards', ['run_id' => $manual, 'delete_run_id' => null]);
+        $row->update(['phase' => 'stock_recording']);
+        $this->postJson($url, array_merge($input, ['request_key' => (string) Str::uuid()]))->assertConflict();
+        Http::assertNothingSent();
+    }
+
     public function test_unused_preview_can_be_cancelled_and_releases_source_guard(): void
     {
         $url = '/api/mobile/variant-deletions';
@@ -289,7 +336,87 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertSame([22], $writes);
     }
 
-    private function preparedRun(array &$writes, string $scenario): string
+    public function test_option_update_is_journaled_before_send_and_only_read_on_next_cycle(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'success', true);
+        $revision = $this->getJson($base)->json('data.revision');
+        $this->postJson("$base/confirm", ['revision' => $revision, 'confirm_delete' => true])->assertOk();
+        $gateway = $this->app->make(MobileVariantShopeeGateway::class);
+        $gateway->shouldReceive('cleanupDeletedOptions')->once()->ordered()->andReturnUsing(
+            function ($pin, $receipt, $record) {
+                $this->assertSame(self::GITA, $pin['account_key']);
+                $this->assertNull($receipt);
+                $record(['contract' => 'expected']);
+                throw new \RuntimeException('lost response');
+            });
+        $gateway->shouldReceive('cleanupDeletedOptions')->once()->ordered()->andReturnUsing(
+            function ($pin, $receipt) {
+                $this->assertSame(self::GITA, $pin['account_key']);
+                $this->assertSame(['contract' => 'expected'], $receipt);
+                return true;
+            });
+        $worker = app(\App\Services\MobileVariantAutoAdvanceService::class);
+        $worker->processQueue();
+        $this->getJson($base)->assertJsonPath('data.status', 'reconciliation_required');
+        $worker->processQueue(maxSteps: 1);
+        $this->getJson($base)->assertJsonPath('data.phase', self::TIKTOK);
+        $this->assertSame([22], $writes);
+    }
+
+    public function test_queue_requires_confirmation_and_worker_reconciles_without_duplicate_deletes(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'lost', true);
+        $this->app->make(MobileVariantShopeeGateway::class)->shouldReceive('cleanupDeletedOptions')
+            ->twice()->andReturn(true);
+        $worker = app(\App\Services\MobileVariantAutoAdvanceService::class);
+        $this->assertSame(0, $worker->processQueue()['checked']);
+        $preview = $this->getJson($base)->assertOk()->json('data');
+        $payload = ['revision' => $preview['revision'], 'confirm_delete' => true];
+        $this->postJson("$base/confirm", ['revision' => $preview['revision']])->assertUnprocessable();
+        $this->postJson("$base/confirm", $payload)->assertOk()->assertJsonPath('data.queued_by_server', true);
+        $this->postJson("$base/confirm", $payload)->assertOk();
+        $this->postJson("$base/step")->assertConflict();
+        $this->getJson('/api/mobile/variant-queue')->assertOk()->assertJsonPath('data.0.operation', 'delete')
+            ->assertJsonPath('data.0.status', 'queued')->assertJsonPath('data.0.seller_sku', 'INT-100-GREEN');
+        Http::assertNothingSent();
+        $this->assertSame(1, $worker->processQueue()['advanced']);
+        $this->assertSame([22], $writes);
+        $this->getJson($base)->assertJsonPath('data.status', 'reconciliation_required');
+        $worker->processQueue();
+        $this->assertSame([22, 11], $writes);
+        $this->getJson('/api/mobile/variant-queue')->assertJsonPath('data.0.status', 'completed')
+            ->assertJsonPath('data.0.accounts.'.self::AGNI.'.status', 'verified');
+        $this->assertSame(0, $worker->processQueue()['checked']);
+    }
+
+    public function test_existing_live_preview_can_be_queued_and_cancelled_before_worker_dispatch(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'legacy_preview');
+        $revision = $this->getJson($base)->json('data.revision');
+        $this->postJson("$base/confirm", ['revision' => $revision, 'confirm_delete' => true, 'enqueue' => true])
+            ->assertOk()->assertJsonPath('data.queued_by_server', true);
+        $this->getJson('/api/mobile/variant-queue')->assertJsonPath('data.0.operation', 'delete');
+        $this->postJson("$base/cancel")->assertOk()->assertJsonPath('data.status', 'cancelled');
+        $this->assertSame(0, app(\App\Services\MobileVariantAutoAdvanceService::class)->processQueue()['checked']);
+        $this->assertSame([], $writes);
+    }
+
+    public function test_queued_deletion_stops_if_owner_changed_after_confirmation(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'success', true);
+        $revision = $this->getJson($base)->json('data.revision');
+        $this->postJson("$base/confirm", ['revision' => $revision, 'confirm_delete' => true])->assertOk();
+        DB::table('marketplace_listings')->where('account_key', self::AGNI)->update(['seller_sku' => 'OTHER']);
+        app(\App\Services\MobileVariantAutoAdvanceService::class)->processQueue();
+        $this->getJson($base)->assertJsonPath('data.status', 'blocked');
+        $this->assertSame([], $writes);
+    }
+
+    private function preparedRun(array &$writes, string $scenario, bool $queued = false): string
     {
         Schema::create('stock_master', function (Blueprint $table): void {
             $table->id();
@@ -409,9 +536,11 @@ class MobileVariantDeletionRunTest extends TestCase
         });
         $base = '/api/mobile/variant-deletions';
         $id = $this->postJson($base, [
+            ...($queued ? ['local_preview' => true, 'seller_sku' => 'INT-100-GREEN'] : []),
             'request_key' => (string) Str::uuid(), 'source_product_id' => '100', 'source_variant_id' => '201',
         ])->assertOk()->json('data.id');
         $base .= '/'.$id;
+        if ($queued) return $base;
         if ($scenario === 'competing_target') {
             $competitor = app(\App\Services\MobileVariantDeletionRunService::class)->start([
                 'request_key' => (string) Str::uuid(), 'source_product_id' => '999', 'source_variant_id' => '998',
@@ -425,6 +554,7 @@ class MobileVariantDeletionRunTest extends TestCase
             return $base;
         }
         $revision = $this->postJson("$base/prepare")->assertOk()->assertJsonPath('data.status', 'ready')->json('data.revision');
+        if ($scenario === 'legacy_preview') return $base;
         $this->postJson("$base/confirm", ['revision' => str_repeat('0', 64), 'confirm_delete' => true])->assertConflict();
         $this->postJson("$base/confirm", ['revision' => $revision, 'confirm_delete' => true])->assertOk();
         $this->assertSame([], $writes);
