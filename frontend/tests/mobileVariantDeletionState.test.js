@@ -26,6 +26,25 @@ const run = (status, extra = {}) => {
 }
 const running = (extra = {}) => run('running', extra)
 
+test('local preview confirms once and leaves all marketplace steps to the queue', async () => {
+  const calls = []
+  const runner = createVariantDeletionRunner({
+    source: async () => response(null),
+    start: async payload => {
+      assert.equal(payload.local_preview, true)
+      assert.equal(payload.seller_sku, variant.seller_sku)
+      return response(run('ready'))
+    },
+    confirm: async () => { calls.push('confirm'); return response(run('draft', { queued_by_server: true })) },
+    step: async () => calls.push('step'),
+  }, null)
+  await runner.selectProduct('100')
+  await runner.start(variant)
+  await runner.confirm()
+  assert.deepEqual(calls, ['confirm'])
+  assert.equal(runner.state.run.queued_by_server, true)
+})
+
 test('start pins the Agni row and stores only its returned run ID', async () => {
   const storage = new Map()
   const runner = createVariantDeletionRunner({
@@ -108,7 +127,7 @@ test('confirm sends the prepared revision and can advance past a shop where the 
   }, { getItem: () => runId })
   await runner.selectProduct('100')
   await runner.confirm()
-  assert.deepEqual(calls, [[runId, { revision: 'a'.repeat(64), confirm_delete: true }], 'step', 'step'])
+  assert.deepEqual(calls, [[runId, { revision: 'a'.repeat(64), confirm_delete: true, enqueue: true }], 'step', 'step'])
   assert.equal(runner.state.run.status, 'blocked')
 })
 

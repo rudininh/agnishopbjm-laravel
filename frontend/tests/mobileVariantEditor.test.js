@@ -21,7 +21,8 @@ async function detail(t, overrides = {}, detailProduct = product, token = 'opera
   t.after(() => { if (!previousStorage) delete globalThis.localStorage })
   setActivePinia(createPinia())
   useAuthStore().setToken(token)
-  const api = { get: async url => ({ data: { success: true, data: url.endsWith('detail') ? detailProduct : [detailProduct],
+  const api = { queue: async () => response([]), queuedRequest: async () => response(null),
+    get: async url => ({ data: { success: true, data: url.endsWith('detail') ? detailProduct : [detailProduct],
     pagination: { current_page: 1, last_page: 1 } } }), source: async () => response(null),
     tiers: async () => response({ tiers: [{ name: 'Warna' }], variants: {
       '22': [{ name: 'Warna', value: 'Merah' }],
@@ -48,6 +49,140 @@ function fill(view, name, value) {
   else el.props['onUpdate:modelValue'](value)
 }
 const submit = view => view.all().find(el => el.type === 'form' && el.props.class === 'variant-form').props.onSubmit({ preventDefault() {} })
+
+const automatic = (extra = {}) => run('queued', 'queued', { queued_by_server: true, seller_sku: 'K-A', variant_name: 'Abu', ...extra })
+
+test('an older catalog request cannot overwrite newer product search results', async t => {
+  let search
+  t.mock.method(globalThis, 'setTimeout', (handler, delay) => { if (delay < 1000) search = handler; return 5 })
+  t.mock.method(globalThis, 'clearTimeout', () => {})
+  const requests = []
+  const view = mount(await loadComponent('../src/pages/MobileProductManagement.vue', {
+    queue: async () => response([]),
+    get: async (url, { params }) => new Promise(resolve => requests.push({ params, resolve })),
+  }), {})
+  t.after(() => view.app.unmount())
+  await tick()
+  const input = view.all().find(el => el.props.class === 'search-input')
+  input.props['onUpdate:modelValue']('peci')
+  input.props.onInput()
+  search()
+  await tick()
+  assert.equal(requests[1].params.search, 'peci')
+  const result = data => ({ data: { success: true, data, pagination: { current_page: 1, last_page: 1 } } })
+  requests[1].resolve(result([{ ...product, product_name: 'PECI Rajut' }]))
+  await tick()
+  requests[0].resolve(result([]))
+  await tick()
+  assert.match(view.text(view.root), /PECI Rajut/)
+})
+
+test('server can pause and resume the queue without submitting a variant', async t => {
+  const writes = []
+  const view = mount(await loadComponent('../src/components/MobileVariantQueue.vue', {
+    worker: async () => response({ enabled: true }),
+    setWorker: async enabled => { writes.push(enabled); return response({ enabled }) },
+  }), { runs: [] })
+  t.after(() => view.app.unmount())
+  await tick()
+  await click(view, 'Nonaktifkan worker'); await tick()
+  await click(view, 'Aktifkan worker'); await tick()
+  assert.deepEqual(writes, [false, true])
+})
+
+test('one product accepts consecutive adds and edits with fresh forms and keys while direct writes stay locked', async t => {
+  const queue = [automatic()]
+  const writes = []
+  let tierReads = 0
+  const view = await detail(t, {
+    tiers: async () => {
+      tierReads++
+      return response({ tiers: [{ name: 'Warna' }], variants: { '22': [{ name: 'Warna', value: 'Merah' }] } })
+    },
+    source: async () => response(queue[0]),
+    queue: async () => response([...queue]),
+    start: async payload => {
+      writes.push(payload)
+      queue.unshift(automatic({ ...payload, run_id: String(writes.length) }))
+      return response(queue[0])
+    },
+  })
+  for (const color of ['Biru', 'Hijau']) {
+    await click(view, 'Tambah Varian'); await tick()
+    assert.equal(field(view, 'tier-value-0').value, '')
+    fill(view, 'tier-value-0', color)
+    fill(view, 'price-agni', '12000')
+    fill(view, 'sku_weight', '90')
+    await submit(view); await tick()
+    assert.match(view.text(view.root), /masuk antrean/i)
+  }
+  assert.equal(tierReads, 1, 'consecutive additions reuse the current product tier names')
+  await click(view, 'Edit Varian'); await tick()
+  assert.equal(tierReads, 2, 'edits still read current marketplace values')
+  await submit(view); await tick()
+  assert.deepEqual(writes.map(row => row.seller_sku), ['INT-12-BIRU', 'INT-12-HIJAU', 'K-M'])
+  assert.equal(new Set(writes.map(row => row.request_key)).size, 3)
+  assert.equal(view.button('Hapus Varian').props.disabled, true)
+  view.all().find(el => el.props.class === 'variant-header').props.onClick()
+  await tick()
+  assert.equal(view.button('💾 Simpan').props.disabled, true)
+  assert.equal(view.button('Jalankan proses sekarang'), undefined)
+})
+
+test('queue details use the exact run, allow corrections, and never post a browser step', async t => {
+  let current = automatic({ status: 'blocked', phase: 'blocked', required_fields: ['seller_sku'],
+    queue_notice: 'Periksa SKU yang sama.', accounts: {
+      'shopee-agnishopbjm': { status: 'verified' }, 'shopee-gitacollectionbjm': { status: 'skipped' },
+      'tiktok-agnishopbjm': { status: 'blocked' },
+    } })
+  const writes = []
+  const view = await detail(t, {
+    queue: async () => response([current]),
+    show: async id => { assert.equal(id, 'saved'); return response(current) },
+    correct: async (id, values) => {
+      writes.push([id, values])
+      current = automatic({ status: 'submitted_unverified', phase: 'agni_mutating', required_fields: [] })
+      return response(current)
+    },
+    step: async () => { writes.push('unexpected step') },
+  })
+  await click(view, '✕'); await tick()
+  const panel = view.all().find(el => el.props['aria-label'] === 'Antrean Proses')
+  assert.ok(panel)
+  assert.match(view.text(panel), /K-A.*Terverifikasi.*Dilewati.*Perlu tindakan/)
+  assert.match(view.text(panel), /Periksa SKU yang sama/)
+  await click(view, 'Lihat detail'); await tick()
+  fill(view, 'seller_sku', 'FIXED')
+  await submit(view); await tick()
+  await click(view, 'Periksa status'); await tick()
+  assert.deepEqual(writes, [['saved', { seller_sku: 'FIXED' }]])
+  assert.equal(view.button('Jalankan proses sekarang'), undefined)
+  await click(view, 'Tutup editor'); await tick()
+  assert.equal(view.all().find(el => el.props.role === 'dialog'), undefined)
+})
+
+test('queue polling refreshes completed variants but preserves an in-progress draft', async t => {
+  let poll
+  t.mock.method(globalThis, 'setTimeout', (handler, delay) => { if (delay === 5000) poll = handler; return 5 })
+  t.mock.method(globalThis, 'clearTimeout', () => {})
+  let current = automatic()
+  const view = await detail(t, {
+    queue: async () => response([current]),
+    get: async url => ({ data: { success: true, data: url.endsWith('detail') ?
+      (current.status === 'queued' ? product : { ...product, variants: [...product.variants,
+        { variant_id: '34', variant_name: 'Abu', seller_sku: 'K-A-NEW' }] }) : [product],
+      pagination: { current_page: 1, last_page: 1 } } }),
+  })
+  await click(view, 'Tambah Varian'); await tick()
+  fill(view, 'tier-value-0', 'Cokelat')
+  current = automatic({ status: 'partial', phase: 'completed' })
+  assert.equal(typeof poll, 'function')
+  await poll(); await tick()
+  assert.equal(field(view, 'tier-value-0').value, 'Cokelat')
+  await click(view, 'Tutup editor'); await tick()
+  assert.match(view.text(view.root), /K-A-NEW/)
+  assert.equal(view.button('Hapus Varian').props.disabled, false)
+})
 
 test('visitor can open variant editor and recover status without login', async t => {
   let lookups = 0
@@ -369,9 +504,27 @@ test('an uncertain start requires GET recovery and an explicit stale draft reset
   assert.equal(Object.hasOwn(inputs[1], 'images'), false)
 })
 
-test('closing the status panel keeps the legacy price button disabled for an active run', async t => {
+test('completed history leaves a fresh product form available without status controls', async t => {
+  const view = await detail(t, { source: async () => response(run('completed', 'completed')) })
+  assert.ok(!view.button('Status proses varian'))
+  assert.ok(!view.button('Selesai'))
+  await click(view, 'Tambah Varian'); await tick()
+  assert.ok(view.button('Simpan varian'))
+})
+
+test('only a pausable manual draft allows deletion while direct edits stay locked', async t => {
+  const view = await detail(t, { source: async () => response(run('running', 'prepare', { can_pause_for_deletion: true })) })
+  assert.ok(!view.button('Hapus Varian').props.disabled)
+  assert.ok(view.button('Edit Varian').props.disabled)
+})
+
+test('legacy preparation stays accessible without opening over product details', async t => {
   let writes = 0
   const view = await detail(t, { source: async () => response(run('running', 'prepare')), post: () => { writes++ } })
+  assert.ok(!view.button('Status proses varian'))
+  assert.ok(!view.button('Tutup editor'))
+  assert.ok(view.button('Hapus Varian').props.disabled)
+  await click(view, 'Lanjutkan draf lama'); await tick()
   await click(view, 'Tutup editor'); await tick()
   assert.equal(view.button('Edit Varian').props.disabled, true)
   view.all().find(el => el.props.class === 'variant-header').props.onClick()

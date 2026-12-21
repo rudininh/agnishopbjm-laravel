@@ -19,6 +19,42 @@ async function panel(t, run) {
   return { ...view, confirmations: () => confirmations }
 }
 
+test('confirmation queues the deletion and closes the product without a marketplace request', async t => {
+  const product = { product_id: '100', product_name: 'Peci', variants: [
+    { variant_id: '201', variant_name: 'Pelangi', seller_sku: 'INT-100-PELANGI' },
+  ] }
+  const preview = { id: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', source_product_id: '100', source_variant_id: '201',
+    status: 'ready', phase: 'confirm', revision: 'a'.repeat(64), can_prepare: true, can_confirm: true,
+    can_step: false, can_cancel: true, accounts: accountResults(['waiting', 'waiting', 'waiting']),
+    ...product.variants[0] }
+  const queued = { ...preview, run_id: preview.id, operation: 'delete', status: 'draft', phase: 'prepare',
+    can_confirm: false, queued_by_server: true }
+  const response = data => ({ data: { data } })
+  const calls = []
+  const services = {
+    get: async url => ({ data: { success: true, data: url.endsWith('/detail') ? product : [product],
+      pagination: { current_page: 1, last_page: 1 } } }),
+    queue: async () => response(calls.includes('confirm') ? [queued] : []),
+    source: async () => response(null),
+    deletion: { source: async () => response(null), start: async () => response(preview),
+      confirm: async () => { calls.push('confirm'); return response(queued) },
+      prepare: async () => calls.push('prepare'), step: async () => calls.push('step') },
+  }
+  const view = mount(await loadComponent('../src/pages/MobileProductManagement.vue', services), {})
+  t.after(() => view.app.unmount())
+  await tick()
+  const card = view.all().find(el => el.props.class === 'product-card')
+  await card.props.onClick({ currentTarget: card }); await tick()
+  await view.button('Hapus Varian').props.onClick({ currentTarget: card }); await tick()
+  await view.button('Konfirmasi Hapus Varian').props.onClick(); await tick()
+  assert.deepEqual(calls, ['confirm'])
+  assert.ok(!view.button('Tutup Proses Hapus'))
+  assert.match(view.text(view.root), /Hapus · Pelangi/)
+  await view.button('Lihat detail').props.onClick({ currentTarget: card }); await tick()
+  assert.ok(!view.button('Simpan varian'))
+  assert.ok(!view.button('Lanjutkan Penghapusan'))
+})
+
 test('confirmation identifies the exact SKU, stock quantity and three shops', async t => {
   const view = await panel(t, { status: 'ready', can_confirm: true, revision: 'revision', seller_sku: 'INT-100-PELANGI',
     variant_name: 'Pelangi', stock_qty: 7, accounts: accountResults(['present', 'absent', 'present']) })
@@ -46,7 +82,7 @@ test('partial results show verified, uncertain and waiting accounts', async t =>
   const text = view.text(view.root)
   assert.match(text, /Shopee GitaCollectionBJM.*Terhapus terverifikasi.*TikTok AgniShopBJM.*Belum pasti.*Shopee AgniShopBJM.*Menunggu/)
   assert.ok(view.button('Periksa Status'))
-  assert.equal(view.button('Lanjutkan Penghapusan'), undefined)
+  assert.ok(!view.button('Lanjutkan Penghapusan'))
 })
 
 test('the product keeps its row and locks marketplace editing until all shops verify deletion', async t => {
@@ -120,7 +156,8 @@ test('the product keeps its row and locks marketplace editing until all shops ve
   assert.ok(view.all().find(el => el.type === 'button' && view.text(el).includes('Simpan')).props.disabled)
   assert.equal(reads.length, 2)
 
-  await activate('Status Hapus Varian')
+  assert.ok(!view.button('Status Hapus Varian'))
+  await activate('Lanjutkan penghapusan')
   current = { ...current, status: 'completed', phase: 'complete', can_step: false, accounts: accountResults(['verified', 'verified', 'verified']) }
   await activate('Periksa Status')
   await tick()
@@ -134,6 +171,8 @@ test('the product keeps its row and locks marketplace editing until all shops ve
   await reopenedCard.props.onClick({ currentTarget: reopenedCard })
   await tick()
   assert.equal(view.button('Tutup Proses Hapus'), undefined)
-  assert.ok(view.button('Status Hapus Varian'))
+  assert.ok(!view.button('Status Hapus Varian'))
+  assert.ok(!view.button('Lanjutkan penghapusan'))
+  assert.ok(!view.button('Tambah Varian').props.disabled)
   assert.equal(reads.length, 5)
 })

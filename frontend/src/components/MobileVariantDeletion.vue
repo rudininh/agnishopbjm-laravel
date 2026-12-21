@@ -24,13 +24,14 @@
     <p v-if="run?.can_confirm" class="delete-warning">
       Hapus SKU <strong>{{ run.seller_sku }}</strong> dari Shopee GitaCollectionBJM, TikTok AgniShopBJM, dan Shopee AgniShopBJM.
       Penghapusan marketplace tidak dapat dibatalkan dari dialog ini. Saldo dan riwayat Stock Master tetap tersimpan.
+      Setelah konfirmasi, komputer server akan memeriksa data dan memproses penghapusan melalui Antrean Proses.
     </p>
     <div class="deletion-actions">
-      <button v-if="run?.can_prepare && !run.can_confirm && !state.needsStatusCheck" type="button"
+      <button v-if="run?.can_prepare && !run.queued_by_server && !run.can_confirm && !state.needsStatusCheck" type="button"
         :disabled="busy" @click="runner.prepare()">Muat Pratinjau</button>
       <button v-if="run?.can_confirm && !state.needsStatusCheck" type="button" class="delete-confirm"
-        :disabled="busy || !run.seller_sku || !run.revision" @click="runner.confirm()">Konfirmasi Hapus Varian</button>
-      <button v-if="canDispatchDeletion(run) && !state.needsStatusCheck" type="button" class="delete-confirm"
+        :disabled="busy || !run.seller_sku || !run.revision" @click="confirmDeletion">Konfirmasi Hapus Varian</button>
+      <button v-if="!run?.queued_by_server && canDispatchDeletion(run) && !state.needsStatusCheck" type="button" class="delete-confirm"
         :disabled="busy" @click="runner.step()">Lanjutkan Penghapusan</button>
       <button v-if="run || state.needsStatusCheck" type="button" :disabled="busy"
         @click="runner.refresh()">Periksa Status</button>
@@ -46,7 +47,11 @@ import { computed, onMounted, onUpdated, ref } from 'vue'
 import { canDispatchDeletion, deletionShops, deletionVerified } from '../pages/mobileVariantDeletionState'
 
 const props = defineProps({ runner: { type: Object, required: true }, variant: Object, catalogLoading: Boolean, catalogError: String })
-defineEmits(['close'])
+const emit = defineEmits(['close', 'queued'])
+async function confirmDeletion() {
+  const result = await props.runner.confirm()
+  if (result?.queued_by_server) emit('queued', result)
+}
 
 const heading = ref(null)
 const state = computed(() => props.runner.state)
