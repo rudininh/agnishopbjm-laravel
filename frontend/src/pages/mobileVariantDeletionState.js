@@ -162,8 +162,10 @@ export function createVariantDeletionRunner(api, storage) {
         request_key: generateRequestKey(),
         source_product_id: productId,
         source_variant_id: variantId,
+        local_preview: true,
+        seller_sku: variant.seller_sku,
       })
-      return save(readResponse(response, { variantId, transition: run => run.status === 'draft' }))
+      return save(readResponse(response, { variantId, transition: run => ['draft', 'ready'].includes(run.status) }))
     })
   }
 
@@ -178,7 +180,7 @@ export function createVariantDeletionRunner(api, storage) {
 
   function prepare() {
     if (inFlight) return inFlight
-    if (!state.run?.can_prepare || state.needsStatusCheck) return
+    if (!state.run?.can_prepare || state.run.queued_by_server || state.needsStatusCheck) return
     return perform(() => applyAction('prepare', (before, after) => ['draft', 'ready', 'blocked'].includes(after.status)))
   }
 
@@ -192,8 +194,10 @@ export function createVariantDeletionRunner(api, storage) {
     if (inFlight) return inFlight
     if (!state.run?.can_confirm || state.needsStatusCheck) return
     return perform(async () => {
-      await applyAction('confirm', (before, after) => after.status === 'running' && after.phase === shopKeys[0],
-        { revision: state.run.revision, confirm_delete: true })
+      await applyAction('confirm', (before, after) => after.queued_by_server === true
+        || (after.status === 'running' && after.phase === shopKeys[0]),
+        { revision: state.run.revision, confirm_delete: true, enqueue: true })
+      if (state.run.queued_by_server) return state.run
       while (!disposed && canDispatchDeletion(state.run)) {
         const phase = state.run.phase
         const run = await applyAction('step', validStep)
@@ -205,7 +209,7 @@ export function createVariantDeletionRunner(api, storage) {
 
   function step() {
     if (inFlight) return inFlight
-    if (state.needsStatusCheck || !canDispatchDeletion(state.run)) return
+    if (state.needsStatusCheck || state.run?.queued_by_server || !canDispatchDeletion(state.run)) return
     return perform(() => applyAction('step', validStep))
   }
 

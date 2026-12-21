@@ -16,7 +16,7 @@
     <ul v-if="run" class="results" aria-label="Hasil per toko">
       <li v-for="channel in channels" :key="channel.key">
         <strong>{{ channel.label }}</strong>
-        <span>{{ outcome(channel.account) }}</span>
+        <span>{{ variantOutcome(run, channel.account) }}</span>
         <small v-if="run.accounts?.[channel.account]?.reason">{{ run.accounts[channel.account].reason }}</small>
       </li>
     </ul>
@@ -25,7 +25,9 @@
     </p>
     <p v-if="message" role="alert">{{ message }}</p>
     <p v-if="state.needsStatusCheck">Status tersimpan sedang diperiksa otomatis.</p>
-    <p v-if="run && !terminal">Proses berkala nonaktif. Tekan Jalankan proses sekarang untuk melanjutkan varian ini. Status tetap diperbarui saat editor terbuka.</p>
+    <p v-if="run?.queue_notice">{{ run.queue_notice }}</p>
+    <p v-if="run?.queued_by_server && !terminal">Komputer server menjalankan antrean otomatis. Anda boleh menutup halaman ini.</p>
+    <p v-else-if="run && !terminal">Tekan Jalankan proses sekarang untuk melanjutkan proses lama ini.</p>
     <form v-if="run?.can_repair_agni || (run?.can_amend_agni && !run?.agni_amendment_submitted && !amendmentSubmitted)" class="variant-form" @submit.prevent="repairAgniModel">
       <fieldset :disabled="busy">
         <legend>Perbaiki model Shopee Agni</legend>
@@ -94,6 +96,7 @@
         </label>
         <img v-if="draft.photos[channel.key]" :src="draft.photos[channel.key]" :alt="'Foto varian ' + channel.label" />
       </fieldset>
+      <p v-if="!run">Setelah disimpan, varian masuk antrean di komputer server. Anda bisa langsung mengisi varian berikutnya.</p>
       <button type="submit" class="save" :disabled="busy || !supportedCorrection || (needsTiers && !tierReady)">{{ run ? 'Simpan koreksi' : 'Simpan varian' }}</button>
     </form>
     <button v-if="state.needsStatusCheck || uncertain" type="button" :disabled="busy" @click="checkStatus">Periksa status</button>
@@ -108,19 +111,12 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { mobileVariantService } from '@/services'
-import { createVariantDraft, createVariantRunner } from '../pages/mobileVariantEditorState'
+import { createVariantDraft, createVariantRunner, variantChannels as channels, variantOutcome } from '../pages/mobileVariantEditorState'
 
 const props = defineProps({ product: { type: Object, required: true }, variant: Object, runner: Object })
 const emit = defineEmits(['close', 'busy'])
 const runner = props.runner ?? createVariantRunner(mobileVariantService, globalThis.localStorage)
 const state = runner.state
-const channels = [
-  { key: 'agni', account: 'shopee-agnishopbjm', label: 'Shopee AgniShopBJM' },
-  { key: 'gita', account: 'shopee-gitacollectionbjm', label: 'Shopee GitaCollectionBJM' },
-  { key: 'tiktok', account: 'tiktok-agnishopbjm', label: 'TikTok AgniShopBJM' },
-]
-const labels = { verified: 'Terverifikasi', skipped: 'Dilewati', blocked: 'Perlu tindakan', running: 'Sedang diproses',
-  under_review: 'Menunggu peninjauan', submitted_unverified: 'Hasil belum pasti' }
 const logLabels = { verified: 'OK', rejected: 'DITOLAK', blocked: 'TERTAHAN', skipped: 'LEWATI', submitted_unverified: 'CEK' }
 const phaseLabels = { prepare: 'Memeriksa identitas tiga toko…', stock_recording: 'Mencatat stok awal…',
   agni_submitting: 'Menyiapkan foto Shopee Agni…', agni_planning: 'Menyiapkan perubahan Shopee Agni…',
@@ -143,7 +139,7 @@ const terminal = computed(() => !state.needsStatusCheck && !run.value?.can_repai
   && ['partial', 'completed', 'blocked'].includes(run.value?.status))
 const uncertain = computed(() => ['submitted_unverified', 'under_review'].includes(run.value?.status))
 const amendmentSubmitted = ref(false)
-const canAdvance = computed(() => !state.needsStatusCheck && (!run.value?.can_amend_agni || run.value?.agni_amendment_submitted || amendmentSubmitted.value)
+const canAdvance = computed(() => !run.value?.queued_by_server && !state.needsStatusCheck && (!run.value?.can_amend_agni || run.value?.agni_amendment_submitted || amendmentSubmitted.value)
   && !required.value.length && ['draft', 'running'].includes(run.value?.status))
 const showForm = computed(() => !state.needsStatusCheck && !state.canDiscardDraft && (!run.value || required.value.length))
 const needsTiers = computed(() => showForm.value && (!run.value || required.value.includes('variation_values')))
@@ -172,8 +168,8 @@ const staged = new Map()
 const replacements = new Map()
 let mounted = true
 let statusTimer = null
-const shouldPollStatus = () => (state.needsStatusCheck && Boolean(state.requestKey))
-  || ['draft', 'running', 'submitted_unverified', 'under_review'].includes(run.value?.status)
+const shouldPollStatus = () => (state.needsStatusCheck && Boolean(state.requestKey || run.value?.queued_by_server))
+  || ['queued', 'draft', 'running', 'submitted_unverified', 'under_review'].includes(run.value?.status)
 function scheduleStatusPoll() {
   if (mounted && shouldPollStatus() && statusTimer === null) statusTimer = setTimeout(pollStatus, 5000)
 }
@@ -196,7 +192,7 @@ async function loadTierDefinitions() {
   tierError.value = ''
   modelDefaults.value = null
   try {
-    const data = (await mobileVariantService.tiers(props.product.product_id)).data.data
+    const data = await runner.tierDefinitions(props.product, !run.value && !props.variant)
     if (!Array.isArray(data?.tiers) || data.tiers.length < 1 || data.tiers.length > 2
       || data.tiers.some(tier => typeof tier.name !== 'string' || !tier.name.trim())) throw new Error('Tingkat variasi Agni tidak lengkap.')
     if (!mounted) return
@@ -218,11 +214,6 @@ function setTierValue(index, value) {
   const changed = tiers.value[index].value !== value
   tiers.value[index].value = value
   draft.value.updateSkuFromTiers(tiers.value, changed)
-}
-function outcome(account) {
-  const row = run.value.accounts?.[account]
-  if (row?.reason_code === 'marketplace_rejected') return 'Ditolak marketplace'
-  return labels[row?.status] || ({ skip: labels.skipped, blocked: labels.blocked })[row?.action] || 'Belum diproses'
 }
 function accountLabel(account) { return channels.find(channel => channel.account === account)?.label || '' }
 function logStatus(status) { return logLabels[status] || 'INFO' }
@@ -252,7 +243,7 @@ function discard() {
   message.value = ''
 }
 function finish() {
-  if (runner.reset()) emit('close')
+  if (run.value?.queued_by_server || runner.reset()) emit('close')
 }
 function upload(channel, input) {
   const file = input.files?.[0]
@@ -374,7 +365,7 @@ function checkStatus() {
     const current = await runner.resume(props.product.product_id)
     // An unknown HTTP outcome requires a GET-only recovery. A subsequent explicit
     // check can reconcile an already recorded marketplace attempt on the server.
-    if (!refreshOnly && uncertain.value && previous?.run_id === current?.run_id && previous.phase === current.phase
+    if (!refreshOnly && !current?.queued_by_server && uncertain.value && previous?.run_id === current?.run_id && previous.phase === current.phase
       && ['agni_mutating', 'gita_mutating', 'tiktok_mutating'].includes(current.phase)) await runner.step()
   })
 }

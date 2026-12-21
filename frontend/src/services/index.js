@@ -109,11 +109,24 @@ export const posService = {
 }
 
 const mobileVariantRuns = '/mobile/variant-runs'
-const mobileVariantTimeout = { timeout: 90000 }
+const mobileVariantQueue = '/mobile/variant-queue'
+const mobileVariantTimeout = { timeout: 90000, skipAuthRedirect: true }
 
 export const mobileVariantService = {
+  worker() {
+    return api.get('/mobile/variant-worker')
+  },
+  setWorker(enabled) {
+    return api.post('/mobile/variant-worker', { enabled })
+  },
   start(payload) {
-    return api.post(mobileVariantRuns, payload, mobileVariantTimeout)
+    return api.post(mobileVariantQueue, payload, mobileVariantTimeout)
+  },
+  queue() {
+    return api.get(mobileVariantQueue, { skipAuthRedirect: true })
+  },
+  queuedRequest(key) {
+    return api.get(`${mobileVariantQueue}/request/${encodeURIComponent(key)}`, { skipAuthRedirect: true })
   },
   source(productId) {
     return api.get(`${mobileVariantRuns}/source/${encodeURIComponent(productId)}`, { skipAuthRedirect: true })

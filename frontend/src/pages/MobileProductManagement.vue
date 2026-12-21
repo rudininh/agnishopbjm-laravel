@@ -18,7 +18,10 @@
       <a class="variant-entry-action" href="#agni-product-search">Pilih produk Agni ↓</a>
     </section>
 
-    <details class="mobile-access-guide">
+    <MobileVariantQueue :inert="!!selectedProductData" :runs="queue" :loading="queueLoading" :error="queueError"
+      @refresh="refreshQueue" @open="openQueueDetail" />
+
+    <details class="mobile-access-guide" :inert="!!selectedProductData">
       <summary>Panduan membuka halaman ini di HP</summary>
       <div class="guide-header">
         <p class="guide-eyebrow">Akses dari handphone</p>
@@ -131,7 +134,7 @@
         <input 
           v-model="searchQuery" 
           type="search" 
-          placeholder="🔍 Cari produk atau SKU Shopee Agni..."
+          placeholder="Cari nama produk, varian, atau SKU Shopee Agni"
           @input="debouncedSearch"
           class="search-input"
         />
@@ -215,7 +218,7 @@
 
         <div v-if="deletionOpen" class="modal-body">
           <MobileVariantDeletion :runner="deletionRunner" :variant="deletingVariant"
-            :catalog-loading="deletionCatalogLoading" :catalog-error="deletionCatalogError" @close="closeDeletion" />
+            :catalog-loading="deletionCatalogLoading" :catalog-error="deletionCatalogError" @close="closeDeletion" @queued="deletionQueued" />
         </div>
         <div v-else-if="editorOpen" class="modal-body">
           <MobileVariantEditor :product="selectedProductData" :variant="editingVariant" :runner="runner"
@@ -249,13 +252,17 @@
 
           <!-- Variants List -->
           <div class="variants-section">
-            <p v-if="variantCatalogError" role="alert">{{ variantCatalogError }} <button type="button" :disabled="variantCatalogLoading" @click="refreshVariantCatalog(runner.state.run)">Muat ulang katalog</button></p>
-            <button v-if="deletionRunner.state.run || deletionRunner.state.needsStatusCheck" type="button"
+            <p v-if="variantCatalogError" role="alert">{{ variantCatalogError }} <button type="button" :disabled="variantCatalogLoading" @click="refreshVariantCatalog(catalogRetry)">Muat ulang katalog</button></p>
+            <p v-if="deletionRunner.state.run?.queued_by_server && deletionLocked" class="catalog-note">Penghapusan sedang diproses. Pantau hasilnya di Antrean Proses.</p>
+            <p v-else-if="queueLocked" class="catalog-note">Varian sedang dalam antrean. Anda tetap bisa menambah atau mengedit varian. Tutup detail produk untuk melihat Antrean Proses.</p>
+            <p v-else-if="canPauseDraft && !deletionLocked" class="catalog-note">Draf tambah varian akan dijeda selama penghapusan. Anda bisa melanjutkannya setelah selesai atau batal.</p>
+            <p v-else-if="variantLocked && !deletionLocked && !runner.state.busy" class="catalog-note">Selesaikan proses varian yang aktif sebelum menghapus.</p>
+            <button v-if="deletionLocked && !deletionBusy && !deletionRunner.state.run?.queued_by_server" type="button"
               ref="deletionStatusButton" class="btn-secondary" :disabled="deletionBusy"
-              @click="openDeletion(null, $event.currentTarget)">Status Hapus Varian</button>
-            <button v-if="variantLocked || runner.state.run" type="button" ref="statusButton" class="btn-primary"
-              :disabled="runner.state.busy || deletionLocked" @click="openEditor(null, $event.currentTarget)">Status proses varian</button>
-            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating || deletionLocked" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
+              @click="openDeletion(null, $event.currentTarget)">Lanjutkan penghapusan</button>
+            <button v-if="!deletionLocked && !runner.state.busy && (variantLocked || runner.state.run)" type="button" ref="statusButton" class="btn-secondary"
+              :disabled="updating" @click="openEditor(null, $event.currentTarget)">{{ runner.state.run?.phase === 'prepare' ? 'Lanjutkan draf lama' : 'Lanjutkan proses manual' }}</button>
+            <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating || deletionLocked || variantLocked || loading" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
             <h3>Varian Produk ({{ selectedProductData.variants.length }})</h3>
             <p v-if="!selectedProductData.variants.length" class="catalog-note">Produk Shopee Agni ini belum memiliki data varian yang dapat dibandingkan.</p>
             
@@ -286,7 +293,7 @@
               <button type="button" :data-edit-id="variant.variant_id" class="btn-secondary" :disabled="variantLocked || deletionLocked || updating || !!runner.state.run"
                 @click="openEditor(variant, $event.currentTarget)">Edit Varian</button>
               <button type="button" :data-delete-id="variant.variant_id" class="btn-secondary"
-                :disabled="variantLocked || deletionLocked || updating || stockAdjustmentSubmitting"
+                :disabled="deleteDisabled"
                 @click="openDeletion(variant, $event.currentTarget)">Hapus Varian</button>
               <div class="variant-marketplace-comparisons">
                 <div v-for="account in comparisonAccounts" :key="account.key" :class="['variant-comparison', variantComparison(variant, account.key).tone]">
@@ -342,7 +349,7 @@
                   <div class="form-actions">
                     <button 
                       @click="updateVariant(variant)"
-                      :disabled="updating || variantLocked || deletionLocked"
+                      :disabled="updating || variantLocked || queueLocked || deletionLocked"
                       class="btn-primary"
                     >
                       {{ updating ? 'Menyimpan...' : '💾 Simpan' }}
@@ -373,10 +380,11 @@
 <script setup>
 import { ref, reactive, computed, nextTick, shallowRef, onMounted, onBeforeUnmount, watch } from 'vue'
 import MobileVariantEditor from '../components/MobileVariantEditor.vue'
+import MobileVariantQueue from '../components/MobileVariantQueue.vue'
 import MobileVariantDeletion from '../components/MobileVariantDeletion.vue'
 import { mobileVariantDeletionService, mobileVariantService } from '@/services'
 import { createVariantDeletionRunner, deletionTerminal, deletionVerified } from './mobileVariantDeletionState'
-import { createVariantRunner } from './mobileVariantEditorState'
+import { activeVariantRun, createVariantRunner } from './mobileVariantEditorState'
 import api from '@/services/api'
 import { createAdjustmentPayload, formatDeliveryState } from './mobileStockMasterState'
 import { destinationSummary, variantComparison } from './mobileCatalogComparisonState'
@@ -391,6 +399,16 @@ const searchQuery = ref('')
 const products = ref([])
 const selectedProductData = ref(null)
 const runner = shallowRef(null)
+const queue = shallowRef([])
+const queueLoading = ref(false)
+const queueError = ref('')
+const queueDetail = ref(false)
+const catalogRetry = shallowRef(null)
+const queueLocked = computed(() => queue.value.some(run =>
+  String(run.source_product_id) === String(selectedProductData.value?.product_id) && activeVariantRun(run)))
+let queueTimer
+let queueRevision = 0
+let disposed = false
 const deletionRunner = shallowRef(null)
 const deletionOpen = ref(false)
 const deletingVariant = ref(null)
@@ -424,6 +442,13 @@ const variantLocked = computed(() => {
     || (!!state.run && !['partial', 'completed', 'blocked'].includes(state.run.status)))
 })
 const expandedVariants = ref([])
+const canPauseDraft = computed(() => {
+  const state = runner.value?.state
+  return state?.run?.can_pause_for_deletion === true && !state.busy && !state.needsStatusCheck
+    && !state.run.queued_by_server && state.run.phase === 'prepare'
+})
+const deleteDisabled = computed(() => loading.value || updating.value || stockAdjustmentSubmitting.value
+  || queueLocked.value || deletionLocked.value || (variantLocked.value && !canPauseDraft.value))
 const editForm = reactive({})
 const stockMasterSearch = ref('')
 const stockMasterResults = ref([])
@@ -455,7 +480,9 @@ const comparisonAccounts = [
 const hasMore = computed(() => currentPage.value < totalPages.value)
 
 // Methods
+let catalogRequest = 0
 const loadProducts = async (reset = true) => {
+  const request = ++catalogRequest
   try {
     if (reset) {
       loading.value = true
@@ -469,12 +496,13 @@ const loadProducts = async (reset = true) => {
 
     const response = await api.get('/mobile/products', {
       params: {
-        search: searchQuery.value,
+        search: searchQuery.value.trim(),
         page: currentPage.value,
         per_page: 20,
       }
     })
 
+    if (request !== catalogRequest) return true
     if (response.data.success) {
       if (reset) {
         products.value = response.data.data
@@ -489,11 +517,14 @@ const loadProducts = async (reset = true) => {
       error.value = response.data.message || 'Gagal memuat produk'
     }
   } catch (err) {
+    if (request !== catalogRequest) return true
     error.value = err.response?.data?.message || 'Terjadi kesalahan saat memuat produk'
     console.error('Error loading products:', err)
   } finally {
-    loading.value = false
-    loadingMore.value = false
+    if (request === catalogRequest) {
+      loading.value = false
+      loadingMore.value = false
+    }
   }
 }
 
@@ -504,10 +535,12 @@ const loadMore = () => {
 
 let searchTimeout
 const debouncedSearch = () => {
+  catalogRequest++
+  loading.value = true
   clearTimeout(searchTimeout)
   searchTimeout = setTimeout(() => {
     loadProducts(true)
-  }, 500)
+  }, 300)
 }
 
 let stockMasterSearchTimeout
@@ -578,6 +611,72 @@ const submitStockAdjustment = async () => {
   }
 }
 
+function rememberQueueRun(run) {
+  const previous = queue.value.find(row => row.run_id === run.run_id)
+  if (!previous) queue.value = [run, ...queue.value]
+  else queue.value = queue.value.map(row => row === previous ? { ...row, ...run } : row)
+}
+
+async function refreshQueue() {
+  clearTimeout(queueTimer)
+  const revision = ++queueRevision
+  queueLoading.value = true
+  try {
+    const runs = (await mobileVariantService.queue()).data.data
+    if (disposed || revision !== queueRevision) return
+    if (!Array.isArray(runs)) throw Error()
+    const pending = new Set(queue.value.filter(activeVariantRun).map(run => run.run_id))
+    queue.value = runs
+    queueError.value = ''
+    const finished = runs.filter(run => pending.has(run.run_id) && ['completed', 'complete'].includes(run.phase)
+      && ['partial', 'completed'].includes(run.status))
+    const deletion = deletionRunner.value?.state.run
+    if (deletion?.queued_by_server && !deletionTerminal(deletion)
+      && runs.some(row => row.run_id === deletion.id && deletionTerminal(row)) && !queueDetail.value && selectedProductData.value) {
+      await deletionRunner.value.refresh()
+    }
+    const current = finished.find(run => String(run.source_product_id) === String(selectedProductData.value?.product_id))
+    if (current && !queueDetail.value && current.operation !== 'delete') await refreshVariantCatalog(current)
+    else if (finished.length) await loadProducts(true)
+  } catch {
+    if (revision === queueRevision) queueError.value = 'Antrean belum dapat diperbarui. Status terakhir mungkin sudah berubah.'
+  } finally {
+    if (!disposed && revision === queueRevision) {
+      queueLoading.value = false
+      queueTimer = setTimeout(refreshQueue, queue.value.some(activeVariantRun) ? 5000 : 20000)
+    }
+  }
+}
+
+function deletionQueued(run) {
+  rememberQueueRun({ ...run, operation: 'delete', run_id: run.id })
+  closeModal()
+  showSuccess('Penghapusan masuk Antrean Proses. Anda bisa menutup halaman ini.')
+  refreshQueue()
+}
+
+function queued(run) {
+  rememberQueueRun(run)
+  editorBusy.value = false
+  if (editorOpen.value) closeEditor()
+  showSuccess('Varian masuk antrean. Silakan lanjutkan pengisian.')
+  refreshQueue()
+}
+
+async function openQueueDetail(run, launcher) {
+  if (loading.value || selectedProductData.value) return
+  detailLauncher = launcher
+  // Isolate queue details from localStorage, which belongs to the next product draft.
+  runner.value = createVariantRunner(mobileVariantService, null, { snapshot: run })
+  queueDetail.value = true
+  editingVariant.value = run.source_variant_id ? { variant_id: run.source_variant_id, seller_sku: run.seller_sku,
+    variant_name: run.variant_name } : null
+  selectedProductData.value = { product_id: run.source_product_id, product_name: run.seller_sku || run.variant_name || 'Antrean Proses' }
+  editorOpen.value = true
+  try { await runner.value.resume(run.source_product_id) }
+  catch { /* Show the last queue snapshot with a status check. */ }
+}
+
 const selectProduct = async (product, launcher) => {
   if (loading.value || selectedProductData.value) return
   detailLauncher = launcher
@@ -592,7 +691,8 @@ const selectProduct = async (product, launcher) => {
     })
 
     if (response.data.success) {
-      runner.value = createVariantRunner(mobileVariantService, globalThis.localStorage)
+      runner.value = createVariantRunner(mobileVariantService, globalThis.localStorage, { onQueued: queued })
+      variantCatalogError.value = ''
       deletionRunner.value = createVariantDeletionRunner(mobileVariantDeletionService, globalThis.localStorage)
       deletionCatalogError.value = ''
       selectedProductData.value = response.data.data
@@ -607,13 +707,21 @@ const selectProduct = async (product, launcher) => {
       
       expandedVariants.value = []
       await deletionRunner.value.selectProduct(productId)
-      try { await runner.value.resume(productId) }
+      try {
+        const active = await runner.value.resume(productId)
+        if (active?.queued_by_server) {
+          rememberQueueRun(active)
+          refreshQueue()
+        } else if (active?.status === 'completed' && !variantLocked.value) {
+          runner.value.reset()
+        }
+      }
       catch { /* The editor keeps the saved request and offers a status check. */ }
       const deletion = deletionRunner.value.state
-      if ((deletion.run && !deletionTerminal(deletion.run)) || deletion.needsStatusCheck || deletionCatalogError.value) {
+      if ((deletion.run && !deletion.run.queued_by_server && !deletionTerminal(deletion.run)) || deletion.needsStatusCheck || deletionCatalogError.value) {
         openDeletion(null)
       }
-      else if (runner.value.state.run || variantLocked.value) openEditor(null)
+      else if (runner.value.state.run?.phase !== 'prepare' && (runner.value.state.run || variantLocked.value)) openEditor(null)
       else await nextTick(() => closeButton.value?.focus())
     } else {
       error.value = response.data.message || 'Gagal memuat detail produk'
@@ -636,6 +744,7 @@ function openEditor(variant, launcher) {
 
 async function closeEditor() {
   if (editorBusy.value) return
+  if (queueDetail.value) return closeModal()
   editorOpen.value = false
   await nextTick()
   const target = statusButton.value || (editingVariant.value
@@ -646,18 +755,23 @@ async function closeEditor() {
 
 async function openDeletion(variant, launcher) {
   if (editorOpen.value || deletionOpen.value || updating.value) return
-  if (variant && (variantLocked.value || deletionLocked.value || stockAdjustmentSubmitting.value)) return
+  if (variant && deleteDisabled.value) return
   deletionLauncher = launcher
   deletingVariant.value = variant
   deletionOpen.value = true
   if (variant) {
     const run = await deletionRunner.value.start(variant)
-    if (run?.can_prepare) await deletionRunner.value.prepare()
+    if (run?.can_prepare && !run.can_confirm) await deletionRunner.value.prepare()
   }
 }
 
 async function closeDeletion() {
   if (deletionBusy.value) return
+  if (deletionTerminal(deletionRunner.value.state.run) && !runner.value.state.run && !runner.value.state.needsStatusCheck) {
+    // Another device may have started deletion while a manual draft was paused.
+    try { await runner.value.resume(selectedProductData.value.product_id) }
+    catch { /* Keep the recovery action available when the status check fails. */ }
+  }
   deletionOpen.value = false
   await nextTick()
   const id = deletingVariant.value?.variant_id
@@ -691,22 +805,32 @@ async function refreshVariantCatalog(run) {
     || variantCatalogLoading.value || refreshedVariantRunId === run.run_id
     || String(selectedProductData.value?.product_id) !== String(run.source_product_id)) return
   variantCatalogLoading.value = true
+  const selectedRunner = runner.value
   variantCatalogError.value = ''
   try {
     const response = await api.get('/mobile/products/detail', { params: { product_id: run.source_product_id } })
     if (!response.data.success) throw Error(response.data.message)
+    if (runner.value !== selectedRunner || !selectedProductData.value) return
     selectedProductData.value = response.data.data
     for (const variant of selectedProductData.value.variants) resetForm(variant)
     if (!(await loadProducts(true))) throw Error(error.value)
     refreshedVariantRunId = run.run_id
   } catch {
+    catalogRetry.value = run
     variantCatalogError.value = 'Katalog varian belum dapat dimuat ulang.'
   } finally {
     variantCatalogLoading.value = false
   }
 }
 
-watch(() => runner.value?.state.run, run => { if (run) refreshVariantCatalog(run) })
+watch(() => runner.value?.state.run, run => {
+  if (!run) return
+  if (queueDetail.value) {
+    const previous = queue.value.find(row => row.run_id === run.run_id)
+    if (previous && activeVariantRun(previous) && run.phase === 'completed') loadProducts(true)
+    rememberQueueRun(run)
+  } else refreshVariantCatalog(run)
+})
 
 function modalKeys(event) {
   if (event.key === 'Escape') {
@@ -735,16 +859,26 @@ function modalKeys(event) {
   }
 }
 
-onBeforeUnmount(() => deletionRunner.value?.dispose())
+onBeforeUnmount(() => {
+  disposed = true
+  catalogRequest++
+  clearTimeout(searchTimeout)
+  clearTimeout(queueTimer)
+  deletionRunner.value?.dispose()
+})
 
 const closeModal = () => {
   if (editorBusy.value || deletionBusy.value || runner.value?.state.busy || updating.value) return
   deletionOpen.value = false
   editorOpen.value = false
+  const wasQueueDetail = queueDetail.value
+  queueDetail.value = false
+  if (wasQueueDetail) refreshQueue()
   const productId = selectedProductData.value.product_id
   selectedProductData.value = null
   expandedVariants.value = []
   nextTick(() => {
+    if (wasQueueDetail) return detailLauncher?.focus()
     const target = globalThis.document?.querySelector?.('[data-product-id="' + productId + '"]')
     ;(target || detailLauncher)?.focus()
   })
@@ -760,7 +894,7 @@ const toggleVariant = (variantId) => {
 }
 
 const updateVariant = async (variant) => {
-  if (variantLocked.value || deletionLocked.value || updating.value || editorOpen.value || deletionOpen.value) return
+  if (variantLocked.value || queueLocked.value || deletionLocked.value || updating.value || editorOpen.value || deletionOpen.value) return
   try {
     updating.value = true
     const formData = editForm[variant.variant_id]
@@ -821,6 +955,7 @@ const handleImageError = (e) => {
 // Lifecycle
 onMounted(() => {
   loadProducts()
+  refreshQueue()
 })
 </script>
 

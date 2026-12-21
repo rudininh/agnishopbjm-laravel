@@ -117,6 +117,20 @@ test('coalesces duplicate steps and excludes a different action while the reques
   assert.equal(stepCount, 1)
 })
 
+test('saved queue identity belongs to queue details, not the next product form', async () => {
+  const storage = inMemoryStorage()
+  storage.setItem('mobile-variant-editor:' + product.product_id, JSON.stringify({ runId: run.run_id }))
+  const automatic = { ...run, queued_by_server: true, status: 'running' }
+  const api = { show: async () => response(automatic) }
+  const form = createVariantRunner(api, storage)
+  assert.equal(await form.resume(product.product_id), automatic)
+  assert.equal(form.state.run, null)
+  assert.deepEqual(storage.saved(), [])
+  const details = createVariantRunner(api, null, { snapshot: automatic })
+  await details.resume(product.product_id)
+  assert.equal(details.state.run, automatic)
+})
+
 test('reload reads a saved run with GET and persists only run identity', async () => {
   const storage = inMemoryStorage()
   let requestKey
@@ -162,12 +176,29 @@ test('uncertain step requires a status read and does not replay the POST', async
   assert.deepEqual(calls, ['POST step', 'GET run'])
 })
 
-test('lost start response recovers via source GET without repeating start', async () => {
+test('lost queue response recovers the exact request, even with a different active run on the product', async () => {
+  const storage = inMemoryStorage()
+  const producer = createVariantRunner({ start: async () => { throw Error('timeout') } }, storage)
+  await assert.rejects(producer.start({ source_product_id: product.product_id }))
+  const key = producer.state.requestKey
+  const accepted = { ...run, queued_by_server: true, run_id: 'second', status: 'queued' }
+  const runner = createVariantRunner({
+    queuedRequest: async id => { assert.equal(id, key); return response(accepted) },
+    source: async () => response({ ...run, queued_by_server: true }),
+  }, storage)
+  assert.equal(await runner.resume(product.product_id), accepted)
+  assert.equal(runner.state.run, null)
+  assert.equal(runner.state.requestKey, null)
+  assert.deepEqual(storage.saved(), [])
+})
+
+test('lost legacy start response recovers via source GET without repeating start', async () => {
   const storage = inMemoryStorage()
   const producer = createVariantRunner({ start: async () => { throw new Error('connection lost') } }, storage)
   await assert.rejects(producer.start({ source_product_id: product.product_id }))
   assert.deepEqual(Object.keys(storage.saved()[0]), ['requestKey'])
   const fresh = createVariantRunner({
+    queuedRequest: async () => response(null),
     source: async id => {
       assert.equal(id, product.product_id)
       return response(run)
@@ -274,6 +305,7 @@ test('a successful empty recovery permits explicitly replacing a stale request k
   const storage = inMemoryStorage()
   const keys = []
   const runner = createVariantRunner({
+    queuedRequest: async () => response(null),
     source: async () => response(null),
     start: async payload => {
       keys.push(payload.request_key)

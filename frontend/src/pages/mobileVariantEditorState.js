@@ -2,6 +2,24 @@ import { shallowReactive } from 'vue'
 
 const TARGETS = ['gita', 'tiktok']
 const STORAGE_PREFIX = 'mobile-variant-editor:'
+export const variantChannels = [
+  { key: 'agni', account: 'shopee-agnishopbjm', label: 'Shopee AgniShopBJM' },
+  { key: 'gita', account: 'shopee-gitacollectionbjm', label: 'Shopee GitaCollectionBJM' },
+  { key: 'tiktok', account: 'tiktok-agnishopbjm', label: 'TikTok AgniShopBJM' },
+]
+const labels = { verified: 'Terverifikasi', skipped: 'Dilewati', blocked: 'Perlu tindakan', running: 'Sedang diproses',
+  under_review: 'Menunggu peninjauan', submitted_unverified: 'Hasil belum pasti' }
+
+export function variantOutcome(run, account) {
+  const row = run.accounts?.[account]
+  if (row?.reason_code === 'marketplace_rejected') return 'Ditolak marketplace'
+  return labels[row?.status] || ({ skip: labels.skipped, blocked: labels.blocked })[row?.action] || 'Belum diproses'
+}
+
+export function activeVariantRun(run) {
+  return !!run.required_fields?.length || !['partial', 'completed', 'blocked', 'cancelled'].includes(run.status)
+}
+
 export function buildVariantSku(itemId, tiers) {
   if (!Array.isArray(tiers) || tiers.length === 0 || tiers.some(tier => !String(tier.value ?? '').trim())) return ''
   const fragment = tiers.map(tier => String(tier.value).trim()).join(' / ').replace(/[a-z]/g, letter => letter.toUpperCase())
@@ -94,12 +112,13 @@ export function generateRequestKey() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-export function createVariantRunner(api, storage) {
+export function createVariantRunner(api, storage, { snapshot, onQueued } = {}) {
   const state = shallowReactive({
     run: null, busy: false, needsStatusCheck: false, requestKey: null, canDiscardDraft: false,
   })
   let productId = null
   let savedRunId = null
+  let addTiers = null
   let inFlight = null
   let action = null
 
@@ -142,14 +161,35 @@ export function createVariantRunner(api, storage) {
     return state.requestKey
   }
 
-  function acceptRun(run) {
-    if (!run?.run_id || String(run.source_product_id) !== productId) {
+  function validateRun(run) {
+    if (!run?.run_id || String(run.source_product_id) !== productId
+      || (snapshot && (run.run_id !== snapshot.run_id || !run.queued_by_server))) {
       throw new Error('Status proses produk Agni tidak valid.')
     }
+  }
+
+  function acceptRun(run) {
+    validateRun(run)
     state.run = run
     savedRunId = run.run_id
     persist()
     return run
+  }
+
+  function acceptSubmission(run) {
+    if (!run?.queued_by_server) return acceptRun(run)
+    validateRun(run)
+    state.requestKey = null
+    state.canDiscardDraft = false
+    state.needsStatusCheck = false
+    persist()
+    onQueued?.(run)
+    return run
+  }
+
+  if (snapshot) {
+    selectProduct(snapshot.source_product_id)
+    acceptRun(snapshot)
   }
 
   function serialise(name, work) {
@@ -191,6 +231,17 @@ export function createVariantRunner(api, storage) {
 
   return {
     state,
+    async tierDefinitions(product, adding) {
+      // Scope suggestions to this open product. A catalog refresh replaces the product object.
+      if (adding && addTiers?.product === product && Date.now() < addTiers.until) return addTiers.data
+      addTiers = null
+      const data = (await api.tiers(product.product_id)).data.data
+      if (adding && Array.isArray(data?.tiers) && [1, 2].includes(data.tiers.length)
+        && data.tiers.every(tier => typeof tier.name === 'string' && tier.name.trim())) {
+        addTiers = { product, data, until: Date.now() + 60000 }
+      }
+      return data
+    },
     start(payload) {
       return serialise('start', async () => {
         selectProduct(payload.source_product_id)
@@ -200,7 +251,7 @@ export function createVariantRunner(api, storage) {
         const input = { ...payload }
         if (input.operation === 'edit') delete input.initial_stock
         state.canDiscardDraft = false
-        return submit(async () => acceptRun((await api.start({
+        return submit(async () => acceptSubmission((await api.start({
           ...input,
           source_product_id: productId,
           request_key: requestKey(),
@@ -214,18 +265,37 @@ export function createVariantRunner(api, storage) {
         state.canDiscardDraft = false
         if (savedRunId) {
           try {
-            const run = acceptRun((await api.show(savedRunId)).data.data)
+            const run = (await api.show(savedRunId)).data.data
+            if (!snapshot && run?.queued_by_server) {
+              validateRun(run)
+              savedRunId = null
+              state.run = null
+              state.requestKey = null
+              persist()
+            } else {
+              acceptRun(run)
+            }
             state.needsStatusCheck = false
             return run
           } catch (error) {
-            if (error.response?.status !== 404) throw error
+            if (snapshot || error.response?.status !== 404) throw error
+            savedRunId = null
           }
         }
 
+        // The active source may be an older job. Only this key proves our submission arrived.
+        if (state.requestKey) {
+          const queued = (await api.queuedRequest(state.requestKey)).data.data
+          if (queued !== null) {
+            if (!queued?.queued_by_server) throw new Error('Status antrean tidak valid.')
+            return acceptSubmission(queued)
+          }
+        }
         const run = (await api.source(productId)).data.data
-        if (run !== null) {
+        if (run !== null && !run?.queued_by_server) {
           acceptRun(run)
         } else {
+          if (run) validateRun(run)
           state.run = null
           savedRunId = null
           state.canDiscardDraft = Boolean(state.requestKey)
@@ -238,6 +308,7 @@ export function createVariantRunner(api, storage) {
     step() {
       return serialise('step', async () => {
         const runId = requireRun()
+        if (state.run.queued_by_server) throw new Error('Proses ini dijalankan otomatis di komputer server.')
         return submit(async () => acceptRun((await api.step(runId)).data.data))
       })
     },
