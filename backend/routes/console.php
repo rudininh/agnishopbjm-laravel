@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\OmnichannelController;
 use App\Services\MarketplaceOrderSyncService;
+use App\Services\MobileVariantAutoAdvanceService;
 use App\Services\MarketplaceTokenSyncService;
 use App\Services\StbMappingSyncService;
 use App\Services\StbSyncWorkerService;
@@ -17,6 +18,16 @@ $stbOverlapMinutes = static fn (int $minutes, int $min, int $max): int => max($m
 Artisan::command('about:agnishop', function (): void {
     $this->info('AgniShop Banjarmasin API');
 });
+
+Artisan::command('mobile-variants:advance', function (): int {
+    $result = app(MobileVariantAutoAdvanceService::class)->run();
+    $this->line(sprintf('Varian: diperiksa=%d, maju=%d, menunggu=%d, gagal=%d.',
+        $result['checked'], $result['advanced'], $result['waiting'], $result['errors']));
+
+    return $result['errors'] > 0 ? 1 : 0;
+});
+
+Schedule::command('mobile-variants:advance')->everyMinute()->withoutOverlapping(30);
 
 Artisan::command('agnishop:stb-heartbeat', function (): int {
     $result = app(StbSyncWorkerService::class)->heartbeat('agnishop:stb-heartbeat');

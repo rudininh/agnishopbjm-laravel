@@ -146,7 +146,7 @@ test('a stale browser token does not redirect the public editor route', async t 
   assert.equal(lookups, 1)
   assert.equal(window.location.href, '/mobile/kelola-produk')
   assert.match(view.text(view.root), /Kemeja/)
-  assert.match(view.text(view.root), /Periksa status/)
+  assert.match(view.text(view.root), /Status tersimpan sedang diperiksa otomatis/)
   assert.ok(!view.all().some(el => el.type === 'a' && el.props.href === '/login'))
 })
 
@@ -234,6 +234,28 @@ test('opening a product with an uncertain run restores account outcomes and lock
   await click(view, 'Periksa status'); await tick()
   assert.deepEqual(calls, ['source', 'show', 'step'])
   assert.match(view.text(view.root), /Hasil belum pasti/)
+})
+
+test('open editor refreshes an uncertain run without a status-button click or marketplace step', async t => {
+  let timer
+  let reads = 0
+  let steps = 0
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    if (delay === 5000) timer = callback
+    return 123
+  })
+  t.mock.method(globalThis, 'clearTimeout', () => {})
+  const pending = run('submitted_unverified', 'agni_mutating')
+  const view = await detail(t, {
+    source: async () => response(pending),
+    show: async () => { reads++; return response(run('completed', 'completed')) },
+    step: async () => { steps++; return response(pending) },
+  })
+  assert.equal(typeof timer, 'function')
+  timer(); await tick()
+  assert.equal(reads, 1)
+  assert.equal(steps, 0)
+  assert.ok(view.button('Selesai'))
 })
 
 test('a recovered correction uploads only the offered account image before continuing', async t => {
@@ -510,6 +532,14 @@ test('active unsent Agni amendment waits for form submission before any step', a
   await view.all().find(el => el.type === 'form' && view.text(el).includes('Perbaiki model Shopee Agni'))
     .props.onSubmit({ preventDefault() {} }); await tick()
   assert.deepEqual(calls, [['repair', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }], ['step']])
+})
+
+test('saved Agni amendment no longer asks for the same correction after reload', async t => {
+  const view = await detail(t, { source: async () => response(run('running', 'agni_mutating', {
+    can_amend_agni: true, agni_amendment_submitted: true,
+  })) })
+  assert.equal(view.button('Perbaiki model Agni'), undefined)
+  assert.ok(view.button('Lanjutkan proses'))
 })
 
 test('repair does not submit saved values while the fresh Agni recommendation is loading', async t => {

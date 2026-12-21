@@ -198,10 +198,12 @@ class MobileVariantRunApiTest extends TestCase
         [$id, $stock] = $this->activeUnsentAgniRepairRun();
         $url = self::URL.'/'.$id.'/repair-agni';
         $this->getJson(self::URL.'/'.$id)->assertJsonPath('data.can_amend_agni', true)
+            ->assertJsonPath('data.agni_amendment_submitted', false)
             ->assertJsonPath('data.agni_repair.price', 100000);
 
         $payload = ['price' => 9999, 'sku_weight' => ['value' => '80', 'unit' => 'GRAM']];
         $this->postJson($url, $payload)->assertOk()->assertJsonPath('data.phase', 'agni_planning')
+            ->assertJsonPath('data.agni_amendment_submitted', true)
             ->assertJsonPath('data.stock_master_id', $stock);
         $state = $this->state($id);
         $this->assertSame(2, $state['agni_repair_sequence']);

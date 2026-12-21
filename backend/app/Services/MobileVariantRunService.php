@@ -297,6 +297,7 @@ class MobileVariantRunService
                 $state['input'] = $this->input->normalize($draft);
                 $state['agni_repair_sequence'] = $sequence;
                 $state['agni_repair_payload_hash'] = $payloadHash;
+                if ($active) $state['agni_amendment_confirmed'] = true;
                 $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['status'] = 'running';
                 unset($state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason'],
                     $state['plan']['accounts'][self::ACCOUNT_KEYS[0]]['reason_code'], $state['message']);
@@ -1800,6 +1801,7 @@ class MobileVariantRunService
             'can_retry_agni' => $canRetrySource || $canRetryBusyTier || $this->canRetryAgni($run, $state),
             'can_repair_agni' => $canRepairAgni,
             'can_amend_agni' => $canAmendAgni,
+            'agni_amendment_submitted' => ($state['agni_amendment_confirmed'] ?? false) === true,
             'agni_repair' => $canRepairAgni || $canAmendAgni
                 ? ['price' => $state['input']['prices']['agni'], 'sku_weight' => $state['input']['sku_weight'] ?? null] : null,
             'progress' => $this->publicProgress($run, $state, $accounts),
