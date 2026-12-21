@@ -24,8 +24,9 @@
       Stok awal sudah tercatat di Stock Master. Hubungan dengan varian Agni belum terverifikasi.
     </p>
     <p v-if="message" role="alert">{{ message }}</p>
-    <p v-if="state.needsStatusCheck">Periksa status tersimpan sebelum melanjutkan.</p>
-    <form v-if="run?.can_repair_agni || (run?.can_amend_agni && !amendmentSubmitted)" class="variant-form" @submit.prevent="repairAgniModel">
+    <p v-if="state.needsStatusCheck">Status tersimpan sedang diperiksa otomatis.</p>
+    <p v-if="run && !terminal">Proses berjalan di server dan tetap lanjut saat editor ditutup. Status di sini diperbarui otomatis saat terbuka.</p>
+    <form v-if="run?.can_repair_agni || (run?.can_amend_agni && !run?.agni_amendment_submitted && !amendmentSubmitted)" class="variant-form" @submit.prevent="repairAgniModel">
       <fieldset :disabled="busy">
         <legend>Perbaiki model Shopee Agni</legend>
         <p>Stok awal dan foto sudah tercatat. Isi harga yang benar dan berat SKU. Harga Gita dan TikTok yang masih sama dengan harga Agni lama akan ikut berubah.</p>
@@ -142,7 +143,7 @@ const terminal = computed(() => !state.needsStatusCheck && !run.value?.can_repai
   && ['partial', 'completed', 'blocked'].includes(run.value?.status))
 const uncertain = computed(() => ['submitted_unverified', 'under_review'].includes(run.value?.status))
 const amendmentSubmitted = ref(false)
-const canAdvance = computed(() => !state.needsStatusCheck && (!run.value?.can_amend_agni || amendmentSubmitted.value)
+const canAdvance = computed(() => !state.needsStatusCheck && (!run.value?.can_amend_agni || run.value?.agni_amendment_submitted || amendmentSubmitted.value)
   && !required.value.length && ['draft', 'running'].includes(run.value?.status))
 const showForm = computed(() => !state.needsStatusCheck && !state.canDiscardDraft && (!run.value || required.value.length))
 const needsTiers = computed(() => showForm.value && (!run.value || required.value.includes('variation_values')))
@@ -170,6 +171,23 @@ const dimensions = reactive({ length: '', width: '', height: '' })
 const staged = new Map()
 const replacements = new Map()
 let mounted = true
+let statusTimer = null
+const shouldPollStatus = () => (state.needsStatusCheck && Boolean(state.requestKey))
+  || ['draft', 'running', 'submitted_unverified', 'under_review'].includes(run.value?.status)
+function scheduleStatusPoll() {
+  if (mounted && shouldPollStatus() && statusTimer === null) statusTimer = setTimeout(pollStatus, 5000)
+}
+async function pollStatus() {
+  statusTimer = null
+  if (!mounted || !shouldPollStatus()) return
+  if (busy.value) { scheduleStatusPoll(); return }
+  try {
+    await runner.resume(props.product.product_id)
+    if (mounted) message.value = ''
+  } catch (err) {
+    if (mounted) message.value = err.response?.data?.message || err.message || 'Status proses belum dapat dibaca.'
+  } finally { scheduleStatusPoll() }
+}
 
 async function loadTierDefinitions() {
   if (tierLoading.value) return
@@ -365,6 +383,11 @@ function checkStatus() {
 onMounted(() => {
   heading.value?.focus()
   if (!props.runner) perform(() => runner.resume(props.product.product_id))
+  else scheduleStatusPoll()
+})
+watch(() => [run.value?.status, state.needsStatusCheck], () => {
+  if (shouldPollStatus()) scheduleStatusPoll()
+  else if (statusTimer !== null) { clearTimeout(statusTimer); statusTimer = null }
 })
 watch(needsTiers, needed => { if (needed && !tierReady.value && !tierLoading.value) loadTierDefinitions() }, { immediate: true })
 watch(() => Boolean(run.value?.can_repair_agni || run.value?.can_amend_agni), needed => {
@@ -386,7 +409,7 @@ watch(() => [run.value?.progress, busy.value, currentStep.value], async () => {
   await nextTick()
   if (logEntries.value) logEntries.value.scrollTop = logEntries.value.scrollHeight
 }, { flush: 'post', immediate: true })
-onBeforeUnmount(() => { mounted = false; clearAssets() })
+onBeforeUnmount(() => { mounted = false; if (statusTimer !== null) clearTimeout(statusTimer); clearAssets() })
 </script>
 
 <style scoped>
