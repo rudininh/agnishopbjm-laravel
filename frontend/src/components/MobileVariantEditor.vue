@@ -25,7 +25,7 @@
     </p>
     <p v-if="message" role="alert">{{ message }}</p>
     <p v-if="state.needsStatusCheck">Status tersimpan sedang diperiksa otomatis.</p>
-    <p v-if="run && !terminal">Proses berjalan di server dan tetap lanjut saat editor ditutup. Status di sini diperbarui otomatis saat terbuka.</p>
+    <p v-if="run && !terminal">Proses berkala nonaktif. Tekan Jalankan proses sekarang untuk melanjutkan varian ini. Status tetap diperbarui saat editor terbuka.</p>
     <form v-if="run?.can_repair_agni || (run?.can_amend_agni && !run?.agni_amendment_submitted && !amendmentSubmitted)" class="variant-form" @submit.prevent="repairAgniModel">
       <fieldset :disabled="busy">
         <legend>Perbaiki model Shopee Agni</legend>
@@ -98,7 +98,7 @@
     </form>
     <button v-if="state.needsStatusCheck || uncertain" type="button" :disabled="busy" @click="checkStatus">Periksa status</button>
     <button v-else-if="run?.can_retry_agni" type="button" :disabled="busy" @click="perform(() => runner.retryAgni())">{{ run.stock_master_id ? 'Buka kembali proses Agni' : 'Periksa ulang katalog Agni' }}</button>
-    <button v-else-if="canAdvance" type="button" :disabled="busy" @click="perform(advance)">Lanjutkan proses</button>
+    <button v-else-if="canAdvance" type="button" :disabled="busy" @click="perform(advance)">Jalankan proses sekarang</button>
     <p v-if="busy" role="status">Memproses permintaan…</p>
     <button v-if="terminal" type="button" :disabled="busy" @click="finish">Selesai</button>
     <button v-else type="button" :disabled="busy" @click="emit('close')">Tutup editor</button>
@@ -357,7 +357,6 @@ function save() {
       await runner.start({ ...input, operation, source_product_id: String(productId), prices: { ...prices },
         ...(operation === 'add' ? { initial_stock: initialStock } : { source_variant_id: String(variantId) }) })
     }
-    await advance()
   })
 }
 function repairAgniModel() {
@@ -366,7 +365,6 @@ function repairAgniModel() {
     await runner.repairAgni({ price: Number(repairPrice.value),
       sku_weight: { value: String(repairWeight.value), unit: 'GRAM' } })
     amendmentSubmitted.value = true
-    await advance()
   })
 }
 function checkStatus() {

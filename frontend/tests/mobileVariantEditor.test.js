@@ -190,6 +190,8 @@ test('adding a two-level variant submits zero stock, independent prices and uplo
   const photo = field(view, 'image-agni')
   await photo.props.onChange({ target: { files: [new Blob(['image'], { type: 'image/png' })] } }); await tick()
   await submit(view); await tick()
+  assert.deepEqual(calls, ['lookup', 'upload', 'start'])
+  await click(view, 'Jalankan proses sekarang'); await tick()
   assert.deepEqual(calls, ['lookup', 'upload', 'start', 'step'])
   assert.deepEqual(input.variation_values, [{ name: 'Warna', value: 'Biru' }, { name: 'Ukuran', value: 'M' }])
   assert.equal(input.initial_stock, 0)
@@ -313,13 +315,15 @@ test('SKU measurements appear only when the product contract requests them', asy
 })
 
 
-test('one save finishes consecutive successful Shopee mutations within a single phase', async t => {
+test('manual process button finishes consecutive successful Shopee mutations within a single phase', async t => {
   let steps = 0
   const view = await detail(t, { start: async () => response(run('running', 'agni_mutating')),
     step: async () => response(++steps < 3 ? run('running', 'agni_mutating') : run('completed', 'completed')) })
   await click(view, 'Edit Varian'); await tick()
   fill(view, 'tier-value-0', 'Merah')
   await submit(view); await tick()
+  assert.equal(steps, 0)
+  await click(view, 'Jalankan proses sekarang'); await tick()
   assert.equal(steps, 3)
   assert.ok(view.button('Selesai'))
 })
@@ -470,7 +474,7 @@ test('blocked unsent Agni run offers explicit reopening before marketplace steps
   await click(view, 'Buka kembali proses Agni'); await tick()
   assert.equal(retries, 1)
   assert.equal(steps, 0)
-  assert.ok(view.button('Lanjutkan proses'))
+  assert.ok(view.button('Jalankan proses sekarang'))
 })
 
 test('pre-stock source retry says it rereads Agni and does not advance automatically', async t => {
@@ -484,7 +488,7 @@ test('pre-stock source retry says it rereads Agni and does not advance automatic
   await click(view, 'Periksa ulang katalog Agni'); await tick()
   assert.equal(retries, 1)
   assert.equal(steps, 0)
-  assert.ok(view.button('Lanjutkan proses'))
+  assert.ok(view.button('Jalankan proses sekarang'))
 })
 
 test('continue shows an expired Agni token notice and stops the automatic step loop', async t => {
@@ -497,7 +501,7 @@ test('continue shows an expired Agni token notice and stops the automatic step l
       return response({ ...waiting, step_notice: 'Segarkan token Shopee Agni, lalu lanjutkan proses.' })
     },
   })
-  await click(view, 'Lanjutkan proses'); await tick()
+  await click(view, 'Jalankan proses sekarang'); await tick()
   assert.equal(steps, 1)
   assert.match(view.text(view.root), /Segarkan token Shopee Agni, lalu lanjutkan proses/)
   assert.ok(view.all().some(el => el.props.role === 'alert'
@@ -524,7 +528,9 @@ test('rejected Agni model offers price and weight correction on the saved run', 
   await tick()
   await view.all().find(el => el.type === 'form' && view.text(el).includes('Perbaiki model Shopee Agni'))
     .props.onSubmit({ preventDefault() {} }); await tick()
-  assert.deepEqual(calls, [['repair', 'saved', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }], ['step']])
+  assert.deepEqual(calls, [['repair', 'saved', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }]])
+  await click(view, 'Jalankan proses sekarang'); await tick()
+  assert.equal(calls.at(-1)[0], 'step')
 })
 
 test('rejected Agni model uses fresh uniform sibling values instead of saved wrong values', async t => {
@@ -555,11 +561,13 @@ test('active unsent Agni amendment waits for form submission before any step', a
   })
   assert.equal(field(view, 'repair-price')?.value, 9999)
   assert.equal(field(view, 'repair-weight')?.value, '80')
-  assert.equal(view.button('Lanjutkan proses'), undefined)
+  assert.equal(view.button('Jalankan proses sekarang'), undefined)
   assert.deepEqual(calls, [])
   await view.all().find(el => el.type === 'form' && view.text(el).includes('Perbaiki model Shopee Agni'))
     .props.onSubmit({ preventDefault() {} }); await tick()
-  assert.deepEqual(calls, [['repair', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }], ['step']])
+  assert.deepEqual(calls, [['repair', { price: 9999, sku_weight: { value: '80', unit: 'GRAM' } }]])
+  await click(view, 'Jalankan proses sekarang'); await tick()
+  assert.equal(calls.at(-1)[0], 'step')
 })
 
 test('saved Agni amendment no longer asks for the same correction after reload', async t => {
@@ -567,7 +575,7 @@ test('saved Agni amendment no longer asks for the same correction after reload',
     can_amend_agni: true, agni_amendment_submitted: true,
   })) })
   assert.equal(view.button('Perbaiki model Agni'), undefined)
-  assert.ok(view.button('Lanjutkan proses'))
+  assert.ok(view.button('Jalankan proses sekarang'))
 })
 
 test('repair does not submit saved values while the fresh Agni recommendation is loading', async t => {
