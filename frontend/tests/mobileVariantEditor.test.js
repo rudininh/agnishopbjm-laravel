@@ -258,6 +258,34 @@ test('open editor refreshes an uncertain run without a status-button click or ma
   assert.ok(view.button('Selesai'))
 })
 
+test('completed background variant run reloads the product catalog in the open modal', async t => {
+  let timer
+  let detailReads = 0
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    if (delay === 5000) timer = callback
+    return 123
+  })
+  t.mock.method(globalThis, 'clearTimeout', () => {})
+  const refreshed = { ...product, variants: [...product.variants, {
+    variant_id: '33', variant_name: 'Mandai', seller_sku: 'INT-12-MANDAI', price: 20000, stock: 1,
+  }] }
+  const view = await detail(t, {
+    get: async url => {
+      const isDetail = url.endsWith('detail')
+      if (isDetail) detailReads++
+      const data = isDetail ? (detailReads === 1 ? product : refreshed) : [product]
+      return { data: { success: true, data, pagination: { current_page: 1, last_page: 1 } } }
+    },
+    source: async () => response(run('submitted_unverified', 'agni_mutating')),
+    show: async () => response(run('completed', 'completed')),
+  })
+  assert.doesNotMatch(view.text(view.root), /INT-12-MANDAI/)
+  timer(); await tick(); await tick()
+  assert.equal(detailReads, 2)
+  await click(view, 'Selesai'); await tick()
+  assert.match(view.text(view.root), /INT-12-MANDAI/)
+})
+
 test('a recovered correction uploads only the offered account image before continuing', async t => {
   let corrected
   const view = await detail(t, { source: async () => response(run('blocked', 'blocked', { required_fields: ['images.gita'],

@@ -249,6 +249,7 @@
 
           <!-- Variants List -->
           <div class="variants-section">
+            <p v-if="variantCatalogError" role="alert">{{ variantCatalogError }} <button type="button" :disabled="variantCatalogLoading" @click="refreshVariantCatalog(runner.state.run)">Muat ulang katalog</button></p>
             <button v-if="deletionRunner.state.run || deletionRunner.state.needsStatusCheck" type="button"
               ref="deletionStatusButton" class="btn-secondary" :disabled="deletionBusy"
               @click="openDeletion(null, $event.currentTarget)">Status Hapus Varian</button>
@@ -396,6 +397,8 @@ const deletingVariant = ref(null)
 const deletionStatusButton = ref(null)
 const deletionCatalogLoading = ref(false)
 const deletionCatalogError = ref('')
+const variantCatalogLoading = ref(false)
+const variantCatalogError = ref('')
 const deletionBusy = computed(() => deletionRunner.value?.state.busy || deletionCatalogLoading.value)
 const deletionLocked = computed(() => {
   const state = deletionRunner.value?.state
@@ -413,6 +416,7 @@ let detailLauncher
 let editorLauncher
 let deletionLauncher
 let refreshedDeletionId
+let refreshedVariantRunId
 const variantLocked = computed(() => {
   const state = runner.value?.state
   return !!state && (state.busy || state.needsStatusCheck || state.canDiscardDraft || state.run?.can_repair_agni || state.run?.can_amend_agni
@@ -681,6 +685,28 @@ watch(() => deletionRunner.value?.state.run, async (run, previous) => {
     deletionCatalogLoading.value = false
   }
 })
+
+async function refreshVariantCatalog(run) {
+  if (!run || run.phase !== 'completed' || !['completed', 'partial'].includes(run.status)
+    || variantCatalogLoading.value || refreshedVariantRunId === run.run_id
+    || String(selectedProductData.value?.product_id) !== String(run.source_product_id)) return
+  variantCatalogLoading.value = true
+  variantCatalogError.value = ''
+  try {
+    const response = await api.get('/mobile/products/detail', { params: { product_id: run.source_product_id } })
+    if (!response.data.success) throw Error(response.data.message)
+    selectedProductData.value = response.data.data
+    for (const variant of selectedProductData.value.variants) resetForm(variant)
+    if (!(await loadProducts(true))) throw Error(error.value)
+    refreshedVariantRunId = run.run_id
+  } catch {
+    variantCatalogError.value = 'Katalog varian belum dapat dimuat ulang.'
+  } finally {
+    variantCatalogLoading.value = false
+  }
+}
+
+watch(() => runner.value?.state.run, run => { if (run) refreshVariantCatalog(run) })
 
 function modalKeys(event) {
   if (event.key === 'Escape') {
