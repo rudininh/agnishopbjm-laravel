@@ -27,8 +27,6 @@ Artisan::command('mobile-variants:advance', function (): int {
     return $result['errors'] > 0 ? 1 : 0;
 });
 
-Schedule::command('mobile-variants:advance')->everyMinute()->withoutOverlapping(30);
-
 Artisan::command('agnishop:stb-heartbeat', function (): int {
     $result = app(StbSyncWorkerService::class)->heartbeat('agnishop:stb-heartbeat');
 
