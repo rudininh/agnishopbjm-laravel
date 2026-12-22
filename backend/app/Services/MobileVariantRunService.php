@@ -1016,6 +1016,7 @@ class MobileVariantRunService
             }
             $query->update(['phase' => $phase, 'status' => $runStatus,
                 'state' => json_encode($state, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+            if ($phase === 'completed') app(MobileVariantCatalogProjector::class)->project($run->id);
             return $this->show($run->id);
         }, 3);
     }

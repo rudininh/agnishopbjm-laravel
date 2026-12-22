@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\User;
+use App\Services\MobileVariantCatalogProjector;
 use App\Services\MobileVariantRunService;
 use App\Services\MobileVariantShopeeGateway;
 use App\Services\MobileVariantTiktokGateway;
@@ -861,6 +862,7 @@ class MobileVariantRunApiTest extends TestCase
         $gateway->shouldReceive('verify')->twice()->andReturn(
             ['status' => 'under_review', 'product_id' => '200', 'variant_id' => '201'],
             ['status' => 'verified', 'product_id' => '200', 'variant_id' => '201']);
+        $this->mock(MobileVariantCatalogProjector::class)->shouldReceive('project')->once()->with($id);
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('data.status', 'under_review');
         $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'under_review')
             ->assertJsonPath('data.message', 'Perubahan varian sedang ditinjau TikTok.');
