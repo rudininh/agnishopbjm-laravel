@@ -6,6 +6,12 @@ use Symfony\Component\Console\Input\ArgvInput;
 
 define('LARAVEL_START', microtime(true));
 
+// php-win has no terminal. Prevent Symfony from spawning stty and mode CON via cmd.exe.
+if (PHP_OS_FAMILY === 'Windows' && ($argv[1] ?? '') === 'mobile-variants:process-queue') {
+    putenv('COLUMNS=100');
+    putenv('LINES=30');
+}
+
 require __DIR__ . '/vendor/autoload.php';
 
 /** @var Application $app */
