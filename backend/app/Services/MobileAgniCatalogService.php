@@ -62,17 +62,25 @@ class MobileAgniCatalogService
                 'spi.image_url as shopee_image',
             ]);
 
-        if ($search !== '') {
-            $query->where(function ($query) use ($search) {
-                $query->where('sp.name', 'like', '%'.$search.'%')
-                    ->orWhereExists(function ($models) use ($search) {
-                        $models->selectRaw('1')->from('shopee_product_model as m')
-                            ->whereColumn('m.item_id', 'sp.item_id')
-                            ->where(function ($matches) use ($search) {
-                                $matches->where('m.name', 'like', '%'.$search.'%')
-                                    ->orWhere('m.model_sku', 'like', '%'.$search.'%');
-                            });
-                    });
+        $words = array_unique(preg_split('/\s+/u', $search, 32, PREG_SPLIT_NO_EMPTY) ?: []);
+        if ($words) {
+            $patterns = array_map(static fn ($word) => '%'.strtr($word, ['!' => '!!', '%' => '!%', '_' => '!_']).'%', $words);
+            $title = "LOWER(sp.name) LIKE LOWER(?) ESCAPE '!'";
+            $query->where(function ($matches) use ($patterns, $title) {
+                // Products without models can still match on their title alone.
+                $matches->where(function ($product) use ($patterns, $title) {
+                    foreach ($patterns as $pattern) $product->whereRaw($title, [$pattern]);
+                })->orWhereExists(function ($models) use ($patterns, $title) {
+                    // All words must describe the same product and variant.
+                    $models->selectRaw('1')->from('shopee_product_model as m')->whereColumn('m.item_id', 'sp.item_id');
+                    foreach ($patterns as $pattern) {
+                        $models->where(function ($word) use ($title, $pattern) {
+                            $word->whereRaw($title, [$pattern])
+                                ->orWhereRaw("LOWER(m.name) LIKE LOWER(?) ESCAPE '!'", [$pattern])
+                                ->orWhereRaw("LOWER(m.model_sku) LIKE LOWER(?) ESCAPE '!'", [$pattern]);
+                        });
+                    }
+                });
             });
         }
 
