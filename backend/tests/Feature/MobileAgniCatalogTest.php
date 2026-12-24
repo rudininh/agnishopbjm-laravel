@@ -169,6 +169,27 @@ class MobileAgniCatalogTest extends TestCase
             ->assertJsonPath('data.0.destinations.tiktok-agnishopbjm.product_state', 'unknown');
     }
 
+    public function test_search_matches_mixed_case_words_in_any_order_and_literal_sku_characters(): void
+    {
+        if (DB::getDriverName() === 'sqlite') {
+            DB::statement('PRAGMA case_sensitive_like = ON');
+            $this->beforeApplicationDestroyed(fn () => DB::statement('PRAGMA case_sensitive_like = OFF'));
+        }
+        $this->product('10', '11', 'PECI Rajut Lokal/kopiah');
+        $this->model('10', '101', 'Biru Tua', 'INT_10-BIRU', 1);
+        $this->model('10', '102', 'Putih', 'INT-10-PUTIH', 1);
+        $this->product('20', '11', 'Kemeja');
+        $this->model('20', '201', 'Coklat', 'INT-10-BIRU', 2);
+        $this->product('30', '22', 'Peci');
+        foreach (['peci', 'PeCi', 'KOPIAH', 'lokal   peci', 'biru peci', 'int_10-biru', 'peci 10'] as $term) {
+            $this->getJson('/api/mobile/products?search='.rawurlencode($term))->assertOk()
+                ->assertJsonPath('pagination.total', 1)->assertJsonPath('data.0.product_id', '10');
+        }
+        foreach (['%', 'peci kemeja', 'biru putih'] as $term) {
+            $this->getJson('/api/mobile/products?search='.rawurlencode($term))->assertOk()->assertJsonPath('pagination.total', 0);
+        }
+    }
+
     public function test_search_and_pagination_include_inactive_source_but_exclude_deleted(): void
     {
         $this->product('10', '11', 'Active Agni');
