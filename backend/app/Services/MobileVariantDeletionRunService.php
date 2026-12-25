@@ -6,6 +6,7 @@ use DomainException;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
@@ -68,7 +69,7 @@ final class MobileVariantDeletionRunService
                 if (!empty($input['local_preview'])) {
                     $run = $this->runs()->find($id);
                     try {
-                        $owner = $this->owner($run);
+                        $owner = $this->owner($run, $input['seller_sku'] ?? null);
                         $sku = $owner['listings'][self::AGNI]['seller_sku'] ?? '';
                         abort_unless(is_string($sku) && trim($sku) !== '' && $sku === ($input['seller_sku'] ?? null),
                             409, 'SKU tidak sesuai dengan Stock Master. Muat ulang produk.');
@@ -80,6 +81,7 @@ final class MobileVariantDeletionRunService
                         'seller_sku' => $sku, 'stock_master_id' => $owner['stock_master_id'],
                         'variant_name' => $owner['stock']->variant_name, 'stock_qty' => (int) $owner['stock']->stock_qty,
                         'listings' => $owner['listings'], 'revision' => bin2hex(random_bytes(32)),
+                        'legacy' => $owner['legacy'] ?? false,
                     ];
                     return $this->save($run, $state, 'ready', 'confirm');
                 }
@@ -128,6 +130,7 @@ final class MobileVariantDeletionRunService
                         $pin['contract'] = $this->gateway->contract($views[$account], $pin['variant_id']);
                         if ($account === self::TIKTOK) {
                             $pin['normalized_measurements'] = true;
+                            $pin['stable_image_urls'] = true;
                             $this->assertTiktokAvailable($run, $pin);
                         }
                     }
@@ -329,7 +332,7 @@ final class MobileVariantDeletionRunService
             $fresh = $this->gateway->readback($run->source_product_id, $pin);
             if (! $this->sameProduct($pin, $fresh)
                 || in_array($pin['variant_id'], array_column($fresh['variants'], 'id'), true)
-                || $pin['contract'] !== $this->gateway->contract($fresh, null, $pin['normalized_measurements'] ?? false)
+                || !$this->matchesContract($pin, $fresh, null)
                 || ($pin['account_key'] !== self::TIKTOK
                     && $pin['survivor_fingerprint'] !== $this->identity->fingerprint($fresh['variants']))) {
                 return $this->wait($run, $state, 'Varian belum terbukti hilang dengan semua varian lain tetap sesuai.');
@@ -373,6 +376,13 @@ final class MobileVariantDeletionRunService
         return $this->verified($run, $state, $pin, 'verified');
     }
 
+    private function matchesContract(array $pin, array $fresh, ?string $excludedVariant): bool
+    {
+        // Existing confirmations must still use the comparison rules they were created with.
+        return $pin['contract'] === $this->gateway->contract($fresh, $excludedVariant,
+            $pin['normalized_measurements'] ?? false, $pin['stable_image_urls'] ?? false);
+    }
+
     private function assertPin(array $pin, array $fresh, string $sku): void
     {
         if (! $this->sameProduct($pin, $fresh)) throw new DomainException('Produk tujuan berubah.');
@@ -391,7 +401,7 @@ final class MobileVariantDeletionRunService
         }
         $survivors = array_values(array_filter($fresh['variants'], static fn (array $v): bool => $v['id'] !== $pin['variant_id']));
         if ($pin['survivor_fingerprint'] !== $this->identity->fingerprint($survivors)
-            || ($present && $pin['contract'] !== $this->gateway->contract($fresh, $pin['variant_id'], $pin['normalized_measurements'] ?? false))) {
+            || ($present && !$this->matchesContract($pin, $fresh, $pin['variant_id']))) {
             throw new DomainException('Isi varian tersisa berubah.');
         }
     }
@@ -427,11 +437,18 @@ final class MobileVariantDeletionRunService
         StockHubTiktokVariantInterlock::assertAdditionAvailable($run->source_product_id, $pin['product_id']);
     }
 
-    private function owner(object $run): array
+    private function owner(object $run, ?string $previewSku = null): array
     {
+        $state = $this->state($run);
+        if (!empty($state['intent']['legacy'])) {
+            return $this->legacyOwner($run, $state['intent']['seller_sku'], $state);
+        }
         $source = DB::table('marketplace_listings')->where([
             'account_key' => self::AGNI, 'remote_product_id' => $run->source_product_id, 'remote_variant_id' => $run->source_variant_id,
         ])->whereRaw('is_active IS TRUE')->get();
+        if ($source->isEmpty() && $previewSku !== null && trim($previewSku) !== '') {
+            return $this->legacyOwner($run, $previewSku, $state);
+        }
         if ($source->count() !== 1) throw new DomainException('Pemilik listing Agni tidak jelas.');
         $id = (int) $source->first()->stock_master_id;
         $stock = DB::table('stock_master')->where('id', $id)->first();
@@ -446,6 +463,58 @@ final class MobileVariantDeletionRunService
         }
         ksort($listings);
         return ['stock_master_id' => $id, 'stock' => $stock, 'listings' => $listings];
+    }
+
+    // Older catalog imports kept Shopee IDs on Stock Master without marketplace_listings.
+    // Build a read-only candidate for this request. The worker still validates all live IDs and options.
+    private function legacyOwner(object $run, string $sku, array $state): array
+    {
+        $error = 'SKU belum terhubung secara unik ke Stock Master. Periksa pemetaan varian ini.';
+        if (!Schema::hasColumns('stock_master', ['shopee_product_id', 'shopee_sku'])
+            || !Schema::hasTable('shopee_product') || !Schema::hasTable('shopee_product_model')) {
+            throw new DomainException($error);
+        }
+        $stock = DB::table('stock_master')->where('internal_sku', $sku)->where('shopee_seller_sku', $sku)->first();
+        if (!$stock || $stock->internal_sku !== $sku || $stock->shopee_seller_sku !== $sku
+            || DB::table('marketplace_listings')->where('stock_master_id', $stock->id)->orWhere('seller_sku', $sku)->exists()) {
+            throw new DomainException($error);
+        }
+        $this->assertStockSku($stock, $sku);
+        $listings = [];
+        foreach ([self::AGNI, self::GITA, self::TIKTOK] as $account) {
+            if (isset($state['results'][$account])) {
+                // Verified deletions remove their cache rows. Keep their confirmed IDs for later checks.
+                $listings[$account] = $state['intent']['listings'][$account] ?? null;
+                continue;
+            }
+            if ($account === self::TIKTOK) {
+                if (!Schema::hasTable('tiktok_products')) continue;
+                $query = DB::table('tiktok_products')->where('seller_sku', $sku)->whereRaw('is_active IS TRUE');
+                if (Schema::hasColumn('tiktok_products', 'account_key')) $query->where('account_key', $account);
+                $rows = $query->get(['product_id', 'sku_id as variant_id', 'seller_sku']);
+            } else {
+                $shops = DB::table('shopee_tokens')->where('account_key', $account)->whereRaw('is_active IS TRUE')
+                    ->distinct()->pluck('shop_id');
+                if ($shops->count() !== 1) throw new DomainException($error);
+                $rows = DB::table('shopee_product_model as m')->join('shopee_product as p', 'm.item_id', '=', 'p.item_id')
+                    ->where('p.shop_id', $shops->first())->where('m.model_sku', $sku)->where('p.status', '<>', 'DELETED')
+                    ->get(['m.item_id as product_id', 'm.model_id as variant_id', 'm.model_sku as seller_sku']);
+            }
+            if ($rows->isEmpty() && $account !== self::AGNI) continue;
+            if ($rows->count() !== 1 || $rows->first()->seller_sku !== $sku) throw new DomainException($error);
+            $product = (string) $rows->first()->product_id;
+            $variant = (string) $rows->first()->variant_id;
+            if (!ctype_digit($product) || !ctype_digit($variant)
+                || ($account === self::AGNI && ($product !== $run->source_product_id || $variant !== $run->source_variant_id))
+                || DB::table('marketplace_listings')->where(['account_key' => $account, 'remote_product_id' => $product,
+                    'remote_variant_id' => $variant])->exists()) throw new DomainException($error);
+            $listings[$account] = ['product_id' => $product, 'variant_id' => $variant, 'seller_sku' => $sku, 'is_active' => true];
+        }
+        $legacyId = [(string) $stock->shopee_product_id, (string) $stock->shopee_sku];
+        if (!collect($listings)->only([self::AGNI, self::GITA])->contains(fn ($row) =>
+            $row && [$row['product_id'], $row['variant_id']] === $legacyId)) throw new DomainException($error);
+        ksort($listings);
+        return ['stock_master_id' => (int) $stock->id, 'stock' => $stock, 'listings' => $listings, 'legacy' => true];
     }
 
     private function assertStockSku(object $stock, string $sku): void

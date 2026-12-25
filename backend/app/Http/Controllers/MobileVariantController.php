@@ -117,6 +117,12 @@ class MobileVariantController extends Controller
         return response()->json(['data' => $this->service->replacementAsset($runId, $input['image'])], 201);
     }
 
+    public function cancelDraft(Request $request, string $runId): JsonResponse
+    {
+        abort_unless($request->input('confirm_cancel') === true, 422, 'Konfirmasi pembatalan draf diperlukan.');
+        return response()->json(['data' => $this->service->cancelDraft($runId)]);
+    }
+
     public function step(Request $request, string $runId): JsonResponse
     {
         abort_if($request->all() !== [], 422, 'Langkah varian tidak menerima parameter.');

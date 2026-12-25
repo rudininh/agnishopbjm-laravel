@@ -77,13 +77,25 @@ final class MobileVariantDeletionGateway
             'complete' => true, 'variants' => $variants, 'detail' => $product];
     }
 
-    public function contract(array $snapshot, ?string $excludedVariant, bool $normalizeMeasurements = true): string
+    public function contract(array $snapshot, ?string $excludedVariant, bool $normalizeMeasurements = true,
+        bool $stableImageUrls = true): string
     {
         $detail = $snapshot['detail'];
         if ($detail === null) return hash('sha256', '[]');
 
         if ($snapshot['account_key'] === 'tiktok-agnishopbjm') {
             $rows = $this->tiktokPayload->retainedSkus($detail, $excludedVariant === null ? [] : [$excludedVariant]);
+            if ($stableImageUrls) {
+                // TikTok rotates delivery URLs between reads. Only compare the stable image metadata.
+                foreach ($rows as $index => $row) {
+                    foreach ($row['sales_attributes'] as $key => $attribute) {
+                        $uri = $attribute['sku_img']['uri'] ?? null;
+                        if (!is_string($uri) || trim($uri) === '' || str_contains($uri, '://')) continue;
+                        unset($rows[$index]['sales_attributes'][$key]['sku_img']['urls'],
+                            $rows[$index]['sales_attributes'][$key]['sku_img']['thumb_urls']);
+                    }
+                }
+            }
             if ($normalizeMeasurements) {
                 foreach ($rows as &$row) {
                     foreach (['weight', 'dimensions'] as $kind) {

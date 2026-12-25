@@ -234,6 +234,42 @@ class MobileVariantRunService
         return $run === null ? null : $this->snapshot($run);
     }
 
+    private function canCancelDraft(stdClass $run, array $state): bool
+    {
+        $preparing = $run->phase === 'prepare' && in_array($run->status, ['draft', 'running'], true)
+            && !isset($state['plan']);
+        $correcting = $run->phase === 'blocked' && $run->status === 'blocked'
+            && ($state['correction']['resume'] ?? null) === 'prepare';
+        return ($preparing || $correcting) && !isset($run->stock_master_id) && empty($state['queued_by_server'])
+            && DB::table('mobile_variant_guards')->where('source_product_id', $run->source_product_id)
+                ->where('run_id', $run->id)->whereNull('delete_run_id')->exists()
+            && !DB::table('mobile_variant_queue')->where('run_id', $run->id)->exists()
+            && !DB::table('mobile_variant_attempts')->where('run_id', $run->id)->exists();
+    }
+
+    public function cancelDraft(string $runId): array
+    {
+        $runId = strtolower($runId);
+        $claim = Cache::lock('mobile-variant-step:'.$runId, 900);
+        abort_unless($claim->get(), 409, 'Draf sedang diproses. Periksa kembali statusnya.');
+        try {
+            return DB::transaction(function () use ($runId) {
+                $query = DB::table('mobile_variant_runs')->where('id', $runId);
+                $run = $query->lockForUpdate()->first();
+                abort_unless($run, 404, 'Draf tidak ditemukan.');
+                if ($run->status === 'cancelled') return $this->snapshot($run);
+                MobileVariantInterlock::lockSource($run->source_product_id);
+                $state = json_decode($run->state, true, flags: JSON_THROW_ON_ERROR);
+                abort_unless($this->canCancelDraft($run, $state), 409, 'Draf tidak dapat dibatalkan. Periksa kembali status produk.');
+                $query->update(['status' => 'cancelled', 'phase' => 'cancelled', 'updated_at' => now()]);
+                $this->releaseSource($run);
+                return $this->show($runId);
+            }, 3);
+        } finally {
+            $claim->release();
+        }
+    }
+
     public function retryAgni(string $runId): array
     {
         abort_unless(Str::isUuid($runId), 404);
@@ -2007,9 +2043,10 @@ class MobileVariantRunService
         return [
             'run_id' => $run->id,
             ...$this->queueInfo($run, $state),
-            'status' => in_array($run->status, ['queued', 'draft', 'running', 'blocked', 'partial', 'completed',
+            'can_cancel_draft' => $this->canCancelDraft($run, $state),
+            'status' => in_array($run->status, ['cancelled', 'queued', 'draft', 'running', 'blocked', 'partial', 'completed',
                 'under_review', 'submitted_unverified'], true) ? $run->status : 'blocked',
-            'phase' => in_array($run->phase, ['queued', 'prepare', 'stock_recording', 'agni_submitting', 'agni_planning',
+            'phase' => in_array($run->phase, ['cancelled', 'queued', 'prepare', 'stock_recording', 'agni_submitting', 'agni_planning',
                 'agni_mutating', 'gita_preparing', 'gita_planning', 'gita_mutating', 'tiktok_preparing', 'tiktok_planning',
                 'tiktok_mutating', 'awaiting_reconciliation', 'completed', 'blocked'], true) ? $run->phase : 'blocked',
             'source_product_id' => $run->source_product_id,
@@ -2027,6 +2064,7 @@ class MobileVariantRunService
             'required_fields' => $field === 'sku_measurements' ? $state['correction']['fields'] : ($field === null ? [] : [$field]),
             'accounts' => $accounts ?: (object) [],
             'message' => $message ?? match ($run->phase) {
+                'cancelled' => 'Draf varian dibatalkan.',
                 'queued' => 'Varian tersimpan di server dan masuk antrean.',
                 'stock_recording' => 'Identitas varian telah diperiksa.',
                 'agni_submitting' => isset($state['agni_image_attempted_at']) ? self::AGNI_IMAGE_UNCONFIRMED : 'Stok varian siap.',

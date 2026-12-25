@@ -195,6 +195,25 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertSame([], $writes);
     }
 
+    public function test_rotating_tiktok_image_urls_do_not_block_dispatch_or_readback(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'rotating_urls');
+        $this->postJson("$base/step")->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/step")->assertJsonPath('data.phase', self::AGNI);
+        $this->postJson("$base/step")->assertJsonPath('data.status', 'completed');
+        $this->assertSame([22, 33, 11], $writes);
+    }
+
+    public function test_changed_tiktok_image_uri_still_blocks_before_dispatch(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'changed_uri');
+        $this->postJson("$base/step")->assertJsonPath('data.phase', self::TIKTOK);
+        $this->postJson("$base/step")->assertJsonPath('data.status', 'blocked');
+        $this->assertSame([22], $writes);
+    }
+
     public function test_pending_tiktok_audit_holds_agni_until_get_only_approved_readback(): void
     {
         $writes = [];
@@ -416,6 +435,29 @@ class MobileVariantDeletionRunTest extends TestCase
         $this->assertSame([], $writes);
     }
 
+    public function test_legacy_exact_sku_preview_and_worker_use_verified_ids_without_creating_mappings(): void
+    {
+        $writes = [];
+        $base = $this->preparedRun($writes, 'legacy_sku', true);
+        $preview = $this->getJson($base)->assertOk()->assertJsonPath('data.status', 'ready')->json('data');
+        $this->assertSame('INT-100-GREEN', $preview['seller_sku']);
+        Http::assertNothingSent();
+        $this->postJson("$base/confirm", ['revision' => $preview['revision'], 'confirm_delete' => true])->assertOk();
+        $this->app->make(MobileVariantShopeeGateway::class)->shouldReceive('cleanupDeletedOptions')->twice()->andReturn(true);
+        app(\App\Services\MobileVariantAutoAdvanceService::class)->processQueue();
+        $this->getJson($base)->assertJsonPath('data.status', 'completed');
+        $this->assertSame([22, 11], $writes);
+        $this->assertDatabaseCount('marketplace_listings', 0);
+    }
+
+    public function test_legacy_duplicate_sku_is_refused_without_reserving_the_product(): void
+    {
+        $writes = [];
+        $this->preparedRun($writes, 'legacy_duplicate', true);
+        $this->assertDatabaseCount('mobile_variant_deletion_runs', 0);
+        Http::assertNothingSent();
+    }
+
     private function preparedRun(array &$writes, string $scenario, bool $queued = false): string
     {
         Schema::create('stock_master', function (Blueprint $table): void {
@@ -447,6 +489,28 @@ class MobileVariantDeletionRunTest extends TestCase
                 'remote_identity_hash' => hash('sha256', $account), 'seller_sku' => 'INT-100-GREEN', 'is_active' => true,
             ]);
         }
+        if (in_array($scenario, ['legacy_sku', 'legacy_duplicate'], true)) {
+            DB::table('marketplace_listings')->delete();
+            Schema::table('stock_master', function (Blueprint $t) {
+                $t->string('shopee_product_id')->nullable();
+                $t->string('shopee_sku')->nullable();
+                $t->timestamps();
+            });
+            DB::table('stock_master')->update(['shopee_product_id' => '200', 'shopee_sku' => '301', 'shopee_seller_sku' => 'INT-100-GREEN']);
+            Schema::create('shopee_product', function (Blueprint $t) {
+                $t->string('item_id'); $t->string('shop_id'); $t->string('status');
+            });
+            Schema::create('shopee_product_model', function (Blueprint $t) {
+                $t->string('item_id'); $t->string('model_id'); $t->string('model_sku');
+            });
+            foreach ($products as $shop => $product) {
+                DB::table('shopee_product')->insert(['shop_id' => $shop, 'item_id' => $product, 'status' => 'NORMAL']);
+                DB::table('shopee_product_model')->insert(['item_id' => $product, 'model_id' => $variants[$shop], 'model_sku' => 'INT-100-GREEN']);
+            }
+            if ($scenario === 'legacy_duplicate') {
+                DB::table('shopee_product_model')->insert(['item_id' => '100', 'model_id' => '202', 'model_sku' => 'INT-100-GREEN']);
+            }
+        }
         $rows = static function (int $shop) use ($variants, &$removed): array {
             $id = $variants[$shop];
             $models = [['model_id' => (int) $id + 1, 'model_name' => 'Blue', 'model_sku' => 'INT-100-BLUE']];
@@ -470,7 +534,7 @@ class MobileVariantDeletionRunTest extends TestCase
                 return ['shop_id' => (string) $shop, 'product_id' => $products[$shop], 'variants' => $variants, 'sku_owners' => []];
             });
         $tiktok = null;
-        if (in_array($scenario, ['pending', 'package_drift', 'equivalent_units', 'generic_tiktok', 'top_level_success_tiktok', 'generated_payload'], true)) {
+        if (in_array($scenario, ['rotating_urls', 'changed_uri', 'pending', 'package_drift', 'equivalent_units', 'generic_tiktok', 'top_level_success_tiktok', 'generated_payload'], true)) {
             $tiktok = $this->tiktokFixture($stock, $scenario);
         } else {
             $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
@@ -535,10 +599,15 @@ class MobileVariantDeletionRunTest extends TestCase
             return Http::response(['error' => '', 'response' => []]);
         });
         $base = '/api/mobile/variant-deletions';
-        $id = $this->postJson($base, [
+        $response = $this->postJson($base, [
             ...($queued ? ['local_preview' => true, 'seller_sku' => 'INT-100-GREEN'] : []),
             'request_key' => (string) Str::uuid(), 'source_product_id' => '100', 'source_variant_id' => '201',
-        ])->assertOk()->json('data.id');
+        ]);
+        if ($scenario === 'legacy_duplicate') {
+            $response->assertConflict();
+            return $base;
+        }
+        $id = $response->assertOk()->json('data.id');
         $base .= '/'.$id;
         if ($queued) return $base;
         if ($scenario === 'competing_target') {
@@ -585,6 +654,8 @@ class MobileVariantDeletionRunTest extends TestCase
             'app_key' => 'test-app', 'app_secret' => 'test-secret', 'auth_host' => 'https://tt.test', 'api_host' => 'https://tt.test',
             'redirect_url' => 'https://local.test', 'warehouse_id' => 'wh',
         ]]]);
+        config(['tiktok.app_key' => 'test-app', 'tiktok.app_secret' => 'test-secret',
+            'tiktok.auth_host' => 'https://tt.test', 'tiktok.api_host' => 'https://tt.test']);
         DB::table('marketplace_listings')->insert([
             'account_key' => self::TIKTOK, 'channel' => 'tiktok', 'stock_master_id' => $stock,
             'remote_product_id' => '300', 'remote_variant_id' => '401', 'remote_identity_hash' => hash('sha256', self::TIKTOK),
@@ -601,6 +672,23 @@ class MobileVariantDeletionRunTest extends TestCase
                 'sku_dimensions' => ['length' => '5.08', 'width' => '2.54', 'height' => '2.54', 'unit' => 'CENTIMETER'],
                 'pre_sale' => ['type' => 'NONE'],
                 'inventory' => [['warehouse_id' => 'wh', 'quantity' => 2]]];
+        }
+        if (in_array($scenario, ['rotating_urls', 'changed_uri'], true)) {
+            $snapshot = static function (string $version, string $uri) use ($skus, $variants): array {
+                $skus[1]['sales_attributes'][0]['sku_img'] = ['uri' => $uri,
+                    'urls' => ["https://example.test/img/$version"], 'thumb_urls' => ["https://example.test/thumb/$version"]];
+                return ['shop_id' => '33', 'product_id' => '300', 'variants' => $variants, 'sku_owners' => [],
+                    'detail' => ['id' => '300', 'skus' => $skus]];
+            };
+            $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn(
+                $snapshot('preview', 'img/blue'), $snapshot('send', $scenario === 'changed_uri' ? 'img/red' : 'img/blue'));
+            $readback = $this->mock(StockHubTiktokVariantGateway::class);
+            $readback->shouldReceive('assertTargetShop')->with('33');
+            if ($scenario === 'rotating_urls') {
+                $remaining = $snapshot('readback', 'img/blue')['detail']['skus'][1];
+                $readback->shouldReceive('target')->with('300', true, '33')->once()->andReturn(['id' => '300', 'skus' => [$remaining]]);
+            }
+            return ['id' => '300', 'skus' => $skus];
         }
         $this->mock(MobileVariantTiktokGateway::class)->shouldReceive('snapshot')->andReturn([
             'shop_id' => '33', 'product_id' => '300', 'variants' => $variants, 'sku_owners' => [],

@@ -19,7 +19,7 @@
     </section>
 
     <MobileVariantQueue :inert="!!selectedProductData" :runs="queue" :loading="queueLoading" :error="queueError"
-      @refresh="refreshQueue" @open="openQueueDetail" />
+      :checked-at="queueCheckedAt" @refresh="refreshQueue" @open="openQueueDetail" />
 
     <details class="mobile-access-guide" :inert="!!selectedProductData">
       <summary>Panduan membuka halaman ini di HP</summary>
@@ -263,6 +263,18 @@
             <button v-if="!deletionLocked && !runner.state.busy && (variantLocked || runner.state.run)" type="button" ref="statusButton" class="btn-secondary"
               :disabled="updating" @click="openEditor(null, $event.currentTarget)">{{ runner.state.run?.phase === 'prepare' ? 'Lanjutkan draf lama' : 'Lanjutkan proses manual' }}</button>
             <button v-else type="button" data-add-variant class="btn-primary" :disabled="updating || deletionLocked || variantLocked || loading" @click="openEditor(null, $event.currentTarget)">Tambah Varian</button>
+            <template v-if="runner.state.run?.can_cancel_draft && !deletionLocked && !runner.state.needsStatusCheck">
+              <button v-if="!confirmDraftCancel" type="button" class="btn-secondary" :disabled="updating || runner.state.busy"
+                @click="confirmDraftCancel = true">Batalkan draf lama</button>
+              <div v-else class="catalog-note">
+                <p>Batalkan draf ini? Isian draf akan hilang. Stok dan varian di marketplace tetap sama.</p>
+                <button type="button" class="btn-secondary" :disabled="runner.state.busy"
+                  @click="confirmDraftCancel = false; draftCancelError = ''">Pertahankan draf</button>
+                <button type="button" class="btn-primary" :disabled="updating || runner.state.busy"
+                  @click="cancelLegacyDraft">Ya, batalkan draf</button>
+                <p v-if="draftCancelError" role="alert">{{ draftCancelError }}</p>
+              </div>
+            </template>
             <h3>Varian Produk ({{ selectedProductData.variants.length }})</h3>
             <p v-if="!selectedProductData.variants.length" class="catalog-note">Produk Shopee Agni ini belum memiliki data varian yang dapat dibandingkan.</p>
             
@@ -295,6 +307,10 @@
               <button type="button" :data-delete-id="variant.variant_id" class="btn-secondary"
                 :disabled="deleteDisabled"
                 @click="openDeletion(variant, $event.currentTarget)">Hapus Varian</button>
+              <p v-if="deleteDisabled && !deletionBusy && !loading" class="catalog-note">
+                {{ deletionLocked ? 'Periksa penghapusan yang aktif di bagian atas atau Antrean Proses.' :
+                  queueLocked ? 'Tunggu antrean produk ini selesai.' : 'Selesaikan proses varian aktif terlebih dahulu.' }}
+              </p>
               <div class="variant-marketplace-comparisons">
                 <div v-for="account in comparisonAccounts" :key="account.key" :class="['variant-comparison', variantComparison(variant, account.key).tone]">
                   <strong>{{ account.label }}</strong>
@@ -402,11 +418,14 @@ const runner = shallowRef(null)
 const queue = shallowRef([])
 const queueLoading = ref(false)
 const queueError = ref('')
+const queueCheckedAt = ref('')
 const queueDetail = ref(false)
 const catalogRetry = shallowRef(null)
 const queueLocked = computed(() => queue.value.some(run =>
   String(run.source_product_id) === String(selectedProductData.value?.product_id) && activeVariantRun(run)))
 let queueTimer
+const queueDocument = globalThis.document
+const queueWindow = globalThis.window
 let queueRevision = 0
 let disposed = false
 const deletionRunner = shallowRef(null)
@@ -430,6 +449,8 @@ const editorBusy = ref(false)
 const modal = ref(null)
 const closeButton = ref(null)
 const statusButton = ref(null)
+const confirmDraftCancel = ref(false)
+const draftCancelError = ref('')
 let detailLauncher
 let editorLauncher
 let deletionLauncher
@@ -617,17 +638,45 @@ function rememberQueueRun(run) {
   else queue.value = queue.value.map(row => row === previous ? { ...row, ...run } : row)
 }
 
+function pollQueue() {
+  if (disposed || queueDocument?.hidden || queueLoading.value) return
+  return refreshQueue()
+}
+
+function queueVisibilityChanged() {
+  clearTimeout(queueTimer)
+  if (!queueDocument?.hidden) pollQueue()
+}
+
 async function refreshQueue() {
+  if (disposed) return
   clearTimeout(queueTimer)
   const revision = ++queueRevision
   queueLoading.value = true
+  let runs
   try {
-    const runs = (await mobileVariantService.queue()).data.data
+    runs = (await mobileVariantService.queue()).data.data
     if (disposed || revision !== queueRevision) return
     if (!Array.isArray(runs)) throw Error()
+    queueCheckedAt.value = new Date().toLocaleTimeString('id-ID', { hour12: false })
+    queueError.value = ''
+  } catch {
+    if (!disposed && revision === queueRevision) queueError.value = 'Antrean belum dapat diperbarui. Sistem akan mencoba lagi secara otomatis.'
+    return
+  } finally {
+    if (!disposed && revision === queueRevision) {
+      queueLoading.value = false
+      if (!queueDocument?.hidden) {
+        const delay = queueError.value ? 4000 : runs.some(activeVariantRun) ? 2000 : 8000
+        queueTimer = setTimeout(pollQueue, delay)
+      }
+    }
+  }
+
+  // Catalog reads can take longer than a queue poll.
+  try {
     const pending = new Set(queue.value.filter(activeVariantRun).map(run => run.run_id))
     queue.value = runs
-    queueError.value = ''
     const finished = runs.filter(run => pending.has(run.run_id) && ['completed', 'complete'].includes(run.phase)
       && ['partial', 'completed'].includes(run.status))
     const deletion = deletionRunner.value?.state.run
@@ -639,12 +688,7 @@ async function refreshQueue() {
     if (current && !queueDetail.value && current.operation !== 'delete') await refreshVariantCatalog(current)
     else if (finished.length) await loadProducts(true)
   } catch {
-    if (revision === queueRevision) queueError.value = 'Antrean belum dapat diperbarui. Status terakhir mungkin sudah berubah.'
-  } finally {
-    if (!disposed && revision === queueRevision) {
-      queueLoading.value = false
-      queueTimer = setTimeout(refreshQueue, queue.value.some(activeVariantRun) ? 5000 : 20000)
-    }
+    if (!disposed && revision === queueRevision) queueError.value = 'Status antrean diterima, tetapi detail produk belum dapat diperbarui.'
   }
 }
 
@@ -721,7 +765,7 @@ const selectProduct = async (product, launcher) => {
       if ((deletion.run && !deletion.run.queued_by_server && !deletionTerminal(deletion.run)) || deletion.needsStatusCheck || deletionCatalogError.value) {
         openDeletion(null)
       }
-      else if (runner.value.state.run?.phase !== 'prepare' && (runner.value.state.run || variantLocked.value)) openEditor(null)
+      else if (!runner.value.state.run?.can_cancel_draft && runner.value.state.run?.phase !== 'prepare' && (runner.value.state.run || variantLocked.value)) openEditor(null)
       else await nextTick(() => closeButton.value?.focus())
     } else {
       error.value = response.data.message || 'Gagal memuat detail produk'
@@ -732,6 +776,18 @@ const selectProduct = async (product, launcher) => {
   } finally {
     loading.value = false
   }
+}
+
+async function cancelLegacyDraft() {
+  draftCancelError.value = ''
+  try {
+    await runner.value.cancelDraft()
+  } catch (err) {
+    draftCancelError.value = err.response?.data?.message || 'Pembatalan belum terkonfirmasi. Coba lagi atau buka ulang produk.'
+    return
+  }
+  showSuccess('Draf lama dibatalkan. Anda bisa menambah varian baru.')
+  refreshQueue()
 }
 
 function openEditor(variant, launcher) {
@@ -759,6 +815,8 @@ async function openDeletion(variant, launcher) {
   deletionLauncher = launcher
   deletingVariant.value = variant
   deletionOpen.value = true
+  await nextTick()
+  if (modal.value) modal.value.scrollTop = 0
   if (variant) {
     const run = await deletionRunner.value.start(variant)
     if (run?.can_prepare && !run.can_confirm) await deletionRunner.value.prepare()
@@ -824,6 +882,8 @@ async function refreshVariantCatalog(run) {
 }
 
 watch(() => runner.value?.state.run, run => {
+  confirmDraftCancel.value = false
+  draftCancelError.value = ''
   if (!run) return
   if (queueDetail.value) {
     const previous = queue.value.find(row => row.run_id === run.run_id)
@@ -864,6 +924,9 @@ onBeforeUnmount(() => {
   catalogRequest++
   clearTimeout(searchTimeout)
   clearTimeout(queueTimer)
+  queueDocument?.removeEventListener?.('visibilitychange', queueVisibilityChanged)
+  queueWindow?.removeEventListener?.('online', pollQueue)
+  queueWindow?.removeEventListener?.('pageshow', pollQueue)
   deletionRunner.value?.dispose()
 })
 
@@ -955,7 +1018,10 @@ const handleImageError = (e) => {
 // Lifecycle
 onMounted(() => {
   loadProducts()
-  refreshQueue()
+  queueDocument?.addEventListener?.('visibilitychange', queueVisibilityChanged)
+  queueWindow?.addEventListener?.('online', pollQueue)
+  queueWindow?.addEventListener?.('pageshow', pollQueue)
+  pollQueue()
 })
 </script>
 
@@ -1553,7 +1619,7 @@ onMounted(() => {
   background: #5568d3;
 }
 
-.btn-primary:disabled {
+.btn-primary:disabled, .btn-secondary:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

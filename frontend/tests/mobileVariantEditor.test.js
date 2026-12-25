@@ -161,9 +161,45 @@ test('queue details use the exact run, allow corrections, and never post a brows
   assert.equal(view.all().find(el => el.props.role === 'dialog'), undefined)
 })
 
+test('queue wakes on foreground, recovers offline and tracks marketplace status without a click', async t => {
+  const doc = new EventTarget()
+  const win = new EventTarget()
+  const previous = { document: globalThis.document, window: globalThis.window }
+  globalThis.document = doc
+  globalThis.window = win
+  t.after(() => Object.assign(globalThis, previous))
+  let poll, delay, reads = 0
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => { poll = fn; delay = ms; return 7 })
+  t.mock.method(globalThis, 'clearTimeout', () => {})
+  const view = await detail(t, { queue: async () => {
+    reads++
+    if (reads === 1) return response([])
+    if (reads === 3) throw Error('Offline')
+    return response([automatic({ status: 'running', accounts: {
+      'shopee-agnishopbjm': { status: reads === 2 ? 'running' : 'verified' },
+    } })])
+  } })
+  const panel = view.all().find(el => el.props['aria-label'] === 'Antrean Proses')
+  assert.match(view.text(panel), /Terakhir diperiksa/)
+  doc.hidden = true
+  doc.dispatchEvent(new Event('visibilitychange'))
+  await poll()
+  assert.equal(reads, 1)
+  doc.hidden = false
+  doc.dispatchEvent(new Event('visibilitychange')); await tick()
+  assert.match(view.text(panel), /Sedang diproses/)
+  assert.equal(delay, 2000)
+  await poll(); await tick()
+  assert.match(view.text(panel), /Sedang diproses/)
+  assert.match(view.text(panel), /mencoba lagi/i)
+  win.dispatchEvent(new Event('online')); await tick()
+  assert.match(view.text(panel), /Terverifikasi/)
+  assert.doesNotMatch(view.text(panel), /mencoba lagi/i)
+})
+
 test('queue polling refreshes completed variants but preserves an in-progress draft', async t => {
   let poll
-  t.mock.method(globalThis, 'setTimeout', (handler, delay) => { if (delay === 5000) poll = handler; return 5 })
+  t.mock.method(globalThis, 'setTimeout', (handler, delay) => { if (delay === 2000) poll = handler; return 5 })
   t.mock.method(globalThis, 'clearTimeout', () => {})
   let current = automatic()
   const view = await detail(t, {
@@ -516,6 +552,22 @@ test('only a pausable manual draft allows deletion while direct edits stay locke
   const view = await detail(t, { source: async () => response(run('running', 'prepare', { can_pause_for_deletion: true })) })
   assert.ok(!view.button('Hapus Varian').props.disabled)
   assert.ok(view.button('Edit Varian').props.disabled)
+})
+
+test('cancel a legacy draft only after confirmation and reopen add', async t => {
+  const calls = []
+  const view = await detail(t, {
+    source: async () => response(run('running', 'prepare', { can_cancel_draft: true })),
+    cancelDraft: async id => { calls.push(id); return response(run('cancelled', 'cancelled')) },
+  })
+  await click(view, 'Batalkan draf lama'); await tick()
+  await click(view, 'Pertahankan draf'); await tick()
+  assert.deepEqual(calls, [])
+  await click(view, 'Batalkan draf lama'); await tick()
+  await click(view, 'Ya, batalkan draf'); await tick()
+  assert.deepEqual(calls, ['saved'])
+  await click(view, 'Tambah Varian'); await tick()
+  assert.ok(view.button('Simpan varian'))
 })
 
 test('legacy preparation stays accessible without opening over product details', async t => {

@@ -123,7 +123,7 @@ export const mobileVariantService = {
     return api.post(mobileVariantQueue, payload, mobileVariantTimeout)
   },
   queue() {
-    return api.get(mobileVariantQueue, { skipAuthRedirect: true })
+    return api.get(mobileVariantQueue, { skipAuthRedirect: true, timeout: 12000 })
   },
   queuedRequest(key) {
     return api.get(`${mobileVariantQueue}/request/${encodeURIComponent(key)}`, { skipAuthRedirect: true })
@@ -136,6 +136,9 @@ export const mobileVariantService = {
   },
   show(runId) {
     return api.get(`${mobileVariantRuns}/${encodeURIComponent(runId)}`, { skipAuthRedirect: true })
+  },
+  cancelDraft(runId) {
+    return api.post(`${mobileVariantRuns}/${encodeURIComponent(runId)}/cancel`, { confirm_cancel: true }, mobileVariantTimeout)
   },
   step(runId) {
     // Account scans can use 180 + 180 + 360 seconds in one preparation step.

@@ -155,16 +155,26 @@ export function createVariantDeletionRunner(api, storage) {
   function start(variant) {
     if (inFlight) return inFlight
     if (state.needsStatusCheck || (state.run && !deletionTerminal(state.run))) return
-    state.run = null
+    save(null)
     return perform(async () => {
       const variantId = String(variant.variant_id)
-      const response = await api.start({
-        request_key: generateRequestKey(),
-        source_product_id: productId,
-        source_variant_id: variantId,
-        local_preview: true,
-        seller_sku: variant.seller_sku,
-      })
+      let response
+      try {
+        response = await api.start({
+          request_key: generateRequestKey(),
+          source_product_id: productId,
+          source_variant_id: variantId,
+          local_preview: true,
+          seller_sku: variant.seller_sku,
+        })
+      } catch (error) {
+        if (![409, 422].includes(error.response?.status)) throw error
+        const active = await readSource()
+        state.error = active ? 'Ada proses penghapusan aktif pada produk ini.' :
+          (error.response.data?.message || 'Pratinjau ditolak. Periksa SKU dan Stock Master.')
+        save(active)
+        return null
+      }
       return save(readResponse(response, { variantId, transition: run => ['draft', 'ready'].includes(run.status) }))
     })
   }

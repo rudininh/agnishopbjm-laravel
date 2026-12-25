@@ -269,6 +269,7 @@ Route::prefix('mobile')->group(function () {
     Route::get('variant-runs/source/{productId}', [MobileVariantController::class, 'source'])->whereNumber('productId');
     Route::get('variant-runs/source/{productId}/tiers', [MobileVariantController::class, 'tiers'])->whereNumber('productId');
     Route::get('variant-runs/{runId}', [MobileVariantController::class, 'show'])->whereUuid('runId');
+    Route::post('variant-runs/{runId}/cancel', [MobileVariantController::class, 'cancelDraft'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/step', [MobileVariantController::class, 'step'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/retry-agni', [MobileVariantController::class, 'retryAgni'])->whereUuid('runId');
     Route::post('variant-runs/{runId}/retry-gita', [MobileVariantController::class, 'retryGita'])->whereUuid('runId');
